@@ -1,0 +1,284 @@
+/*
+ * Every color in the app. A theme sets every token; themes.test.ts checks that
+ * and the contrast of each text color. Register a new theme in theme.ts.
+ */
+
+/* Dark: deep navy with a mint accent. */
+[data-theme="midnight"] {
+  color-scheme: dark;
+  --canvas: #050f17;
+  --surface: #0a1a26;
+  --raised: #102736;
+  --hover: #173346;
+  --selected: #1f4056;
+  --line: #15303f;
+  --line-strong: #264a60;
+  --ink: #f4f8fa;
+  --secondary: #a9bac8;
+  --muted: #93a6b5;
+  --disabled: #526a7b;
+  --primary: #4fffab;
+  --primary-hover: #86ffc6;
+  --on-primary: #06170f;
+  --accent: #4fffab;
+  --pos: #43e59a;
+  --neg: #ff7a8d;
+  --warn: #f7c948;
+  --info: #86a8ff;
+  --call: #118256;
+  --put: #d13a54;
+  --on-chip: #ffffff;
+  --expiry-1: #4db1f2;
+  --expiry-2: #bb8cff;
+  --expiry-3: #ffa552;
+  --expiry-4: #f283c6;
+  --on-expiry: #06121b;
+  --sidebar: #071420;
+  --sidebar-line: #15303f;
+  --sidebar-active: #13303f;
+  --sidebar-ink: #f4f8fa;
+  --sidebar-muted: #93a6b5;
+  --beacon-pos: #4fffab;
+  --beacon-warn: #f7c948;
+  --beacon-neg: #ff6379;
+}
+
+/* Dark: deep violet with a lilac accent. */
+[data-theme="dusk"] {
+  color-scheme: dark;
+  --canvas: #0d0a1a;
+  --surface: #19142d;
+  --raised: #251e3f;
+  --hover: #312951;
+  --selected: #41356a;
+  --line: #2d2648;
+  --line-strong: #473e6b;
+  --ink: #f7f6fc;
+  --secondary: #bab7d0;
+  --muted: #a19db9;
+  --disabled: #66627e;
+  --primary: #d3adff;
+  --primary-hover: #e0c8ff;
+  --on-primary: #1a1124;
+  --accent: #d3adff;
+  --pos: #54eaa6;
+  --neg: #fe7b90;
+  --warn: #fbce5c;
+  --info: #78bff9;
+  --call: #0d8557;
+  --put: #cf4047;
+  --on-chip: #ffffff;
+  --expiry-1: #6fb6fe;
+  --expiry-2: #f7a062;
+  --expiry-3: #cd87d1;
+  --expiry-4: #57f0df;
+  --on-expiry: #100d1b;
+  --sidebar: #130e25;
+  --sidebar-line: #2d2648;
+  --sidebar-active: #2f254f;
+  --sidebar-ink: #f7f6fc;
+  --sidebar-muted: #a29dbc;
+  --beacon-pos: #52ef98;
+  --beacon-warn: #ffc252;
+  --beacon-neg: #ff7172;
+}
+
+/* Dark: roasted brown with a gold accent. */
+[data-theme="ember"] {
+  color-scheme: dark;
+  --canvas: #130b07;
+  --surface: #21160f;
+  --raised: #2f2119;
+  --hover: #3e2c22;
+  --selected: #52392c;
+  --line: #382920;
+  --line-strong: #564136;
+  --ink: #fcf5f2;
+  --secondary: #ceb5a7;
+  --muted: #b79b8c;
+  --disabled: #7c5f4f;
+  --primary: #fdc44f;
+  --primary-hover: #fedc9f;
+  --on-primary: #1f1401;
+  --accent: #fdc44f;
+  --pos: #78e292;
+  --neg: #fe7d85;
+  --warn: #ffa65f;
+  --info: #7dc3f4;
+  --call: #0d8557;
+  --put: #cf4047;
+  --on-chip: #ffffff;
+  --expiry-1: #6fb6fe;
+  --expiry-2: #f7a062;
+  --expiry-3: #cd87d1;
+  --expiry-4: #57f0df;
+  --on-expiry: #1a0b04;
+  --sidebar: #1a100a;
+  --sidebar-line: #382920;
+  --sidebar-active: #3c291e;
+  --sidebar-ink: #fcf5f2;
+  --sidebar-muted: #ba9a89;
+  --beacon-pos: #52ef98;
+  --beacon-warn: #ffc252;
+  --beacon-neg: #ff7172;
+}
+
+/* Pastel: lilac with a violet accent. */
+[data-theme="lavender"] {
+  color-scheme: light;
+  --canvas: #ebe4fa;
+  --surface: #fcfaff;
+  --raised: #f4effe;
+  --hover: #ede6fd;
+  --selected: #dccdf9;
+  --line: #e7e1f4;
+  --line-strong: #c9bde0;
+  --ink: #271f37;
+  --secondary: #534a65;
+  --muted: #6b627e;
+  --disabled: #a8a0b8;
+  --primary: #6c42c3;
+  --primary-hover: #7b54d6;
+  --on-primary: #ffffff;
+  --accent: #683ebf;
+  --pos: #047643;
+  --neg: #c71f29;
+  --warn: #8b5d01;
+  --info: #0268b5;
+  --call: #0d8557;
+  --put: #cf4047;
+  --on-chip: #ffffff;
+  --expiry-1: #1074c5;
+  --expiry-2: #b05a02;
+  --expiry-3: #9f51a4;
+  --expiry-4: #058075;
+  --on-expiry: #ffffff;
+  --sidebar: #e6dcfb;
+  --sidebar-line: #d6caee;
+  --sidebar-active: #d7c7f8;
+  --sidebar-ink: #271f37;
+  --sidebar-muted: #5b526d;
+  --beacon-pos: #019052;
+  --beacon-warn: #b88300;
+  --beacon-neg: #d64f53;
+}
+
+/* Pastel: blush pink with a plum accent. */
+[data-theme="blossom"] {
+  color-scheme: light;
+  --canvas: #fae1e7;
+  --surface: #fffafb;
+  --raised: #feedf1;
+  --hover: #fde2e8;
+  --selected: #f8c6d3;
+  --line: #f4dee3;
+  --line-strong: #e0b8c2;
+  --ink: #361a22;
+  --secondary: #65454e;
+  --muted: #7f5d66;
+  --disabled: #b89ca3;
+  --primary: #8e2b6b;
+  --primary-hover: #a03c7b;
+  --on-primary: #ffffff;
+  --accent: #8e2b6b;
+  --pos: #027642;
+  --neg: #c7211e;
+  --warn: #8b5d01;
+  --info: #1c66ba;
+  --call: #0d8557;
+  --put: #cf4047;
+  --on-chip: #ffffff;
+  --expiry-1: #1275c6;
+  --expiry-2: #b05a02;
+  --expiry-3: #9f51a4;
+  --expiry-4: #058075;
+  --on-expiry: #ffffff;
+  --sidebar: #fbd7e0;
+  --sidebar-line: #edc5ce;
+  --sidebar-active: #f7bfcd;
+  --sidebar-ink: #361a22;
+  --sidebar-muted: #6d4d55;
+  --beacon-pos: #068f52;
+  --beacon-warn: #b88300;
+  --beacon-neg: #d54e52;
+}
+
+/* Pastel: mint green with a deep teal accent. */
+[data-theme="seafoam"] {
+  color-scheme: light;
+  --canvas: #d5f0e5;
+  --surface: #f6fdfa;
+  --raised: #e5f7f0;
+  --hover: #d5f2e7;
+  --selected: #abe4cf;
+  --line: #d4ebe2;
+  --line-strong: #a3d0bf;
+  --ink: #072b21;
+  --secondary: #36584c;
+  --muted: #4c6f62;
+  --disabled: #90aca1;
+  --primary: #056868;
+  --primary-hover: #147979;
+  --on-primary: #ffffff;
+  --accent: #056868;
+  --pos: #01782d;
+  --neg: #c9222b;
+  --warn: #8d5e05;
+  --info: #1f68bc;
+  --call: #0d8557;
+  --put: #cf4047;
+  --on-chip: #ffffff;
+  --expiry-1: #1275c6;
+  --expiry-2: #b05a02;
+  --expiry-3: #9f51a4;
+  --expiry-4: #058075;
+  --on-expiry: #ffffff;
+  --sidebar: #c5ecdd;
+  --sidebar-line: #b0ddcc;
+  --sidebar-active: #a0e1c9;
+  --sidebar-ink: #072b21;
+  --sidebar-muted: #3f6155;
+  --beacon-pos: #079253;
+  --beacon-warn: #ba8506;
+  --beacon-neg: #d85155;
+}
+
+/* Pastel: cream yellow with an indigo accent. */
+[data-theme="butter"] {
+  color-scheme: light;
+  --canvas: #f6efd1;
+  --surface: #fdfbf3;
+  --raised: #f7f2de;
+  --hover: #f2ebca;
+  --selected: #e6d697;
+  --line: #ebe5cb;
+  --line-strong: #d1c593;
+  --ink: #312108;
+  --secondary: #5e4c34;
+  --muted: #78654b;
+  --disabled: #b2a28d;
+  --primary: #4249af;
+  --primary-hover: #505ac1;
+  --on-primary: #ffffff;
+  --accent: #4249af;
+  --pos: #017b45;
+  --neg: #cd272f;
+  --warn: #926101;
+  --info: #056faf;
+  --call: #0d8557;
+  --put: #cf4047;
+  --on-chip: #ffffff;
+  --expiry-1: #1275c6;
+  --expiry-2: #b05a02;
+  --expiry-3: #9f51a4;
+  --expiry-4: #058075;
+  --on-expiry: #ffffff;
+  --sidebar: #f3e8bd;
+  --sidebar-line: #e4d7a5;
+  --sidebar-active: #e8d78e;
+  --sidebar-ink: #312108;
+  --sidebar-muted: #6b5940;
+  --beacon-pos: #089555;
+  --beacon-warn: #be8805;
+  --beacon-neg: #dc5457;
+}

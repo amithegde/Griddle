@@ -168,7 +168,9 @@ describe("adding to the builder", () => {
     // The desk already holds a long 6000 call.
     expect(desk.addStrategy(pick("Bull Call Spread")!, false)).toBe(true);
     expect(desk.legs.map((leg) => leg.order.quantity)).toEqual([2, 1]);
-    expect(desk.addRefusal(pick("Iron Condor")!)).toMatch("four legs");
+    expect(desk.addRefusal(pick("Iron Condor")!)).toBe(
+      "That would make 6 legs. An order holds up to 4, so remove 2 first.",
+    );
     expect(desk.addStrategy(pick("Iron Condor")!, false)).toBe(false);
     expect(desk.legs).toHaveLength(2);
   });
@@ -178,7 +180,7 @@ describe("adding to the builder", () => {
     expect(desk.addStrategy(pick("Short Straddle")!, false)).toBe(false);
     desk.addLeg(contract(6000, "call"), "sellToOpen");
     expect(desk.legs).toHaveLength(1);
-    expect(desk.notice).toMatch("other side");
+    expect(desk.notice?.text).toMatch("other side");
     // An excluded leg is not in the order.
     desk.toggleExcluded(0);
     expect(desk.addStrategy(pick("Short Straddle")!, false)).toBe(true);

@@ -1313,6 +1313,30 @@ fn pasted_token_errors_never_repeat_the_input() {
     assert!(!printed.contains("leaked") && printed.contains("[redacted]"));
 }
 
+#[test]
+fn an_exported_grant_is_pasted_back_unless_its_sign_in_ended() {
+    let mut grant = store(false, 0).load_grant().unwrap().unwrap();
+    grant.refresh_probe_after = Some(Utc::now());
+    let exported = grant.export().unwrap();
+    let back = TokenGrant::parse(exported.expose()).unwrap();
+    grant.refresh_probe_after = None;
+    assert_eq!(
+        serde_json::to_value(&back).unwrap(),
+        serde_json::to_value(&grant).unwrap()
+    );
+    // An hour-old access token is over; the sign-in is not until its seventh day.
+    let ago = |time| Some(Utc::now() - time);
+    grant.access_token_issued = ago(TimeDelta::hours(1));
+    assert!(grant.export().is_some());
+    grant.refresh_token_issued = ago(TimeDelta::days(7));
+    assert!(grant.export().is_none());
+    grant.access_token_issued = ago(TimeDelta::minutes(29));
+    assert!(grant.export().is_some());
+    grant.token_dictionary.access_token = Default::default();
+    grant.token_dictionary.refresh_token = None;
+    assert!(grant.export().is_none());
+}
+
 #[tokio::test]
 async fn a_revoked_store_releases_no_cached_token() {
     let memory = Arc::new(MemoryStore::new(

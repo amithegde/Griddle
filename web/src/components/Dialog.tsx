@@ -2,6 +2,9 @@ import { useState } from "react";
 
 import type { Confirmation, Desk } from "../desk";
 import { symbolName } from "../format";
+import { Button } from "../ui/Button";
+import { Input } from "../ui/Field";
+import { Modal } from "../ui/Modal";
 
 function heading(confirmation: Confirmation): string {
   switch (confirmation.kind) {
@@ -29,41 +32,40 @@ export function Dialog({ desk }: { desk: Desk }) {
     }
     return "";
   });
+  const text = heading(confirmation);
   return (
-    <div className="backdrop">
+    <Modal title={text} header={false} onClose={() => desk.dismissConfirmation()}>
       <form
-        className="dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label={heading(confirmation)}
+        className="flex flex-col gap-4 p-4"
         onSubmit={(event) => {
           event.preventDefault();
           desk.confirm(input);
         }}
       >
-        <p>{heading(confirmation)}</p>
+        <p>{text}</p>
         {prompt && (
-          <input
-            className="input"
-            aria-label={heading(confirmation)}
-            autoComplete="off"
+          <Input
+            aria-label={text}
+            inputMode="numeric"
             autoFocus
             value={input}
             onChange={(event) => setInput(event.target.value)}
           />
         )}
-        <div className="actions end">
-          <button
+        <div className="flex justify-end gap-2">
+          <Button
             type="button"
-            className="button"
+            size="lg"
             autoFocus={!prompt}
             onClick={() => desk.dismissConfirmation()}
           >
             Back
-          </button>
-          <button className="button primary">Confirm</button>
+          </Button>
+          <Button variant="primary" size="lg">
+            Confirm
+          </Button>
         </div>
       </form>
-    </div>
+    </Modal>
   );
 }

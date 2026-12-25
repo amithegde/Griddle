@@ -3,7 +3,13 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { DEFAULT_CALLBACK_URL, type AppCredentialsSource, type TokenStatus } from "../api.gen";
 import type { Desk } from "../desk";
 import { duration, time, title, UNKNOWN } from "../format";
-import { hasApp, renewable, renewalFailed, tokenSummary } from "./Header";
+import { hasApp, renewable, renewalFailed, tokenSummary } from "../connection";
+import { Button } from "../ui/Button";
+import { Callout } from "../ui/Callout";
+import { Checkbox, control, Field, Input } from "../ui/Field";
+import { Facts, type Fact } from "../ui/Figures";
+import { Modal } from "../ui/Modal";
+import { cx } from "../ui/tone";
 
 /** Fields are masked by style; a browser without it gets password inputs. */
 const masks =
@@ -11,6 +17,11 @@ const masks =
 
 /** The chosen callback URL is not a secret, so this browser remembers it. */
 const CALLBACK_KEY = "griddle.callback";
+
+/** How long the button says it has copied. */
+const COPIED_MS = 2_000;
+
+const FORM = "flex flex-col gap-2.5";
 
 /** Schwab's page gets a small window, centred on this monitor, rather than a tab. */
 function signInWindow(): string {
@@ -42,6 +53,7 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [copied, setCopied] = useState(false);
   const open = useRef(true);
   useEffect(() => {
     open.current = true;
@@ -49,6 +61,12 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
       open.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), COPIED_MS);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
 
   // The values are read once and the fields cleared before anything is sent.
   const take = (field: HTMLInputElement | HTMLTextAreaElement | null) => {
@@ -110,70 +128,82 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
     const pasted = take(token.current);
     const app = takeApp();
     if (pasted === null) {
-      setError("Paste the token JSON.");
+      setError("Paste the token JSON to import.");
       return;
     }
     void run(() => desk.setToken({ token: pasted, ...app }));
   };
+
+  // Goes from the host to the clipboard: never into the page, which could be read.
+  const copyToken = () =>
+    run(async () => {
+      setCopied(false);
+      const exported = await desk.exportToken();
+      if ("error" in exported) return exported.error;
+      try {
+        await navigator.clipboard.writeText(exported.token);
+      } catch {
+        return "The browser did not allow copying. Click this page and try again.";
+      }
+      setCopied(true);
+      return null;
+    });
 
   const hidden = {
     autoComplete: "off",
     autoCorrect: "off",
     spellCheck: false,
     type: masks ? "text" : "password",
-    className: "input secret",
+    className: "secret",
   } as const;
   const status = desk.tokenUnknown ? null : desk.token;
   const now = desk.now();
   const signInLeft = status ? renewable(status, now) : null;
+  // Also while access still works: with them it need not end.
+  const lacksApp =
+    status?.connected === true && !hasApp(status) && (status.refreshExpiresAt ?? 0) > now;
+  const canRenew = signInLeft !== null || lacksApp;
   const saved = desk.token?.savedCredentials === true;
   const pending = desk.token?.signInExpiresAt != null;
   return (
-    <div className="backdrop">
-      <div className="dialog account-dialog" role="dialog" aria-modal="true" aria-label="Schwab connection">
-        <div className="side-title">
-          <strong>Schwab connection</strong>
-          <button className="button" onClick={close}>
-            Close
-          </button>
-        </div>
+    <Modal title="Schwab connection" width="lg" onClose={close}>
+      <div className="flex min-h-0 flex-col gap-3 overflow-y-auto p-4">
         {status && signInLeft !== null && (
-          <p className="warnings">
-            {status.accessExpiresAt !== null && status.accessExpiresAt > now
-              ? "Schwab rejected the access token."
-              : "The access token expired."}{" "}
-            The sign-in lasts {duration(signInLeft)} more, until{" "}
-            {time(status.refreshExpiresAt)}.{" "}
-            {hasApp(status)
-              ? "Schwab refused to renew it: check the app key and secret, then Renew."
-              : "Add the app key and secret below and Renew."}
-          </p>
+          <Callout tone="warn">
+            <p>
+              {status.accessExpiresAt !== null && status.accessExpiresAt > now
+                ? "Schwab rejected the access token."
+                : "The access token expired."}{" "}
+              The sign-in lasts {duration(signInLeft)} more, until {time(status.refreshExpiresAt)}.{" "}
+              {hasApp(status)
+                ? "Schwab refused to renew it: check the app key and secret, then Renew."
+                : "Add the app key and secret below and Renew."}
+            </p>
+          </Callout>
         )}
-        {error && (
-          <p className="neg" role="alert">
-            {error}
-          </p>
+        {(error ?? desk.token?.signInError) && (
+          <Callout tone="neg" role="alert">
+            {error ?? desk.token?.signInError}
+          </Callout>
         )}
-        {!error && desk.token?.signInError && (
-          <p className="neg" role="alert">
-            {desk.token.signInError}
-          </p>
-        )}
-        <div className="account-columns">
-          <section>
+        <div
+          data-columns
+          className="grid gap-4 *:flex *:min-w-0 *:flex-col *:gap-3 md:grid-cols-[1.25fr_1.05fr_0.8fr] md:divide-x md:divide-line md:*:not-last:pr-4"
+        >
+          <section aria-label="Status">
             <Status token={status} now={now} />
             {desk.token?.connected &&
               (confirming ? (
-                <div className="warnings">
+                <Callout tone="warn">
                   <p>
-                    Griddle will forget the token. Schwab is not told and accepts it until it expires.
+                    Griddle will forget the token. Schwab is not told and accepts it until it
+                    expires.
                   </p>
-                  <div className="actions">
-                    <button className="button" autoFocus onClick={() => setConfirming(false)}>
+                  <div className="flex gap-2">
+                    <Button autoFocus onClick={() => setConfirming(false)}>
                       Back
-                    </button>
-                    <button
-                      className="button"
+                    </Button>
+                    <Button
                       disabled={busy}
                       onClick={() => {
                         setConfirming(false);
@@ -181,152 +211,170 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
                       }}
                     >
                       Forget token
-                    </button>
+                    </Button>
                   </div>
-                </div>
+                </Callout>
               ) : (
-                <button className="button" disabled={busy} onClick={() => setConfirming(true)}>
+                <Button
+                  className="self-start"
+                  disabled={busy}
+                  onClick={() => setConfirming(true)}
+                >
                   Invalidate token…
-                </button>
+                </Button>
               ))}
           </section>
-          <section>
-            <form onSubmit={signIn} autoComplete="off">
-              <label>
-                App key
-                <input ref={appKey} {...hidden} />
-              </label>
-              <label>
-                App secret
-                <input ref={appSecret} {...hidden} />
-              </label>
-              <label className="check">
-                <input ref={remember} type="checkbox" />
-                Remember on this computer (encrypted)
-              </label>
-              <label className="check">
-                <input
-                  type="checkbox"
-                  checked={desk.token?.autoRefresh === true}
-                  disabled={busy || !status}
-                  onChange={(event) => {
-                    const enabled = event.target.checked;
-                    void run(() => desk.setAutoRefresh(enabled));
-                  }}
-                />
-                Refresh the access token automatically
-              </label>
+          <section aria-label="Sign in">
+            <form className={FORM} onSubmit={signIn} autoComplete="off">
+              <Field label="App key">
+                <Input ref={appKey} {...hidden} />
+              </Field>
+              <Field label="App secret">
+                <Input ref={appSecret} {...hidden} />
+              </Field>
+              <Checkbox ref={remember} label="Remember on this computer (encrypted)" />
+              <Checkbox
+                label="Refresh the access token automatically"
+                checked={desk.token?.autoRefresh === true}
+                disabled={busy || !status}
+                onChange={(event) => {
+                  const enabled = event.target.checked;
+                  void run(() => desk.setAutoRefresh(enabled));
+                }}
+              />
               {/* Unreadable credentials have their own warning, with the same remedy. */}
               {status?.autoRefresh &&
                 status.connected &&
                 !status.refreshAvailable &&
                 status.appCredentials !== "unreadable" && (
-                  <p className="warn small">
+                  <p className="text-sm text-warn">
                     {hasApp(status)
                       ? "Automatic refresh needs a sign-in that has not ended: connect with Schwab again."
-                      : "Automatic refresh needs the app key and secret: connect again with them."}
+                      : lacksApp
+                        ? "Automatic refresh needs the app key and secret: enter them above and Renew."
+                        : "Automatic refresh needs the app key and secret: connect again with them."}
                   </p>
                 )}
               {desk.token?.appCredentials === "unreadable" && (
-                <p className="warn small">
+                <p className="text-sm text-warn">
                   The saved app credentials cannot be read. Enter them again, or forget them.
                 </p>
               )}
               {status?.appCredentials === "entered" && signInLeft === null ? (
-                <p className="pos small">
-                  The app key and secret are held in the host's memory. Connect with Schwab reuses them
-                  when these are empty.
+                <p className="text-sm text-pos">
+                  The app key and secret are held in the host's memory. Connect with Schwab reuses
+                  them when these are empty.
                 </p>
               ) : (
                 status?.appCredentials === "saved" &&
                 signInLeft === null && (
-                  <p className="muted small">Saved credentials are used when these are empty.</p>
+                  <p className="text-sm text-muted">
+                    Saved credentials are used when these are empty.
+                  </p>
                 )
               )}
-              {(saved || signInLeft !== null) && (
-                <div className="actions account-row">
+              {(saved || canRenew) && (
+                <div className="flex gap-2">
                   {saved && (
-                    <button
+                    <Button
                       type="button"
-                      className="button"
                       disabled={busy}
                       onClick={() => void run(() => desk.forgetCredentials())}
                     >
                       Forget saved credentials
-                    </button>
+                    </Button>
                   )}
-                  {signInLeft !== null && (
-                    <button type="button" className="button" disabled={busy} onClick={renew}>
+                  {canRenew && (
+                    <Button type="button" disabled={busy} onClick={renew}>
                       Renew
-                    </button>
+                    </Button>
                   )}
                 </div>
               )}
-              <label>
-                Callback URL
-                <input
+              <Field
+                label="Callback URL"
+                hint="Register exactly this on your Schwab app. Your browser will warn about the certificate of the page Schwab returns to, which Griddle made itself: continue to it."
+              >
+                <Input
                   ref={callback}
-                  className="input"
-                  autoComplete="off"
                   spellCheck={false}
                   defaultValue={window.localStorage.getItem(CALLBACK_KEY) ?? DEFAULT_CALLBACK_URL}
                 />
-              </label>
-              <p className="muted small">
-                Register exactly this on your Schwab app. Your browser will warn about the certificate
-                of the page Schwab returns to, which Griddle made itself: continue to it.
-              </p>
-              <button className="button primary" disabled={busy} autoFocus>
+              </Field>
+              <Button variant="primary" size="lg" disabled={busy} autoFocus>
                 Connect with Schwab
-              </button>
+              </Button>
             </form>
             {pending && (
-              <form onSubmit={finish} autoComplete="off">
+              <form className={FORM} onSubmit={finish} autoComplete="off">
                 <p role="status">Waiting for Schwab. Finish signing in on its page.</p>
                 {desk.signInPage && (
-                  <p className="small">
+                  <p className="text-sm">
                     No sign-in window?{" "}
-                    <a href={desk.signInPage} target="_blank" rel="noopener noreferrer">
+                    <a
+                      href={desk.signInPage}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-info underline"
+                    >
                       Open Schwab's sign-in page
                     </a>
                   </p>
                 )}
-                <label htmlFor="redirect-address">If that page cannot connect, paste its address</label>
-                <div className="actions account-row">
-                  <input id="redirect-address" ref={redirect} {...hidden} />
-                  <button className="button" disabled={busy}>
-                    Finish sign-in
-                  </button>
-                </div>
+                <Field label="If that page cannot connect, paste its address">
+                  <Input ref={redirect} {...hidden} />
+                </Field>
+                <Button className="self-start" disabled={busy}>
+                  Finish sign-in
+                </Button>
               </form>
             )}
           </section>
-          <section>
-            <form onSubmit={connect} autoComplete="off">
-              <label>
-                Or paste token JSON
+          <section aria-label="Token">
+            <form className={FORM} onSubmit={connect} autoComplete="off">
+              <Field label="Import token">
                 <textarea
                   ref={token}
-                  className="input secret"
-                  rows={3}
+                  className={cx(control, "h-20 resize-y py-1.5 secret")}
+                  placeholder="Paste token JSON"
                   autoComplete="off"
                   autoCorrect="off"
                   spellCheck={false}
                 />
-              </label>
-              {!masks && <p className="warn small">This browser shows the pasted token as text.</p>}
-              <p className="muted small">
-                The token stays in the host's memory and is lost when the host stops. Without an app key
-                and secret it cannot be refreshed.
+              </Field>
+              {!masks && (
+                <p className="text-sm text-warn">This browser shows the pasted token as text.</p>
+              )}
+              <p className="text-xs text-muted">
+                The token stays in the host's memory and is lost when the host stops. Without an app
+                key and secret it cannot be refreshed.
               </p>
-              <button className="button" disabled={busy}>
-                Connect token
-              </button>
+              <Button className="self-start" disabled={busy}>
+                Import token
+              </Button>
             </form>
+            {desk.token?.connected && (
+              <div role="group" aria-label="Export token" className={cx(FORM, "border-t border-line pt-3")}>
+                <span className="text-sm text-secondary">Export token</span>
+                <p className="text-xs text-muted">
+                  Copies the token JSON to import elsewhere, without the app key and secret. It
+                  gives access to your Schwab account until the access token expires, or until the
+                  sign-in ends with that key and secret. Clear your clipboard afterwards.
+                </p>
+                <Button
+                  icon={copied ? "check" : "copy"}
+                  className="self-start"
+                  disabled={busy}
+                  onClick={() => void copyToken()}
+                >
+                  <span role="status">{copied ? "Copied" : "Copy token"}</span>
+                </Button>
+              </div>
+            )}
           </section>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -339,21 +387,22 @@ function Status({ token, now }: { token: TokenStatus | null; now: number }) {
   const down = !token?.validUntil || token.validUntil <= now;
   const failed = connected && renewalFailed(token);
   const access = !connected
-    ? ""
+    ? undefined
     : down
       ? "neg"
       : failed
         ? "warn"
         : (token.accessExpiresAt ?? 0) > now
           ? "pos"
-          : "";
+          : undefined;
   const grant =
     !connected || token.refreshExpiresAt === null
-      ? ""
+      ? undefined
       : token.refreshExpiresAt > now
         ? "pos"
         : "neg";
-  const rows: [string, string, string?][] = [
+  const rows: Fact[] = [
+    ["Status", summary, tone],
     ["Access token issued", when(token?.accessIssuedAt)],
     ["Access token expires", when(token?.accessExpiresAt), access],
     ["Refresh grant issued", when(token?.refreshIssuedAt)],
@@ -363,30 +412,17 @@ function Status({ token, now }: { token: TokenStatus | null; now: number }) {
       !connected
         ? UNKNOWN
         : token.refreshAvailable
-          ? `${token.autoRefresh ? `${token.autoRefreshLeadMinutes} minutes before expiry` : "Only when a request needs it"}, with ${sources[token.appCredentials]}`
+          ? `${token.autoRefresh ? `Every ${token.autoRefreshSeconds / 60} minutes` : "Only when a request needs it"}, with ${sources[token.appCredentials]}`
           : "No. Validity ends at access expiry.",
-      !connected ? "" : !token.refreshAvailable || down ? "neg" : failed ? "warn" : "pos",
+      !connected ? undefined : !token.refreshAvailable || down ? "neg" : failed ? "warn" : "pos",
     ],
     [
       "Last refresh",
       token?.lastRefresh
         ? `${title(token.lastRefresh.outcome)} · ${when(token.lastRefresh.at)}`
         : UNKNOWN,
-      token?.lastRefresh ? (token.lastRefresh.outcome === "succeeded" ? "pos" : "neg") : "",
+      token?.lastRefresh ? (token.lastRefresh.outcome === "succeeded" ? "pos" : "neg") : undefined,
     ],
   ];
-  return (
-    <dl className="token-status">
-      <div>
-        <dt>Status</dt>
-        <dd className={tone}>{summary}</dd>
-      </div>
-      {rows.map(([name, value, rowTone]) => (
-        <div key={name}>
-          <dt>{name}</dt>
-          <dd className={rowTone}>{value}</dd>
-        </div>
-      ))}
-    </dl>
-  );
+  return <Facts label="Token status" facts={rows} />;
 }

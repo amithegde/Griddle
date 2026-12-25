@@ -75,6 +75,16 @@ pub struct SetTokenRequest {
     pub remember: bool,
 }
 
+/// The connected token, for the user to move to another host. The only response
+/// that carries one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ExportTokenResponse {
+    /// The token JSON text that `SetTokenRequest` takes.
+    pub token: SecretText,
+}
+
 /// Starts a sign-in on Schwab's page. Any earlier attempt is cancelled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -156,8 +166,8 @@ pub struct TokenStatus {
     /// The host refreshes the access token before it expires, when it can.
     /// The user's setting, whatever token is connected.
     pub auto_refresh: bool,
-    /// How long before the access token's expiry that refresh happens.
-    pub auto_refresh_lead_minutes: u32,
+    /// How often that refresh runs.
+    pub auto_refresh_seconds: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

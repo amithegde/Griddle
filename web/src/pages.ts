@@ -8,19 +8,50 @@ export const PAGES = {
   builder: "Builder",
   analytics: "Analytics",
   jobs: "Jobs",
+  settings: "Settings",
 } as const;
 export type Page = keyof typeof PAGES;
 
 export const pageHref = (page: Page): string => `#/${page}`;
 
-/** The builder, for any fragment that names no other page. */
-const current = (): Page =>
-  (Object.keys(PAGES) as Page[]).find((page) => pageHref(page) === window.location.hash) ??
-  "builder";
+/** The pages that can be the default one. */
+export const HOME_PAGES = ["positions", "builder", "analytics", "jobs"] as const;
+export type HomePage = (typeof HOME_PAGES)[number];
+
+const KEY = "griddle.home";
+const listeners = new Set<() => void>();
+
+const home = (): HomePage =>
+  HOME_PAGES.find((page) => page === window.localStorage.getItem(KEY)) ?? "positions";
+
+export function setHome(page: HomePage): void {
+  window.localStorage.setItem(KEY, page);
+  for (const listener of listeners) listener();
+}
+
+const named = (): Page | undefined =>
+  (Object.keys(PAGES) as Page[]).find((page) => pageHref(page) === window.location.hash);
+
+/**
+ * Names the default page in an address that names none, so that a later change
+ * of the default, here or in another tab, does not switch the page in view.
+ */
+export function openHome(): void {
+  if (!named()) window.history.replaceState(null, "", pageHref(home()));
+}
+
+/** The default page, for any fragment that names no page. */
+const current = (): Page => named() ?? home();
 
 function subscribe(listener: () => void): () => void {
   window.addEventListener("hashchange", listener);
-  return () => window.removeEventListener("hashchange", listener);
+  listeners.add(listener);
+  return () => {
+    window.removeEventListener("hashchange", listener);
+    listeners.delete(listener);
+  };
 }
+
+export const useHome = (): HomePage => useSyncExternalStore(subscribe, home);
 
 export const usePage = (): Page => useSyncExternalStore(subscribe, current);

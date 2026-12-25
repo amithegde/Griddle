@@ -53,6 +53,28 @@ export function nearest<T>(entries: T[], price: number, strikeOf: (entry: T) => 
 }
 
 /**
+ * The left edge for a box wanted centred on `center`: there if it is free, else
+ * in the nearest gap within `[from, to]` that keeps it `gap` clear of what is
+ * `taken`. Null when nothing holds it.
+ */
+export function placeBeside(
+  center: number,
+  width: number,
+  taken: [from: number, to: number][],
+  gap: number,
+  [from, to]: [number, number],
+): number | null {
+  const wanted = Math.min(Math.max(center - width / 2, from), to - width);
+  const free = [wanted, ...taken.flatMap(([left, right]) => [left - gap - width, right + gap])].filter(
+    (at) =>
+      at >= from &&
+      at + width <= to &&
+      taken.every(([left, right]) => at + width + gap <= left || at >= right + gap),
+  );
+  return nearest(free, wanted, (at) => at) ?? null;
+}
+
+/**
  * Left edges for boxes wanted centred on `centers`, shifted as little as
  * needed to stay `gap` apart and, where they fit, within `[from, to]`.
  */

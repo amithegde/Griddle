@@ -412,6 +412,10 @@ fn vol_provenance_and_unavailable_points() {
         FRONT_MS
     );
     assert_eq!(CurveDates::new(1, 0, None), None);
+    let halfway = CurveDates::new(0, 800, None).unwrap();
+    assert_eq!((halfway.projected_ms(), halfway.later_ms()), (400, 700));
+    let at_expiry = CurveDates::new(0, 800, Some(800)).unwrap();
+    assert_eq!(at_expiry.later_ms(), 800);
     let values = leg_values(
         american,
         &[74_000_000, -1],
@@ -425,6 +429,7 @@ fn vol_provenance_and_unavailable_points() {
         LegValues {
             current: None,
             projected: None,
+            later: None,
             front_expiry: Some(200_000)
         }
     );

@@ -57,7 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "DRY RUN: orders are not sent to Schwab."
         }
     );
-    println!("Not connected to Schwab. Connect using the user icon in the web app.");
+    println!("Not connected to Schwab. Connect using the Schwab button in the web app.");
     if args.open {
         let url = format!(
             "http://{address}/#code={}",

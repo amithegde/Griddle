@@ -118,7 +118,7 @@ impl From<griddle_schwab::Error> for Failure {
             Error::AuthorizationRequired => Self(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::BrokerAuthRequired,
-                "Schwab authorization required. Connect using the user icon.",
+                "Schwab authorization required. Connect using the Schwab button.",
             ),
             Error::RateLimited | Error::Http { status: 429, .. } => Self(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -246,6 +246,7 @@ impl Host {
                     .delete(session::delete),
             )
             .route(routes::TOKEN_APP, post(session::add_app))
+            .route(routes::TOKEN_EXPORT, post(session::export))
             .route(routes::TOKEN_AUTO_REFRESH, post(session::set_auto_refresh))
             .route(routes::JOBS, get(job_control::list))
             .route(routes::JOB_HISTORY, get(job_control::runs))

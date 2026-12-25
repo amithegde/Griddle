@@ -68,11 +68,12 @@ export const contractName = (contract: OptionContract): string =>
 /** `dryRun` reads as `DryRun`, like the other host enums shown to the user. */
 export const title = (value: string): string => value.charAt(0).toUpperCase() + value.slice(1);
 
+/** What traders call each instruction, and what that stands for. */
 export const instructionName = {
-  buyToOpen: "Buy to open",
-  sellToOpen: "Sell to open",
-  buyToClose: "Buy to close",
-  sellToClose: "Sell to close",
+  buyToOpen: ["BTO", "Buy to open"],
+  sellToOpen: ["STO", "Sell to open"],
+  buyToClose: ["BTC", "Buy to close"],
+  sellToClose: ["STC", "Sell to close"],
 } as const;
 
 export const effectName: Record<PriceEffect, string> = {
@@ -237,6 +238,13 @@ export function easternTime(ms: number): EasternTime {
 export function daysBetween(from: number, to: number): number {
   const midnight = (ms: number) => Date.parse(`${easternTime(ms).date}T00:00:00Z`);
   return Math.round((midnight(to) - midnight(from)) / 86_400_000);
+}
+
+/** `40m`, `9h` or, from a day on, `6d` as the calendar counts them. */
+export function timeUntil(from: number, to: number): string {
+  const minutes = Math.max(0, Math.round((to - from) / 60_000));
+  if (minutes < 60) return `${minutes}m`;
+  return minutes < 1440 ? `${Math.round(minutes / 60)}h` : `${daysBetween(from, to)}d`;
 }
 
 /** `Thu Dec 31 16:00 ET`. */

@@ -25,22 +25,22 @@ const TRACKING_SECONDS: RangeInclusive<u32> = orders::TRACKING_INTERVAL.as_secs(
 const TRACKING_PAUSED: &str = "orderTracking.paused";
 const TRACKING_INTERVAL: &str = "orderTracking.intervalSeconds";
 
-const CHECK_SECONDS: RangeInclusive<u32> = 15..=120;
-const CHECK_DEFAULT: u32 = 30;
-const CHECK_INTERVAL: &str = "tokenRefresh.intervalSeconds";
-/// Below the 30 minutes an access token lasts.
-const LEAD_MINUTES: RangeInclusive<u32> = 3..=25;
-const LEAD_DEFAULT: u32 = 5;
-const LEAD: &str = "tokenRefresh.leadMinutes";
+/// Whole minutes, below the 30 an access token lasts.
+const REFRESH_SECONDS: RangeInclusive<u32> = 300..=1_500;
+/// Databases may also hold `tokenRefresh.intervalSeconds` and
+/// `tokenRefresh.leadMinutes`, which meant something else and are not read.
+const REFRESH_INTERVAL: &str = "tokenRefresh.everySeconds";
+/// How soon a scheduled renewal that failed is tried again.
+const REFRESH_RETRY: Duration = Duration::from_secs(60);
+/// A token must outlast the next run by this much to be left until then.
+const REFRESH_MARGIN_SECONDS: u32 = 60;
 
-/// Even the longest wait between checks leaves a minute to renew in, so no
-/// allowed schedule lets the token expire unnoticed.
-const _: () = assert!(*LEAD_MINUTES.start() * 60 >= *CHECK_SECONDS.end() + 60);
+/// A token just renewed always lasts until the next run.
+const _: () = assert!(*REFRESH_SECONDS.end() + REFRESH_MARGIN_SECONDS < 30 * 60);
 
 struct Config {
     enabled: bool,
     interval_seconds: u32,
-    lead_minutes: Option<u32>,
 }
 
 impl Config {
@@ -74,7 +74,10 @@ impl Host {
             jobs::schedule(
                 self.slot(job).clone(),
                 std::sync::Arc::downgrade(&self.0),
-                move |inner| Host(inner).timing(job),
+                move |inner| {
+                    let host = Host(inner);
+                    host.timing(job, host.waiting_for(job))
+                },
                 move |inner| Host(inner).run_job(job, JobTrigger::Scheduled),
             );
         }
@@ -95,28 +98,41 @@ impl Host {
                     *TRACKING_SECONDS.start(),
                     &TRACKING_SECONDS,
                 )?,
-                lead_minutes: None,
             },
             JobId::TokenRefresh => Config {
                 enabled: db.flag(AUTO_REFRESH)?,
-                interval_seconds: number(db, CHECK_INTERVAL, CHECK_DEFAULT, &CHECK_SECONDS)?,
-                lead_minutes: Some(self.lead_minutes()?),
+                interval_seconds: self.refresh_seconds()?,
             },
         })
     }
 
-    /// How long before expiry the token is renewed, when that is on.
-    pub(crate) fn lead_minutes(&self) -> Result<u32> {
-        number(&self.0.db, LEAD, LEAD_DEFAULT, &LEAD_MINUTES)
+    /// How often the token is renewed, when that is on.
+    pub(crate) fn refresh_seconds(&self) -> Result<u32> {
+        let (db, bounds) = (&self.0.db, &REFRESH_SECONDS);
+        number(db, REFRESH_INTERVAL, *bounds.end(), bounds)
+    }
+
+    /// A token with less than this left is not left until the next run.
+    pub(crate) fn refresh_margin(&self) -> Result<Duration> {
+        let seconds = self.refresh_seconds()? + REFRESH_MARGIN_SECONDS;
+        Ok(Duration::from_secs(seconds.into()))
+    }
+
+    /// What `job` cannot run on its schedule without.
+    fn waiting_for(&self, job: JobId) -> Option<api::JobNeed> {
+        match job {
+            JobId::OrderTracking => None,
+            JobId::TokenRefresh => self.session().renewal_need(),
+        }
     }
 
     /// Unreadable settings leave a job as it is out of the box.
-    fn timing(&self, job: JobId) -> Timing {
-        self.config(job).map_or_else(
+    fn timing(&self, job: JobId, waiting_for: Option<api::JobNeed>) -> Timing {
+        let mut timing = self.config(job).map_or_else(
             |_| {
                 let (enabled, seconds) = match job {
                     JobId::OrderTracking => (true, *TRACKING_SECONDS.start()),
-                    JobId::TokenRefresh => (false, CHECK_DEFAULT),
+                    JobId::TokenRefresh => (false, *REFRESH_SECONDS.end()),
                 };
                 Timing {
                     enabled,
@@ -124,18 +140,24 @@ impl Host {
                 }
             },
             |config| config.timing(),
-        )
+        );
+        timing.enabled &= waiting_for.is_none();
+        if job == JobId::TokenRefresh && self.slot(job).unfinished() {
+            timing.every = REFRESH_RETRY;
+        }
+        timing
     }
 
-    /// Has a job's schedule take up a changed setting.
-    pub(crate) fn reschedule(&self, job: JobId) {
-        self.slot(job).reschedule();
+    /// Has the token refresh look at the token now: it, the app credentials or
+    /// the setting changed, and access may end before the run that was next.
+    pub(crate) fn refresh_soon(&self) {
+        self.slot(JobId::TokenRefresh).run_soon();
     }
 
     /// One run of `job`, recorded.
     async fn run_job(self, job: JobId, trigger: JobTrigger) {
         let host = self.clone();
-        let run = jobs::perform(name(job), trigger, move |log| async move {
+        let run = jobs::perform(name(job), self.slot(job), trigger, move |log| async move {
             match job {
                 JobId::OrderTracking => host.track_orders(&log).await,
                 JobId::TokenRefresh => host.refresh_token(trigger, &log).await,
@@ -183,6 +205,7 @@ impl Host {
     fn job(&self, id: JobId) -> Result<api::Job> {
         let config = self.config(id)?;
         let slot = self.slot(id);
+        let waiting_for = self.waiting_for(id);
         let setting = |value, bounds: &RangeInclusive<u32>| api::JobSetting {
             value,
             min: *bounds.start(),
@@ -196,14 +219,12 @@ impl Host {
                 config.interval_seconds,
                 match id {
                     JobId::OrderTracking => &TRACKING_SECONDS,
-                    JobId::TokenRefresh => &CHECK_SECONDS,
+                    JobId::TokenRefresh => &REFRESH_SECONDS,
                 },
             ),
-            lead_minutes: config
-                .lead_minutes
-                .map(|value| setting(value, &LEAD_MINUTES)),
+            waiting_for,
             next_run_at: slot
-                .next_run_in(config.timing())
+                .next_run_in(self.timing(id, waiting_for))
                 .map(|wait| now() + wait.as_millis() as i64),
             last_run: history(&self.0.db, id, 1)?.pop(),
         })
@@ -236,29 +257,22 @@ impl Host {
                     "Order tracking runs every 15 to 900 seconds",
                 ),
                 JobId::TokenRefresh => (
-                    CHECK_INTERVAL,
-                    CHECK_SECONDS,
-                    "Token refresh checks every 15 to 120 seconds",
+                    REFRESH_INTERVAL,
+                    REFRESH_SECONDS,
+                    "Token refresh runs every 5 to 25 whole minutes",
                 ),
             };
-            if !bounds.contains(&seconds) {
+            let whole = job != JobId::TokenRefresh || seconds % 60 == 0;
+            if !bounds.contains(&seconds) || !whole {
                 return Err(Failure::invalid(refusal));
             }
             settings.push((setting, seconds.into()));
         }
-        if let Some(minutes) = change.lead_minutes {
-            if job != JobId::TokenRefresh {
-                return Err(Failure::invalid("This job has no lead time"));
-            }
-            if !LEAD_MINUTES.contains(&minutes) {
-                return Err(Failure::invalid(
-                    "Token refresh renews 3 to 25 minutes before expiry",
-                ));
-            }
-            settings.push((LEAD, minutes.into()));
-        }
         self.0.db.save_settings(&settings)?;
-        self.reschedule(job);
+        match job {
+            JobId::OrderTracking => self.slot(job).reschedule(),
+            JobId::TokenRefresh => self.refresh_soon(),
+        }
         Ok(())
     }
 }

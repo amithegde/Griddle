@@ -10,7 +10,7 @@ use axum::{Json, extract::State, http::StatusCode};
 use griddle_api as api;
 use griddle_schwab::{
     AppCredentials, AppSource, ClientConfig, DpapiStore, Error, MemoryStore, Position,
-    RefreshOutcome, SchwabClient, TokenGrant,
+    RefreshOutcome, SchwabClient, TokenGrant, TokenStore,
 };
 use uuid::Uuid;
 
@@ -87,6 +87,22 @@ impl Session {
         Ok(account)
     }
 
+    /// What the access token cannot be renewed without, if anything.
+    pub fn renewal_need(&self) -> Option<api::JobNeed> {
+        if !self.store.has_grant() {
+            return Some(api::JobNeed::Connection);
+        }
+        // First, because the app key and secret alone would not renew it.
+        if !self.store.sign_in_lasts() {
+            return Some(api::JobNeed::SignIn);
+        }
+        matches!(
+            self.store.app_source(),
+            AppSource::None | AppSource::Unreadable
+        )
+        .then_some(api::JobNeed::AppCredentials)
+    }
+
     /// Without what the host knows beyond this session.
     async fn token_status(&self) -> Result<api::TokenStatus> {
         let auth = self.broker.auth_status().await?;
@@ -139,7 +155,7 @@ impl Session {
             sign_in_expires_at: None,
             sign_in_error: None,
             auto_refresh: false,
-            auto_refresh_lead_minutes: 0,
+            auto_refresh_seconds: 0,
         })
     }
 
@@ -202,18 +218,21 @@ impl Host {
 
     /// Returns the previous session, for the caller to retire.
     pub(crate) fn swap_session(&self, next: Arc<Session>) -> Arc<Session> {
-        std::mem::replace(
+        let previous = std::mem::replace(
             &mut *self
                 .0
                 .session
                 .write()
                 .unwrap_or_else(PoisonError::into_inner),
             next,
-        )
+        );
+        self.refresh_soon();
+        previous
     }
 
-    /// One run of the token refresh job. A manual run does not wait for the
-    /// lead time; it is otherwise bound by the same rules.
+    /// One run of the token refresh job. A scheduled run leaves a token
+    /// that outlasts the next one; a manual run does not, and is otherwise bound
+    /// by the same rules.
     pub(crate) async fn refresh_token(&self, trigger: api::JobTrigger, log: &Log) -> Report {
         const UNREADABLE: &str = "The token status could not be read";
         let scheduled = trigger == api::JobTrigger::Scheduled;
@@ -231,14 +250,13 @@ impl Host {
         if !before.app_credentials_present {
             return Report::skipped("No app key and secret to renew with");
         }
-        let Ok(minutes) = self.lead_minutes() else {
-            const SETTINGS: &str = "The lead time could not be read";
-            log.error(SETTINGS);
-            return Report::failed(SETTINGS);
-        };
-        let lead = chrono::TimeDelta::minutes(minutes.into());
         let margin = if scheduled {
-            Duration::from_secs(u64::from(minutes) * 60)
+            let Ok(margin) = self.refresh_margin() else {
+                const SETTINGS: &str = "The schedule could not be read";
+                log.error(SETTINGS);
+                return Report::failed(SETTINGS);
+            };
+            margin
         } else {
             Duration::MAX
         };
@@ -307,12 +325,18 @@ impl Host {
                 Report::skipped("The connected token cannot be refreshed")
             }
             (None, Ok(())) => match expiry {
-                Some(expiry) if scheduled && after.access_usable && expiry - asked_at >= lead => {
-                    Report::skipped(format!("Not due until {}", eastern(expiry - lead)))
+                Some(expiry)
+                    if after.access_usable
+                        && (expiry - asked_at)
+                            .to_std()
+                            .is_ok_and(|left| left >= margin) =>
+                {
+                    Report::skipped(format!("Not needed yet; expires {}", eastern(expiry)))
                 }
                 _ => Report::skipped(
                     "Waiting after a refresh that was refused or brought no later expiry",
-                ),
+                )
+                .unfinished(),
             },
         }
     }
@@ -340,7 +364,7 @@ pub(crate) async fn status(State(host): State<Host>) -> Result<Json<api::TokenSt
     status.sign_in_expires_at = expires_at;
     status.sign_in_error = error.map(str::to_owned);
     status.auto_refresh = host.0.db.flag(AUTO_REFRESH)?;
-    status.auto_refresh_lead_minutes = host.lead_minutes()?;
+    status.auto_refresh_seconds = host.refresh_seconds()?;
     Ok(Json(status))
 }
 
@@ -351,7 +375,7 @@ pub(crate) async fn set_auto_refresh(
     host.0
         .db
         .save_settings(&[(AUTO_REFRESH, request.enabled.into())])?;
-    host.reschedule(api::JobId::TokenRefresh);
+    host.refresh_soon();
     status(State(host)).await
 }
 
@@ -370,6 +394,22 @@ pub(crate) async fn set(
     }
     host.connect(grant, app).await?;
     status(State(host)).await
+}
+
+/// The one response that carries the token, and only when the user asks for it.
+/// App credentials are never part of it.
+pub(crate) async fn export(State(host): State<Host>) -> Result<Json<api::ExportTokenResponse>> {
+    let token = host
+        .session()
+        .store
+        .load_grant()?
+        .and_then(|grant| grant.export())
+        .ok_or(Failure::missing(
+            "There is no usable Schwab token to export. Connect with Schwab again.",
+        ))?;
+    Ok(Json(api::ExportTokenResponse {
+        token: token.expose().to_owned().into(),
+    }))
 }
 
 /// Keeps the connected token, adds the app credentials and renews it.
@@ -396,6 +436,7 @@ pub(crate) async fn add_app(
             other => other.into(),
         })?;
     session.store.set_app(app.clone());
+    host.refresh_soon();
     if request.remember {
         // Locked, so that credentials forgotten meanwhile stay forgotten.
         let sign_ins = host.sign_ins();

@@ -1,6 +1,7 @@
 import type { Desk, StrikeRow } from "../desk";
 import { dayName, known, price, strike } from "../format";
-import { Menu, type Anchor } from "./Menu";
+import { Menu, MenuItem, MenuTitle, type Anchor } from "../ui/Menu";
+import { cx } from "../ui/tone";
 
 const CHOICES = [
   ["buyToOpen", "call"],
@@ -24,31 +25,30 @@ export function AddMenu({
   const title = `${strike(row.strike)}${expiry ? ` · ${dayName(expiry.date)}` : ""}`;
   return (
     <Menu anchor={anchor} label={`Add at ${title}`} onClose={onClose}>
-      <div className="menu-title">{title}</div>
+      <MenuTitle>{title}</MenuTitle>
       {CHOICES.map(([instruction, right]) => {
         const entry = row[right];
         const buy = instruction === "buyToOpen";
         return (
-          <button
+          <MenuItem
             key={`${instruction} ${right}`}
-            role="menuitem"
-            className="menu-item"
+            end={`${known(entry?.quote?.bid, price)} / ${known(entry?.quote?.ask, price)}`}
             disabled={!entry || !desk.health}
             onClick={() => {
               onClose();
               if (entry) desk.addLeg(entry.contract, instruction);
             }}
           >
-            <span>
-              {buy ? "Buy" : "Sell"}{" "}
-              <span className={right === "call" ? "pos" : "neg"}>
-                {right === "call" ? "Call" : "Put"}
-              </span>
+            {buy ? "Buy" : "Sell"}{" "}
+            <span
+              className={cx(
+                "ml-1 inline-block rounded-full px-2 text-xs leading-5 font-semibold text-on-chip",
+                right === "call" ? "bg-call" : "bg-put",
+              )}
+            >
+              {right === "call" ? "Call" : "Put"}
             </span>
-            <span className="menu-quote">
-              {known(entry?.quote?.bid, price)} / {known(entry?.quote?.ask, price)}
-            </span>
-          </button>
+          </MenuItem>
         );
       })}
     </Menu>

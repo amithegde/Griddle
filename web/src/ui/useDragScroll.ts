@@ -34,8 +34,10 @@ export function useDragScroll<T extends HTMLElement>() {
     if (!element) return;
     const wheel = (event: WheelEvent) => {
       if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
-      event.preventDefault();
+      const before = element.scrollLeft;
       element.scrollLeft += event.deltaY;
+      // At its end the wheel is the page's again.
+      if (element.scrollLeft !== before) event.preventDefault();
     };
     element.addEventListener("wheel", wheel, { passive: false });
     window.addEventListener("resize", measure);

@@ -1,29 +1,33 @@
 import { describe, expect, it } from "vitest";
 
-import { niceTicks, stepDecimals } from "./chart";
+import { axisTicks, nearestBy, plotArea, xScale } from "./charts/scale";
 import { breakevenText } from "./components/Stats";
-import { menuPosition } from "./components/Menu";
+import { menuPosition } from "./ui/Menu";
 import { daysBetween, groupedPrice, monthName, shortDate, valuationTime } from "./format";
 import { cellText, convert, measureScale, valueText, type Scale } from "./measure";
-import { clampCenter, commonStep, labelStep, spread } from "./strikes";
+import { clampCenter, commonStep, labelStep, placeBeside, spread } from "./strikes";
 import { heat, runs, tableSize } from "./table";
 
 describe("chart ticks", () => {
-  it("steps by 1, 2 or 5 and stays inside the range", () => {
-    expect(niceTicks(-2400, 2600, 8)).toEqual({
-      step: 1000,
+  const plot = plotArea({ width: 500, height: 300 }, { left: 0, right: 0, top: 0, bottom: 0 });
+
+  it("are round, stay in range and have the decimals that tell them apart", () => {
+    expect(axisTicks(xScale(plot, -2400, 2600), 100)).toEqual({
       values: [-2000, -1000, 0, 1000, 2000],
+      decimals: 0,
     });
-    expect(niceTicks(7338, 7522, 10).step).toBe(20);
-    expect(niceTicks(0.1, 0.9, 4).values.map((value) => value.toFixed(1))).toEqual([
-      "0.2",
-      "0.4",
-      "0.6",
-      "0.8",
-    ]);
-    expect(niceTicks(5, 5, 4).values).toEqual([5]);
-    expect(stepDecimals(0.2)).toBe(1);
-    expect(stepDecimals(50)).toBe(0);
+    expect(axisTicks(xScale(plot, 0.1, 0.9), 125)).toEqual({
+      values: [0.2, 0.4, 0.6, 0.8],
+      decimals: 1,
+    });
+    expect(axisTicks(xScale(plot, 5, 5), 60).values).toEqual([5]);
+  });
+
+  it("find the nearest item to a place on the axis", () => {
+    const items = [{ x: 10 }, { x: 20 }, { x: 40 }];
+    const at = (value: number) => nearestBy(items, value, (item) => item.x)?.x;
+    expect([at(-5), at(14), at(16), at(31), at(99)]).toEqual([10, 10, 20, 40, 40]);
+    expect(nearestBy([], 1, Number)).toBeUndefined();
   });
 });
 
@@ -48,6 +52,22 @@ describe("strike line", () => {
     expect(spread([box(100), box(300)], 4)).toEqual([75, 275]);
     expect(spread([box(100), box(100)], 4)).toEqual([48, 102]);
     expect(spread([box(0), box(10)], 4, 0, 200)).toEqual([0, 54]);
+  });
+
+  it("places a label over its point, else at the nearest gap that holds it", () => {
+    const place = (...taken: [number, number][]) => placeBeside(100, 40, taken, 4, [0, 200]);
+    expect(place()).toBe(80);
+    expect(place([0, 76], [124, 200])).toBe(80);
+    // 46 to the left or 50 to the right.
+    expect(place([78, 126])).toBe(34);
+    expect(place([90, 130])).toBe(46);
+    expect(place([70, 110])).toBe(114);
+    // The gap between two is too narrow, so it goes past the nearer end.
+    expect(place([60, 90], [120, 150])).toBe(16);
+    expect(place([0, 90], [120, 150])).toBe(154);
+    expect(place([0, 100], [130, 200])).toBeNull();
+    // Wanted beyond the edge, it stays inside.
+    expect(placeBeside(5, 40, [], 4, [0, 200])).toBe(0);
   });
 });
 
@@ -105,8 +125,8 @@ describe("payoff table", () => {
       { key: "b", start: 2, length: 1 },
     ]);
     expect(heat(0, 10)).toBe("transparent");
-    expect(heat(10, 10)).toBe("rgb(79 255 171 / 40.0%)");
-    expect(heat(-5, 10)).toBe("rgb(243 76 104 / 32.0%)");
+    expect(heat(10, 10)).toBe("color-mix(in srgb, var(--pos) 40.0%, transparent)");
+    expect(heat(-5, 10)).toBe("color-mix(in srgb, var(--neg) 32.0%, transparent)");
   });
 });
 

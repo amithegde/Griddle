@@ -43,6 +43,7 @@ pub mod routes {
     pub const UNGROUP_STRATEGY: &str = "/v1/strategy-groups/ungroup"; // POST
     pub const TOKEN: &str = "/v1/token"; // GET, POST, DELETE
     pub const TOKEN_APP: &str = "/v1/token/app"; // POST
+    pub const TOKEN_EXPORT: &str = "/v1/token/export"; // POST
     pub const TOKEN_AUTO_REFRESH: &str = "/v1/token/auto-refresh"; // POST
     pub const SIGN_IN: &str = "/v1/schwab/sign-in"; // POST
     pub const SIGN_IN_REDIRECT: &str = "/v1/schwab/sign-in/redirect"; // POST

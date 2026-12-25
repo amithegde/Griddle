@@ -61,6 +61,19 @@ pub struct JobRun {
     pub steps: Vec<JobStep>,
 }
 
+/// What a job waits for the user to provide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum JobNeed {
+    /// No Schwab token is held.
+    Connection,
+    /// Schwab renews a token only for the app key and secret it was issued to.
+    AppCredentials,
+    /// The token cannot be renewed, or its sign-in has ended.
+    SignIn,
+}
+
 /// A number the user may change, within the host's bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -80,9 +93,9 @@ pub struct Job {
     pub enabled: bool,
     pub running: bool,
     pub interval_seconds: JobSetting,
-    /// How long before expiry `tokenRefresh` renews; null for other jobs.
-    pub lead_minutes: Option<JobSetting>,
-    /// Null while paused, or before the first scheduled run.
+    /// What the job cannot run on its schedule without; null when it can.
+    pub waiting_for: Option<JobNeed>,
+    /// Null while paused or waiting, or before the first scheduled run.
     pub next_run_at: Option<UnixMillis>,
     pub last_run: Option<JobRun>,
 }
@@ -118,7 +131,6 @@ pub struct JobScheduleRequest {
     pub job: JobId,
     pub enabled: Option<bool>,
     pub interval_seconds: Option<u32>,
-    pub lead_minutes: Option<u32>,
 }
 
 /// Runs a job now, whether or not it is paused.

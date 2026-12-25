@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type KeyboardEvent } from "react";
 
 import type { AnalyzeResponse, ExpirationKey } from "../api.gen";
 import { keyId, sameKey, type Desk } from "../desk";
@@ -26,13 +26,23 @@ import {
   type Outlook,
   type Pick,
 } from "../strategies";
-import { PayoffGraph } from "./PayoffGraph";
-import { Figures, figures } from "./Stats";
+import { PayoffGraph } from "../charts/PayoffGraph";
+import { Badge } from "../ui/Badge";
+import { Button } from "../ui/Button";
+import { Empty } from "../ui/Card";
+import { Field, Input, Select } from "../ui/Field";
+import { Figures } from "../ui/Figures";
+import { Icon } from "../ui/Icon";
+import { Modal } from "../ui/Modal";
+import { cx, toneText, type Tone } from "../ui/tone";
+import { summary } from "./Stats";
 
 const DEBOUNCE_MS = 150;
 const REFRESH_MS = 3_000;
+/** The category name that stays over the top of the list. */
+const HEADING_PX = 32;
 
-const TONES: Record<Outlook, string> = {
+const TONES: Record<Outlook, Tone> = {
   Bullish: "pos",
   Bearish: "neg",
   Neutral: "info",
@@ -121,10 +131,34 @@ export function StrategyModal({ desk, close }: { desk: Desk; close: () => void }
             : !usable
               ? "No listed strikes fit. Try another center or a larger width."
               : null;
-  const curve = analysis?.curves.find((each) => each.kind === "frontExpiry")?.points;
-  const drawable = curve?.some((point) => point.profitLossCents !== null);
+  const curve = analysis?.curves.find((each) => each.kind === "frontExpiry");
+  const drawable = curve?.points.some((point) => point.profitLossCents !== null);
   const today = easternTime(desk.now()).date;
   const matching = findStrategies(query, outlook);
+  /** Up and down choose from the list, also while typing in the search. */
+  const step = (event: KeyboardEvent<HTMLElement>) => {
+    const by = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+    const from = event.target;
+    // The outlook's own list uses the arrows too.
+    if (by === 0 || event.nativeEvent.isComposing || from instanceof HTMLSelectElement) return;
+    event.preventDefault();
+    const shown = matching.flatMap((category) => category.strategies);
+    const at = shown.indexOf(strategy);
+    const to = at < 0 ? (by > 0 ? 0 : shown.length - 1) : at + by;
+    const next = shown[to];
+    if (!next) return;
+    setStrategy(next);
+    const row = event.currentTarget.querySelectorAll<HTMLElement>("[data-strategy]")[to];
+    const list = row?.closest("[data-list]");
+    if (row && list) {
+      // Not scrollIntoView, which can move what is around the list as well.
+      const box = list.getBoundingClientRect();
+      const { top, bottom } = row.getBoundingClientRect();
+      if (top < box.top + HEADING_PX) list.scrollTop += top - box.top - HEADING_PX;
+      else if (bottom > box.bottom) list.scrollTop += bottom - box.bottom;
+    }
+    if (from instanceof HTMLButtonElement) row?.focus();
+  };
   const adding = desk.legs.length > 0;
   const locked = !usable || !desk.health || desk.builderLocked;
   const refusal = usable && adding ? desk.addRefusal(usable) : null;
@@ -138,10 +172,8 @@ export function StrategyModal({ desk, close }: { desk: Desk; close: () => void }
     value: ExpirationKey | null,
     choose: (key: ExpirationKey | null) => void,
   ) => (
-    <label>
-      <span className="label">{label}</span>
-      <select
-        className="input"
+    <Field label={label} className="flex-[2]">
+      <Select
         value={value ? keyId(value) : ""}
         onChange={(event) =>
           choose(options.find((key) => keyId(key) === event.target.value) ?? null)
@@ -152,166 +184,174 @@ export function StrategyModal({ desk, close }: { desk: Desk; close: () => void }
             {expiryName(key, today, desk.now())}
           </option>
         ))}
-      </select>
-    </label>
+      </Select>
+    </Field>
   );
 
   return (
-    <div
-      className="backdrop"
-      onPointerDown={(event) => event.target === event.currentTarget && close()}
+    <Modal
+      title="Add a strategy"
+      width="lg"
+      onClose={close}
+      footer={
+        <>
+          {refusal && (
+            <span
+              id="add-refusal"
+              className="mr-auto flex items-center gap-1.5 text-sm font-medium text-warn"
+            >
+              <Icon name="alert" />
+              {refusal}
+            </span>
+          )}
+          {adding && (
+            <Button
+              size="lg"
+              disabled={locked || refusal !== null}
+              aria-describedby={refusal ? "add-refusal" : undefined}
+              onClick={() => add(false)}
+            >
+              Add to current legs
+            </Button>
+          )}
+          <Button variant="primary" size="lg" disabled={locked} onClick={() => add(true)}>
+            {adding ? "Replace current legs" : "Add to builder"}
+          </Button>
+        </>
+      }
     >
-      <section
-        className="dialog strategy-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="strategy-title"
-      >
-        <header className="strategy-head">
-          <h1 id="strategy-title">Add a strategy</h1>
-          <button className="button" onClick={close}>
-            Close
-          </button>
-        </header>
-        <div className="strategy-body">
-          <nav className="strategy-list" aria-label="Strategies">
-            <div className="strategy-filter">
-              <input
-                className="input"
-                type="search"
-                aria-label="Find a strategy"
-                placeholder="Find a strategy"
-                autoComplete="off"
-                autoFocus
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-              />
-              <select
-                className="input"
-                aria-label="Outlook"
-                value={outlook ?? ""}
-                onChange={(event) =>
-                  setOutlook(OUTLOOKS.find((each) => each === event.target.value) ?? null)
-                }
-              >
-                <option value="">All</option>
-                {OUTLOOKS.map((each) => (
-                  <option key={each}>{each}</option>
-                ))}
-              </select>
-            </div>
-            <div className="strategy-scroll">
-              {matching.map((category) => (
-                <section key={category.name} aria-label={category.name}>
-                  <h2 className="label">{category.name}</h2>
-                  {category.strategies.map((each) => (
-                    <button
-                      key={each.name}
-                      className="strategy-item"
-                      aria-pressed={each === strategy}
-                      onClick={() => setStrategy(each)}
-                    >
-                      <span>{each.name}</span>
-                      <span className={`small ${TONES[each.outlook]}`}>{each.outlook}</span>
-                    </button>
-                  ))}
-                </section>
+      <div className="flex h-[580px] min-h-0">
+        <nav
+          aria-label="Strategies"
+          onKeyDown={step}
+          className="flex w-72 shrink-0 flex-col gap-2 border-r border-line pt-3 pl-3"
+        >
+          <div className="flex gap-2 pr-3">
+            <Input
+              type="search"
+              aria-label="Find a strategy"
+              placeholder="Find a strategy"
+              autoFocus
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            <Select
+              aria-label="Outlook"
+              className="max-w-24"
+              value={outlook ?? ""}
+              onChange={(event) =>
+                setOutlook(OUTLOOKS.find((each) => each === event.target.value) ?? null)
+              }
+            >
+              <option value="">All</option>
+              {OUTLOOKS.map((each) => (
+                <option key={each}>{each}</option>
               ))}
-              {matching.length === 0 && <p className="muted">No strategies match.</p>}
-            </div>
-          </nav>
-          <div className="strategy-detail">
-            <div>
-              <h1>
-                {strategy.name}{" "}
-                <span className={`badge ${TONES[strategy.outlook]}`}>{strategy.outlook}</span>
-              </h1>
-              <p className="secondary">{strategy.description}</p>
-            </div>
-            <div className="strategy-inputs">
-              {dates(twoDates ? "Near expiration" : "Expiration", keys, front, setFront)}
-              {twoDates && dates("Later expiration", later, back, setBack)}
-              <label>
-                <span className="label">Center price</span>
-                <input
-                  className="input"
+            </Select>
+          </div>
+          <div data-list className="min-h-0 flex-1 overflow-y-auto pr-2 pb-3 [scrollbar-width:thin]">
+            {matching.map((category) => (
+              <section key={category.name} aria-label={category.name}>
+                <h2 className="sticky top-0 bg-surface px-2 pt-2 pb-1 text-sm text-muted">
+                  {category.name}
+                </h2>
+                {category.strategies.map((each) => (
+                  <button
+                    key={each.name}
+                    data-strategy
+                    aria-pressed={each === strategy}
+                    onClick={() => setStrategy(each)}
+                    className="flex h-8 w-full items-center justify-between gap-2 rounded-md px-2 text-left whitespace-nowrap hover:bg-hover focus-visible:-outline-offset-2 aria-pressed:bg-selected aria-pressed:font-semibold"
+                  >
+                    <span>{each.name}</span>
+                    <span
+                      className={cx(
+                        "text-xs",
+                        each === strategy ? "text-ink" : toneText[TONES[each.outlook]],
+                      )}
+                    >
+                      {each.outlook}
+                    </span>
+                  </button>
+                ))}
+              </section>
+            ))}
+            {matching.length === 0 && <p className="p-2 text-muted">No strategies match.</p>}
+          </div>
+        </nav>
+        <section
+          aria-label="Strategy"
+          className="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-3"
+        >
+          <div className="flex flex-col gap-1">
+            <h2 aria-live="polite" className="flex items-center gap-2 text-xl font-semibold">
+              {strategy.name}
+              <Badge tone={TONES[strategy.outlook]}>{strategy.outlook}</Badge>
+            </h2>
+            <p className="text-secondary">{strategy.description}</p>
+          </div>
+          <div className="flex gap-3">
+            {dates(twoDates ? "Near expiration" : "Expiration", keys, front, setFront)}
+            {twoDates && dates("Later expiration", later, back, setBack)}
+            <Field label="Center price" className="flex-1">
+              <Input
+                inputMode="decimal"
+                value={center}
+                onChange={(event) => setCenter(event.target.value)}
+              />
+            </Field>
+            {spaced && (
+              <Field label="Strike width" className="flex-1">
+                <Input
                   inputMode="decimal"
-                  autoComplete="off"
-                  value={center}
-                  onChange={(event) => setCenter(event.target.value)}
+                  value={chosenWidth ?? (automatic ? strike(automatic) : "")}
+                  onChange={(event) => setWidth(event.target.value)}
                 />
-              </label>
-              {spaced && (
-                <label>
-                  <span className="label">Strike width</span>
-                  <input
-                    className="input"
-                    inputMode="decimal"
-                    autoComplete="off"
-                    value={chosenWidth ?? (automatic ? strike(automatic) : "")}
-                    onChange={(event) => setWidth(event.target.value)}
-                  />
-                </label>
-              )}
-            </div>
-            <ul className="strategy-legs">
-              {usable?.map(({ contract, instruction, quantity }) => {
-                const buy = instruction === "buyToOpen";
-                return (
-                  <li key={`${contract.symbol} ${instruction}`}>
-                    <span className={buy ? "pos" : "neg"}>
-                      {buy ? "Buy" : "Sell"} {quantity}
-                    </span>
-                    <strong>{contractName(contract)}</strong>
-                    <span className="secondary">
-                      {shortDate(contract.expiration.key.date, today)}
-                    </span>
-                  </li>
-                );
-              })}
-            </ul>
-            {problem ? (
-              <p className="empty" role="status">
-                {problem}
-              </p>
-            ) : (
-              <>
-                <dl className="strategy-figures">
-                  <Figures
-                    fields={figures(analysis ?? undefined)[0]}
-                    estimated={analysis?.estimated ?? false}
-                  />
-                </dl>
-                <div className="strategy-graph">
-                  {analysis && curve && drawable ? (
-                    <PayoffGraph analysis={analysis} points={curve} spot={desk.spot} scale={PLAIN} />
-                  ) : (
-                    <p className="empty" role="status">
-                      {result === null
-                        ? "Loading payoff…"
-                        : typeof result === "string"
-                          ? result
-                          : `${UNKNOWN} Payoff unavailable`}
-                    </p>
-                  )}
-                </div>
-              </>
+              </Field>
             )}
           </div>
-        </div>
-        <footer className="actions end">
-          {refusal && <span className="muted small">{refusal}</span>}
-          {adding && (
-            <button className="button" disabled={locked || refusal !== null} onClick={() => add(false)}>
-              Add to current legs
-            </button>
+          <ul aria-label="Resulting legs" className="divide-y divide-line">
+            {usable?.map(({ contract, instruction, quantity }) => {
+              const buy = instruction === "buyToOpen";
+              return (
+                <li
+                  key={`${contract.symbol} ${instruction}`}
+                  className="grid grid-cols-3 py-1.5"
+                >
+                  <span className={cx("text-left", buy ? "text-pos" : "text-neg")}>
+                    {buy ? "Buy" : "Sell"} {quantity}
+                  </span>
+                  <strong className="text-center font-semibold">{contractName(contract)}</strong>
+                  <span className="text-right text-secondary">
+                    {shortDate(contract.expiration.key.date, today)}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+          {problem ? (
+            <Empty>{problem}</Empty>
+          ) : (
+            <>
+              <Figures figures={summary(analysis ?? undefined)} />
+              <div className="flex min-h-44 flex-1 flex-col rounded-md border border-line">
+                {analysis && curve && drawable ? (
+                  <PayoffGraph curve={curve} spot={desk.spot} scale={PLAIN} />
+                ) : (
+                  <Empty>
+                    {result === null
+                      ? "Loading payoff…"
+                      : typeof result === "string"
+                        ? result
+                        : `${UNKNOWN} Payoff unavailable`}
+                  </Empty>
+                )}
+              </div>
+            </>
           )}
-          <button className="button primary" disabled={locked} onClick={() => add(true)}>
-            {adding ? "Replace current legs" : "Add to builder"}
-          </button>
-        </footer>
-      </section>
-    </div>
+        </section>
+      </div>
+    </Modal>
   );
 }
 

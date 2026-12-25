@@ -1,4 +1,5 @@
 import {
+  type ButtonHTMLAttributes,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -6,6 +7,8 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+
+import { Icon, type IconName } from "./Icon";
 
 /** Where a menu hangs from, in viewport pixels. */
 export interface Anchor {
@@ -138,9 +141,44 @@ export function Menu({
   };
 
   return createPortal(
-    <div ref={menu} className="menu" role="menu" aria-label={label} onKeyDown={keydown}>
+    <div
+      ref={menu}
+      role="menu"
+      aria-label={label}
+      onKeyDown={keydown}
+      className="fixed top-0 left-0 z-40 flex max-h-[calc(100vh-16px)] w-60 flex-col overflow-y-auto rounded-md border border-line-strong bg-surface text-sm shadow-pop *:shrink-0"
+    >
       {children}
     </div>,
     document.body,
+  );
+}
+
+export function MenuTitle({ children }: { children: ReactNode }) {
+  return <div className="bg-raised px-3 py-2 font-semibold">{children}</div>;
+}
+
+export function MenuItem({
+  icon,
+  end,
+  children,
+  ...rest
+}: ButtonHTMLAttributes<HTMLButtonElement> & {
+  icon?: IconName;
+  /** At the far end, in quiet text. */
+  end?: ReactNode;
+}) {
+  return (
+    <button
+      role="menuitem"
+      {...rest}
+      className="group flex h-8 items-center gap-2 border-t border-line px-3 text-left font-medium hover:enabled:bg-hover focus-visible:bg-hover focus-visible:-outline-offset-2 disabled:text-disabled"
+    >
+      {icon && <Icon name={icon} />}
+      <span className="group-disabled:opacity-40">{children}</span>
+      {end !== undefined && (
+        <span className="ml-auto text-secondary group-disabled:text-disabled">{end}</span>
+      )}
+    </button>
   );
 }

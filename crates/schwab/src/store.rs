@@ -13,7 +13,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::Error;
+use crate::{
+    Error,
+    auth::{access_expiry, refresh_expiry},
+};
 
 /// Owned secret text. This copy is zeroed when dropped and `Debug` never prints
 /// it. Copies made by HTTP, TLS and JSON libraries are outside this guarantee.
@@ -122,6 +125,17 @@ impl TokenGrant {
         serde_json::from_str::<Self>(text)
             .map_err(|_| Self::UNRECOGNIZED)?
             .validated()
+    }
+
+    /// The text `parse` accepts, or None once neither token can be used.
+    pub fn export(&self) -> Option<Secret> {
+        let now = Utc::now();
+        let lasts = |expiry: Option<DateTime<Utc>>| expiry.is_some_and(|expiry| expiry > now);
+        if !lasts(access_expiry(self)) && !lasts(refresh_expiry(self)) {
+            return None;
+        }
+        let grant = self.clone().validated().ok()?;
+        serde_json::to_string(&grant).ok().map(Secret)
     }
 
     /// Reads one JSON object, so an interactive paste needs no end-of-file.
@@ -256,6 +270,15 @@ impl MemoryStore {
 
     pub fn has_grant(&self) -> bool {
         self.slot().is_some()
+    }
+
+    /// Whether the sign-in behind the token has not ended, so that app
+    /// credentials could renew its access.
+    pub fn sign_in_lasts(&self) -> bool {
+        self.slot()
+            .as_ref()
+            .and_then(refresh_expiry)
+            .is_some_and(|expiry| expiry > Utc::now())
     }
 
     pub fn app_source(&self) -> AppSource {

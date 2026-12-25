@@ -121,12 +121,18 @@ tolerance, invalid inputs, and nonconvergence.
 ## Curves and risk
 
 Calculate at `asOf`, the selected date clamped to `[asOf,frontExpiry]`
-(default midpoint), and front expiry. At first expiry, use intrinsic for
-front legs and model surviving legs at their remaining horizons. Carry
-settlement cash at face value. Date changes affect the projected curve only.
-The IV control scales live-leg IVs from 10% to 300% (default 100%) and thus
-affects modeled curves, risk, greeks, the chance of profit, and the table.
-Expiry risk stays anchored at front expiry.
+(default midpoint), a later date three quarters of the way from there to front
+expiry, and front expiry. Time value falls with the square root of the time
+left, so about half of the selected date's remains at the later one. At first
+expiry, use intrinsic for front legs and model surviving legs at their
+remaining horizons. Carry settlement cash at face value. Date changes affect
+the projected and later curves only. The IV control scales live-leg IVs from
+10% to 300% (default 100%) and thus affects modeled curves, risk, greeks, the
+chance of profit, and the table. Expiry risk stays anchored at front expiry.
+
+Each curve carries its own breakevens. Front expiry's are the exact or modeled
+geometry below. An earlier curve's are its zeros between samples of the chart's
+range, so crossings outside that range are not reported.
 
 ### Exact same-expiry geometry
 

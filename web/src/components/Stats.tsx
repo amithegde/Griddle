@@ -1,13 +1,9 @@
-import { useRef, useState } from "react";
-
 import type { AnalyzeResponse, Breakeven, CurvePoint } from "../api.gen";
 import type { Desk } from "../desk";
 import { bound, grouped, groupedPrice, known, money, UNKNOWN } from "../format";
-import { Icon } from "./Icons";
-import { useSize } from "./useSize";
-
-/** Wide enough to show both pages at once. */
-const BOTH_PX = 1500;
+import { Card } from "../ui/Card";
+import { Figures, type Figure } from "../ui/Figures";
+import { cx } from "../ui/tone";
 
 /** Breakevens as text, saying on which side the shown curve gains, if it shows. */
 export function breakevenText(points: Breakeven[], curve: CurvePoint[] | undefined): string {
@@ -35,106 +31,72 @@ export function breakevenText(points: Breakeven[], curve: CurvePoint[] | undefin
     .join(" · ");
 }
 
-export interface Field {
-  name: string;
-  value: string;
-  tone?: string;
-  mark?: "up" | "down";
-  symbol?: string;
-}
-
 const GREEKS = [
-  ["DELTA", "delta", "Δ", 2],
-  ["THETA", "theta", "Θ", 2],
-  ["GAMMA", "gamma", "Γ", 4],
-  ["VEGA", "vega", "ν", 2],
-  ["RHO", "rho", "ρ", 2],
+  ["Delta", "delta", 2],
+  ["Theta", "theta", 2],
+  ["Gamma", "gamma", 4],
+  ["Vega", "vega", 2],
+  ["Rho", "rho", 2],
 ] as const;
 
-export function figures(analysis: AnalyzeResponse | undefined): [Field[], Field[]] {
+/** The position's cost, extremes and odds, as the host reports them. */
+export function summary(analysis: AnalyzeResponse | undefined): Figure[] {
   const debit = analysis?.netDebitCents ?? null;
   const prefix = analysis?.estimated ? "≈ " : "";
   const estimate = (text: string) => (text === UNKNOWN ? text : `${prefix}${text}`);
   const curve = analysis?.curves.find((each) => each.kind === "frontExpiry")?.points;
-  const summary: Field[] = [
+  const figures: Figure[] = [
     {
-      name: debit !== null && debit < 0 ? "NET CREDIT" : "NET DEBIT",
+      name: debit !== null && debit < 0 ? "Net credit" : "Net debit",
       value: estimate(known(debit, (cents) => money(Math.abs(cents)))),
     },
-    { name: "MAX LOSS", value: estimate(known(analysis?.maxLoss, bound)), tone: "neg", mark: "down" },
-    { name: "MAX PROFIT", value: estimate(known(analysis?.maxProfit, bound)), tone: "pos", mark: "up" },
     {
-      name: "CHANCE OF PROFIT",
+      name: "Max loss",
+      value: estimate(known(analysis?.maxLoss, bound)),
+      tone: "neg",
+      icon: "down",
+    },
+    {
+      name: "Max profit",
+      value: estimate(known(analysis?.maxProfit, bound)),
+      tone: "pos",
+      icon: "up",
+    },
+    {
+      name: "Chance of profit",
       value: known(analysis?.chanceOfProfit, (chance) => `${Math.round(chance * 100)}%`),
     },
     {
-      name: "BREAKEVENS",
+      name: "Breakevens at expiry",
       value: estimate(known(analysis?.breakevens, (points) => breakevenText(points, curve))),
     },
   ];
-  const greeks: Field[] = GREEKS.map(([name, key, symbol, decimals]) => ({
-    name,
-    symbol,
-    tone: `greek-${key}`,
-    value: known(analysis?.greeks?.[key], (value) => grouped(value, decimals)),
-  }));
-  return [summary, greeks];
-}
-
-export function Figures({ fields, estimated }: { fields: Field[]; estimated: boolean }) {
-  return fields.map((field) => (
-    <div key={field.name} className={field.name === "BREAKEVENS" ? "wide" : ""}>
-      <dt className="label">
-        {field.name}
-        {field.symbol && <span className={field.tone}> {field.symbol}</span>}
-      </dt>
-      <dd
-        className={field.symbol ? "" : (field.tone ?? "")}
-        title={estimated ? "Modeled at the front expiry" : undefined}
-      >
-        {field.mark && <Icon name={field.mark} size={12} />}
-        {field.value}
-      </dd>
-    </div>
-  ));
+  const title = analysis?.estimated ? "Modeled at the front expiry" : undefined;
+  // An unknown extreme is neither a loss nor a profit.
+  return figures.map((figure) =>
+    figure.value === UNKNOWN ? { name: figure.name, value: UNKNOWN } : { ...figure, title },
+  );
 }
 
 export function Stats({ desk }: { desk: Desk }) {
-  const box = useRef<HTMLDivElement>(null);
-  const { width } = useSize(box, 800, 50);
-  const [page, setPage] = useState(0);
   const shown = desk.shown;
-  const pages = figures(shown?.analysis);
-  const both = width >= BOTH_PX;
-  const visible = both ? pages.flat() : pages[page]!;
+  const greeks = shown?.analysis.greeks;
   return (
-    <div
-      ref={box}
-      className={`stats panel ${desk.health ? "" : "offline"} ${shown?.pending ? "pending" : ""}`}
+    <Card
+      label="Position figures"
+      className={cx("flex shrink-0 flex-col gap-1.5 px-3 py-2", !desk.health && "opacity-65")}
     >
-      {!both && (
-        <button
-          className="pager"
-          aria-label="Previous figures"
-          disabled={page === 0}
-          onClick={() => setPage(0)}
-        >
-          <Icon name="left" />
-        </button>
-      )}
-      <dl>
-        <Figures fields={visible} estimated={shown?.analysis.estimated ?? false} />
+      <Figures figures={summary(shown?.analysis)} dim={shown?.pending} />
+      <dl className="flex flex-wrap gap-x-6 gap-y-1 border-t border-line pt-1.5 text-sm">
+        {GREEKS.map(([name, key, decimals]) => (
+          <div key={key} className="flex flex-auto gap-1.5">
+            <dt className="text-muted">{name}</dt>
+            <dd className={cx("font-semibold", shown?.pending && "opacity-60")}>
+              {known(greeks?.[key], (value) => grouped(value, decimals))}
+            </dd>
+          </div>
+        ))}
       </dl>
-      {!both && (
-        <button
-          className="pager"
-          aria-label="More figures"
-          disabled={page === 1}
-          onClick={() => setPage(1)}
-        >
-          <Icon name="right" />
-        </button>
-      )}
-    </div>
+    </Card>
   );
 }

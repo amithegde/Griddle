@@ -83,7 +83,7 @@ export class MemoryStorage implements Storage {
 }
 
 const key = { date: "2026-07-08", root: "SPXW", settlement: "pm" as const };
-const expiration = { key, settlementAt: null, daysToExpiration: 7 };
+export const expiration = { key, settlementAt: null, daysToExpiration: 7 };
 
 export const contract = (strike: number, right: "call" | "put"): OptionContract => ({
   symbol: `SPXW  ${right}${strike}`,
@@ -139,7 +139,7 @@ export const tokenStatus = (over: Partial<TokenStatus> = {}): TokenStatus => ({
   signInExpiresAt: null,
   signInError: null,
   autoRefresh: false,
-  autoRefreshLeadMinutes: 5,
+  autoRefreshSeconds: 1_500,
   ...over,
 });
 

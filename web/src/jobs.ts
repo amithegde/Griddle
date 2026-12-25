@@ -109,7 +109,6 @@ export class JobsBoard {
       job,
       enabled: null,
       intervalSeconds: null,
-      leadMinutes: null,
       ...change,
     };
     return this.change(routes.JOB_SCHEDULE, request);

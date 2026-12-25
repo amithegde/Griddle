@@ -22,6 +22,7 @@ export const routes = {
   UNGROUP_STRATEGY: "/v1/strategy-groups/ungroup",
   TOKEN: "/v1/token",
   TOKEN_APP: "/v1/token/app",
+  TOKEN_EXPORT: "/v1/token/export",
   TOKEN_AUTO_REFRESH: "/v1/token/auto-refresh",
   SIGN_IN: "/v1/schwab/sign-in",
   SIGN_IN_REDIRECT: "/v1/schwab/sign-in/redirect",
@@ -57,7 +58,7 @@ export type AnalyzeResponse = { asOf: number | null, frontExpiryAt: number | nul
  */
 netDebitCents: number | null, maxProfit: PayoffBound | null, maxLoss: PayoffBound | null, 
 /**
- * An empty list means the known curve has no breakevens.
+ * At the front expiry. An empty list means the known curve has none.
  */
 breakevens: Array<Breakeven> | null, curves: Array<PayoffCurve>, strategyType: StrategyType | null, 
 /**
@@ -115,7 +116,7 @@ export type ChainContract = { contract: OptionContract, quote: Quote | null, };
 
 export type CreateStrategyGroupRequest = { name: string, positionIds: Array<string>, };
 
-export type CurveKind = "current" | "projected" | "frontExpiry";
+export type CurveKind = "current" | "projected" | "later" | "frontExpiry";
 
 export type CurvePoint = { spot: number, profitLossCents: number | null, };
 
@@ -133,6 +134,12 @@ export type ExpirationsRequest = { symbol: string, };
 
 export type ExpirationsResponse = { symbol: string, expirations: Array<Expiration>, };
 
+export type ExportTokenResponse = { 
+/**
+ * The token JSON text that `SetTokenRequest` takes.
+ */
+token: SecretText, };
+
 export type FeedStatus = "live" | "delayed" | "stale" | "offline" | "unknown";
 
 export type HealthResponse = { liveOrders: boolean, auth: AuthStatus, stream: StreamStatus, };
@@ -145,11 +152,11 @@ export type Job = { id: JobId,
  */
 enabled: boolean, running: boolean, intervalSeconds: JobSetting, 
 /**
- * How long before expiry `tokenRefresh` renews; null for other jobs.
+ * What the job cannot run on its schedule without; null when it can.
  */
-leadMinutes: JobSetting | null, 
+waitingFor: JobNeed | null, 
 /**
- * Null while paused, or before the first scheduled run.
+ * Null while paused or waiting, or before the first scheduled run.
  */
 nextRunAt: number | null, lastRun: JobRun | null, };
 
@@ -179,7 +186,9 @@ runs: number,
  */
 durationMs: number, steps: Array<JobStep>, };
 
-export type JobScheduleRequest = { job: JobId, enabled: boolean | null, intervalSeconds: number | null, leadMinutes: number | null, };
+export type JobScheduleRequest = { job: JobId, enabled: boolean | null, intervalSeconds: number | null, };
+
+export type JobNeed = "connection" | "appCredentials" | "signIn";
 
 export type JobSetting = { value: number, min: number, max: number, };
 
@@ -299,7 +308,12 @@ ask: OrderLimit, };
 
 export type PayoffBound = { "kind": "finite", cents: number, } | { "kind": "unbounded" };
 
-export type PayoffCurve = { kind: CurveKind, valuationAt: number, estimated: boolean, points: Array<CurvePoint>, };
+export type PayoffCurve = { kind: CurveKind, valuationAt: number, estimated: boolean, 
+/**
+ * Where the curve crosses zero, None when it is unknown. A curve before
+ * the front expiry gives only the crossings within its points.
+ */
+breakevens: Array<Breakeven> | null, points: Array<CurvePoint>, };
 
 export type PayoffTable = { 
 /**
@@ -510,8 +524,8 @@ signInError: string | null,
  */
 autoRefresh: boolean, 
 /**
- * How long before the access token's expiry that refresh happens.
+ * How often that refresh runs.
  */
-autoRefreshLeadMinutes: number, };
+autoRefreshSeconds: number, };
 
 export type UngroupStrategyRequest = { groupId: string, };

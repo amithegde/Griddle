@@ -7,8 +7,12 @@ import { forgetSession, HttpApi, signIn } from "./api";
 import { App } from "./components/App";
 import { SignedOut } from "./components/SignedOut";
 import { Desk } from "./desk";
+import { openHome } from "./pages";
+import { restoreTheme } from "./theme";
 
 const TICK_MS = 100;
+
+restoreTheme(window.localStorage);
 
 const root = createRoot(document.getElementById("root")!);
 // Opening a new login link in this tab only changes the fragment.
@@ -20,6 +24,7 @@ const session = await signIn(window.location, window.history, window.localStorag
 if (session === null) {
   root.render(<SignedOut />);
 } else {
+  openHome();
   let timer = 0;
   const api = new HttpApi(session, () => {
     window.clearInterval(timer);

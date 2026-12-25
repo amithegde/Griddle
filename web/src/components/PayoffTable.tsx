@@ -5,7 +5,11 @@ import type { Desk } from "../desk";
 import { dayName, easternTime, groupedPrice, signed, UNKNOWN } from "../format";
 import { cellText, type Scale } from "../measure";
 import { heat, runs, tableSize } from "../table";
-import { useSize } from "./useSize";
+import { Empty } from "../ui/Card";
+import { cx } from "../ui/tone";
+import { useSize } from "../ui/useSize";
+
+const HEAD = "overflow-hidden bg-raised text-center leading-4 whitespace-nowrap";
 
 export function PayoffTable({
   desk,
@@ -23,11 +27,11 @@ export function PayoffTable({
     desk.setTableSize({ rows: wanted.rows, columns: wanted.columns });
   }, [desk, wanted.rows, wanted.columns]);
   return (
-    <div ref={box} className="heat-box">
+    <div ref={box} className="relative flex min-h-0 flex-1 overflow-hidden">
       {table && table.dates.length > 0 ? (
         <Heat desk={desk} table={table} scale={scale} />
       ) : (
-        <div className="empty">{desk.analysisWaiting ? "Loading table…" : "Table unavailable"}</div>
+        <Empty>{desk.analysisWaiting ? "Loading table…" : "Table unavailable"}</Empty>
       )}
     </div>
   );
@@ -58,7 +62,7 @@ function Heat({ desk, table, scale }: { desk: Desk; table: Table; scale: Scale }
   });
   return (
     <div
-      className="heat"
+      className="absolute inset-0 grid text-xs"
       role="table"
       aria-label="Payoff table"
       style={{
@@ -67,25 +71,28 @@ function Heat({ desk, table, scale }: { desk: Desk; table: Table; scale: Scale }
       }}
     >
       {runs(times.map((time) => time.date.slice(0, 7))).map((month) => (
-        <span key={month.key} className="heat-month" style={header(1, month.start, month.length)}>
+        <span key={month.key} className={cx(HEAD, "font-semibold")} style={header(1, month.start, month.length)}>
           {dayName(`${month.key}-01`).split(" ")[0]}
         </span>
       ))}
       {runs(times.map((time) => time.date)).map((day) => (
-        <span key={day.key} className="heat-day" style={header(2, day.start, day.length)}>
-          {Number(day.key.slice(8))} <small>{times[day.start]!.weekday.slice(0, 2)}</small>
+        <span key={day.key} className={cx(HEAD, "border-l border-line-strong font-semibold")} style={header(2, day.start, day.length)}>
+          {Number(day.key.slice(8))} <small className="text-2xs text-secondary">{times[day.start]!.weekday.slice(0, 2)}</small>
         </span>
       ))}
       {times.map((time, column) => (
-        <span key={column} className="heat-time" style={header(3, column, 1)}>
+        <span key={column} className={cx(HEAD, "text-secondary")} style={header(3, column, 1)}>
           {time.clock}
         </span>
       ))}
       {rows.map((row, index) => (
-        <div key={row.spot} role="row" className={`heat-row ${index === spotRow ? "at-spot" : ""}`}>
-          <span role="rowheader" className="heat-price">
-            <b>{groupedPrice(row.spot, decimals)}</b>
-            <small>{spot ? `${signed((row.spot / spot - 1) * 100, 1)}%` : UNKNOWN}</small>
+        <div key={row.spot} role="row" className={cx(
+            "col-span-full grid min-h-0 grid-cols-subgrid *:flex *:min-w-0 *:items-center *:justify-center *:overflow-hidden *:whitespace-nowrap",
+            index === spotRow && "*:border-b *:border-dashed *:border-ink",
+          )}>
+          <span role="rowheader" className="justify-between! bg-raised px-2.5">
+            <b className="font-semibold">{groupedPrice(row.spot, decimals)}</b>
+            <small className="text-2xs text-secondary">{spot ? `${signed((row.spot / spot - 1) * 100, 1)}%` : UNKNOWN}</small>
           </span>
           {row.profitLossCents.map((cents, column) => (
             <span key={column} role="cell" style={{ backgroundColor: heat(cents, most) }}>

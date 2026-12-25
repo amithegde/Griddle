@@ -4,49 +4,67 @@ import {
   bound,
   contractName,
   effectName,
-  expiry,
+  easternTime,
+  grouped,
   instructionName,
   known,
   legTitle,
   limitPrice,
   money,
   price,
+  shortDate,
   symbolName,
   tifName,
   title,
   UNKNOWN,
 } from "../format";
-import { Icon } from "./Icons";
+import { expiryColor } from "../expiry";
+import { Badge } from "../ui/Badge";
+import { Button, IconButton } from "../ui/Button";
+import { Callout } from "../ui/Callout";
+import { Card, CardHeader } from "../ui/Card";
+import { Field, Input } from "../ui/Field";
+import { Facts } from "../ui/Figures";
+import { cx } from "../ui/tone";
 import { ModeBadge } from "./ModeBadge";
 
-export function SidePanel({ desk }: { desk: Desk }) {
+/** The legs and their order, beside the builder and in view while it scrolls. */
+export function SidePanel({ desk, className }: { desk: Desk; className?: string }) {
+  // A review shows the order mode it was made under.
+  const review = desk.ticket.kind === "review" ? desk.ticket.preview : null;
   return (
-    <aside className="side">
-      <div className="legs-card panel">
-      <div className="side-head">
-        <span className="label">LEGS ({desk.legs.length})</span>
-        <button
-          className="button"
-          disabled={desk.builderLocked || desk.legs.length === 0}
-          onClick={() => desk.clearLegs()}
-        >
-          Clear
-        </button>
-      </div>
-      <ul className="legs">
-        {desk.legs.length === 0 && <li className="muted">Add a leg from the strikes or the chain.</li>}
-        {desk.legs.map((leg, index) => (
-          <LegRow key={leg.id} desk={desk} leg={leg} index={index} />
-        ))}
-      </ul>
-      </div>
-      <div className="ticket panel">
-        <div className="side-title">
-          <span className="label">ORDER</span>
-          <ModeBadge live={desk.health?.liveOrders ?? null} />
+    <aside
+      aria-label="Position and order"
+      className={cx("flex min-h-0 flex-col gap-gutter", className)}
+    >
+      <Card label="Legs" className="flex max-h-[45%] shrink-0 flex-col overflow-hidden">
+        <CardHeader title="Legs" note={desk.legs.length}>
+          <Button
+            variant="soft"
+            disabled={desk.builderLocked || desk.legs.length === 0}
+            onClick={() => desk.clearLegs()}
+          >
+            Clear
+          </Button>
+        </CardHeader>
+        {desk.legs.length === 0 ? (
+          <p className="px-3 pb-3 text-muted">Add a leg from the strikes or the chain.</p>
+        ) : (
+          <ul className="min-h-0 overflow-y-auto [scrollbar-width:thin]">
+            {desk.legs.map((leg, index) => (
+              <LegRow key={leg.id} desk={desk} leg={leg} index={index} />
+            ))}
+          </ul>
+        )}
+      </Card>
+      <Card label="Order" className="flex min-h-0 flex-1 flex-col">
+        <CardHeader title={review ? "Review order" : "Order"}>
+          <ModeBadge live={(review ?? desk.health)?.liveOrders ?? null} />
+        </CardHeader>
+        <div className="flex min-h-0 flex-1 flex-col gap-2 px-3 pb-3">
+          <Ticket desk={desk} />
         </div>
-        <Ticket desk={desk} />
-      </div>
+      </Card>
     </aside>
   );
 }
@@ -54,64 +72,89 @@ export function SidePanel({ desk }: { desk: Desk }) {
 function LegRow({ desk, leg, index }: { desk: Desk; leg: Leg; index: number }) {
   const locked = desk.builderLocked;
   const buy = isBuy(leg.order.instruction);
+  const { date, settlement } = leg.contract.expiration.key;
   const color = desk.expiryIndex(leg.contract.expiration.key);
   const selected = desk.selectedLeg === index;
+  const quote = desk.quote(leg.order.symbol);
+  const faded = leg.excluded && "opacity-45";
   return (
     <li
-      className={`leg ${selected ? "selected" : ""} ${leg.excluded ? "excluded" : ""}`}
+      className={cx(
+        "flex items-center gap-1 border-t border-line px-2 py-1.5 whitespace-nowrap",
+        selected ? "bg-selected" : "hover:bg-hover",
+      )}
       aria-current={selected}
       onClick={() => desk.selectLeg(selected ? null : index)}
     >
-      <span onClick={(event) => event.stopPropagation()}>
-        <button
-          className={`button ${buy ? "pos" : "neg"}`}
+      <span
+        className={cx("flex gap-1", faded)}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <Button
+          variant={buy ? "pos" : "neg"}
+          size="xs"
           aria-label={`Change side of leg ${index + 1}`}
           disabled={locked}
           onClick={() => desk.flipSide(index)}
         >
           {buy ? "+" : "−"}
-        </button>
-        <button
-          className="button"
+        </Button>
+        <Button
+          variant="soft"
+          size="xs"
           aria-label={`Quantity of leg ${index + 1}`}
           disabled={locked}
           onClick={() => desk.ask({ kind: "legQuantity", index })}
         >
           {leg.order.quantity}
-        </button>
+        </Button>
       </span>
-      <span className={color === null ? "muted" : `expiry-text-${(color % 4) + 1}`}>
-        {expiry(leg.contract.expiration.key)}
+      <span className={cx("ml-1 flex min-w-0 flex-1 flex-col", faded)}>
+        <span className="flex justify-between font-semibold">
+          <span className={cx(leg.excluded && "line-through")}>{contractName(leg.contract)}</span>
+          <span>{known(quote?.mark, price)}</span>
+        </span>
+        <span className="flex justify-between text-xs text-muted">
+          <span
+            className={cx(
+              "font-semibold",
+              color !== null && !selected && `text-expiry ${expiryColor(color)}`,
+            )}
+          >
+            {shortDate(date, easternTime(desk.now()).date)}
+            {settlement === "am" && " AM"}
+          </span>
+          <span>
+            Δ {known(quote?.delta, (value) => grouped(buy ? value : -value, 2))} · IV{" "}
+            {known(quote?.impliedVolatility, (value) => `${(value * 100).toFixed(1)}%`)}
+          </span>
+        </span>
       </span>
-      <span className="leg-name">{contractName(leg.contract)}</span>
-      <span>{known(desk.quote(leg.order.symbol)?.mark, price)}</span>
-      <button
-        className="icon-button"
-        aria-label={`${leg.excluded ? "Include" : "Exclude"} leg ${index + 1}`}
-        title={leg.excluded ? "Include" : "Exclude"}
+      <IconButton
+        icon={leg.excluded ? "eyeOff" : "eye"}
+        label={`${leg.excluded ? "Include" : "Exclude"} leg ${index + 1}`}
         aria-pressed={leg.excluded === true}
         disabled={locked}
         onClick={(event) => {
           event.stopPropagation();
           desk.toggleExcluded(index);
         }}
-      >
-        <Icon name={leg.excluded ? "eyeOff" : "eye"} />
-      </button>
-      <button
-        className="icon-button"
-        aria-label={`Remove leg ${index + 1}`}
+      />
+      <IconButton
+        icon="close"
+        label={`Remove leg ${index + 1}`}
         disabled={locked}
         onClick={(event) => {
           event.stopPropagation();
           desk.removeLeg(index);
         }}
-      >
-        <Icon name="close" />
-      </button>
+      />
     </li>
   );
 }
+
+/** The ticket's scrolling part. */
+const BODY = "flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto";
 
 function Ticket({ desk }: { desk: Desk }) {
   const ticket = desk.ticket;
@@ -119,28 +162,26 @@ function Ticket({ desk }: { desk: Desk }) {
     case "editing":
       return <Edit desk={desk} />;
     case "previewing":
-      return <p className="busy">Preparing review…</p>;
+      return <p role="status">Preparing review…</p>;
     case "sending":
-      return <p className="busy">Submitting order…</p>;
+      return <p role="status">Submitting order…</p>;
     case "review":
       return <Review desk={desk} preview={ticket.preview} />;
     case "result":
       return <Result desk={desk} order={ticket.order} />;
     case "unknown":
       return (
-        <div className="ticket-body">
-          <p className="warn" role="alert">
+        <div className={BODY}>
+          <Callout tone="warn" role="alert">
             Status unknown. Check your orders at Schwab before resubmitting.
-          </p>
-          <div className="actions">
-            <button
-              className="button"
-              disabled={!desk.health}
-              onClick={() => desk.ask({ kind: "reconciled" })}
-            >
-              Reconciled…
-            </button>
-          </div>
+          </Callout>
+          <Button
+            className="self-start"
+            disabled={!desk.health}
+            onClick={() => desk.ask({ kind: "reconciled" })}
+          >
+            Reconciled…
+          </Button>
         </div>
       );
   }
@@ -160,43 +201,49 @@ function Edit({ desk }: { desk: Desk }) {
   const distance = desk.manualEffect === null ? 0 : (desk.analysis?.limitVsMid ?? null);
   return (
     <>
-      <div className="ticket-body">
-        <label className="field">
-          Quantity
-          <input
-            className="input"
+      <div className={BODY}>
+        <Field label="Quantity" inline>
+          <Input
+            className="max-w-24 text-right"
             inputMode="numeric"
-            autoComplete="off"
             value={desk.quantityText}
             onChange={(event) => desk.setQuantity(event.target.value)}
           />
-        </label>
-        <div className="field">
-          <label htmlFor="limit">Limit</label>
-          <input
-            id="limit"
-            className="input"
-            inputMode="decimal"
-            autoComplete="off"
-            placeholder="0.00"
-            value={desk.limitText}
-            onChange={(event) => desk.setLimit(event.target.value)}
-          />
-          <button className="button" aria-label="Price effect" onClick={() => desk.cycleEffect()}>
-            {desk.priceEffect ? effectName[desk.priceEffect] : "Auto"}
-          </button>
+        </Field>
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor="limit" className="text-sm text-secondary">
+            Limit
+          </label>
+          <span className="flex items-center gap-1.5">
+            <Button aria-label="Price effect" onClick={() => desk.cycleEffect()}>
+              {desk.priceEffect ? effectName[desk.priceEffect] : "Auto"}
+            </Button>
+            <Input
+              id="limit"
+              className="max-w-24 text-right"
+              inputMode="decimal"
+              placeholder="0.00"
+              value={desk.limitText}
+              onChange={(event) => desk.setLimit(event.target.value)}
+            />
+          </span>
         </div>
         {market && (
           <>
-            <div className="presets">
+            <div className="flex gap-1.5">
               {presets.map(([name, preset]) => (
-                <button key={name} className="button" onClick={() => desk.applyPreset(preset)}>
-                  {name} {limitPrice(preset.price)}
-                </button>
+                <Button
+                  key={name}
+                  variant="soft"
+                  className="min-w-0 flex-1 px-1.5!"
+                  onClick={() => desk.applyPreset(preset)}
+                >
+                  <span className="text-muted">{name}</span> {limitPrice(preset.price)}
+                </Button>
               ))}
             </div>
             {limit && distance !== null && (
-              <p className="secondary small">
+              <p className="text-right text-xs text-muted">
                 {distance === 0
                   ? "At mid"
                   : `${limitPrice(distance)} ${distance > 0 ? "more" : "less"} than mid`}
@@ -204,26 +251,33 @@ function Edit({ desk }: { desk: Desk }) {
             )}
           </>
         )}
-        <div className="field">
-          Time in force
-          <button className="button" onClick={() => desk.toggleTimeInForce()}>
-            {tifName[desk.timeInForce]}
-          </button>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-sm text-secondary">Time in force</span>
+          <Button onClick={() => desk.toggleTimeInForce()}>{tifName[desk.timeInForce]}</Button>
         </div>
-        <hr />
-        <Detail name="Cost" value={known(desk.analysis?.netDebitCents, money)} />
-        <Detail name="Fees" value={UNKNOWN} />
-        <Detail name="Buying power" value={UNKNOWN} />
+        <hr className="border-line" />
+        <Facts
+          facts={[
+            ["Cost", known(desk.analysis?.netDebitCents, money)],
+            ["Fees", UNKNOWN],
+            ["Buying power", UNKNOWN],
+          ]}
+        />
         {desk.ticketNote && (
-          <p className="warn" role="status">
+          <Callout tone="warn" role="status">
             {desk.ticketNote}
-          </p>
+          </Callout>
         )}
       </div>
-      <button className="button primary" disabled={reason !== null} onClick={() => desk.review()}>
+      <Button
+        variant="primary"
+        size="lg"
+        disabled={reason !== null}
+        onClick={() => desk.review()}
+      >
         Review order
-      </button>
-      {reason && <p className="muted small">{reason}</p>}
+      </Button>
+      {reason && <p className="text-center text-xs text-muted">{reason}</p>}
     </>
   );
 }
@@ -237,50 +291,66 @@ function legName(desk: Desk, symbol: string): string {
 function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewResponse }) {
   const ticket = preview.ticket;
   return (
-    <div className="ticket-body">
-      <div className="side-title">
-        <span className="label">REVIEW ORDER</span>
-        <ModeBadge live={preview.liveOrders} />
-      </div>
+    <div className={BODY}>
       {preview.warnings.length > 0 && (
-        <div className="warnings" role="alert">
-          <strong>Order warnings</strong>
+        <Callout tone="warn" role="alert">
+          <strong className="font-semibold">Order warnings</strong>
           {preview.warnings.map((warning) => (
             <p key={warning}>{warning}</p>
           ))}
-        </div>
+        </Callout>
       )}
       {/* Submit sits away from where Review was, so a double click cannot send. */}
-      <div className="actions">
-        <button className="button" onClick={() => desk.invalidateReview("Review closed.")}>
+      <div className="flex gap-2">
+        <Button size="lg" onClick={() => desk.invalidateReview("Review closed.")}>
           Back
-        </button>
-        <button
-          className="button primary"
+        </Button>
+        <Button
+          variant="primary"
+          size="lg"
+          className="flex-1"
           disabled={!desk.tradingFeed}
           onClick={() => desk.submit()}
         >
           Submit order
-        </button>
+        </Button>
       </div>
-      {ticket.legs.map((leg) => (
-        <p key={`${leg.symbol} ${leg.instruction}`} title={leg.symbol}>
-          {instructionName[leg.instruction]} {leg.quantity} · {legName(desk, leg.symbol)}
-        </p>
-      ))}
-      <Detail name="Symbol" value={symbolName(ticket.symbol)} />
-      <Detail name="Strategy units" value={String(ticket.quantity)} />
-      <Detail
-        name="Limit per unit"
-        value={`${limitPrice(ticket.limit.price)} ${effectName[ticket.limit.effect]}`}
+      <div className="flex flex-col gap-1 rounded-md bg-raised px-2.5 py-2">
+        {ticket.legs.map((leg) => {
+          const [short, full] = instructionName[leg.instruction];
+          return (
+            <p
+              key={`${leg.symbol} ${leg.instruction}`}
+              title={leg.symbol}
+              className="flex items-center gap-2"
+            >
+              <Badge tone={isBuy(leg.instruction) ? "pos" : "neg"} title={full}>
+                {short}
+              </Badge>
+              <span>
+                {leg.quantity} · {legName(desk, leg.symbol)}
+              </span>
+            </p>
+          );
+        })}
+      </div>
+      <Facts
+        facts={[
+          ["Symbol", symbolName(ticket.symbol)],
+          ["Strategy units", String(ticket.quantity)],
+          [
+            "Limit per unit",
+            `${limitPrice(ticket.limit.price)} ${effectName[ticket.limit.effect]}`,
+          ],
+          ["Time in force", tifName[ticket.timeInForce]],
+          ["Net cost", known(preview.netDebitCents, money)],
+          ["Fees", known(preview.feesCents, money)],
+          ["Buying power", known(preview.buyingPowerChangeCents, money)],
+          ["Max loss", known(preview.maxLoss, bound)],
+          ["Max profit", known(preview.maxProfit, bound)],
+        ]}
       />
-      <Detail name="Time in force" value={tifName[ticket.timeInForce]} />
-      <Detail name="Net cost" value={known(preview.netDebitCents, money)} />
-      <Detail name="Fees" value={known(preview.feesCents, money)} />
-      <Detail name="Buying power" value={known(preview.buyingPowerChangeCents, money)} />
-      <Detail name="Max loss" value={known(preview.maxLoss, bound)} />
-      <Detail name="Max profit" value={known(preview.maxProfit, bound)} />
-      {preview.estimated && <span className="label">MODELED RISK</span>}
+      {preview.estimated && <span className="text-xs text-muted">Modeled risk</span>}
     </div>
   );
 }
@@ -292,36 +362,28 @@ export function orderStatus(order: OrderSummary): string {
 function Result({ desk, order }: { desk: Desk; order: OrderSummary }) {
   const uncertain = isUncertain(order);
   return (
-    <div className="ticket-body">
-      <span className="label">{orderStatus(order)}</span>
-      <p className="break">{order.orderId}</p>
+    <div className={BODY}>
+      <strong className="font-semibold">{orderStatus(order)}</strong>
+      <p className="wrap-anywhere text-secondary">{order.orderId}</p>
       {order.statusMessage && <p role="alert">{order.statusMessage}</p>}
       {uncertain && (
-        <p className="warn">Status unresolved. Check your orders at Schwab before resubmitting.</p>
+        <Callout tone="warn">
+          Status unresolved. Check your orders at Schwab before resubmitting.
+        </Callout>
       )}
-      <div className="actions">
+      <div className="flex gap-2">
         {isOpen(order) && (
-          <button
-            className="button"
+          <Button
             disabled={!desk.canCancel(order)}
             onClick={() => desk.ask({ kind: "cancel", orderId: order.orderId })}
           >
             {order.status === "pendingCancel" ? "Cancel requested" : "Cancel order"}
-          </button>
+          </Button>
         )}
-        <button className="button" disabled={uncertain} onClick={() => desk.editAfterResult()}>
+        <Button disabled={uncertain} onClick={() => desk.editAfterResult()}>
           New order
-        </button>
+        </Button>
       </div>
-    </div>
-  );
-}
-
-function Detail({ name, value }: { name: string; value: string }) {
-  return (
-    <div className="detail">
-      <span className="secondary">{name}</span>
-      <span>{value}</span>
     </div>
   );
 }

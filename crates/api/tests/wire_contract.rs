@@ -121,6 +121,7 @@ fn payoff_distinguishes_finite_unbounded_and_unknown_values() {
             "kind": "projected",
             "valuationAt": 1798808400000_i64,
             "estimated": true,
+            "breakevens": [{"kind": "point", "spot": 69_000_000}],
             "points": [{"spot": 69_000_000, "profitLossCents": null}]
         }],
         "strategyType": "doubleDiagonal",
@@ -216,9 +217,11 @@ fn token_messages_redact_secrets_and_never_report_them() {
         "savedCredentials": true,
         "lastRefresh": {"at": 1500, "outcome": "authorizationRequired"},
         "signInExpiresAt": 3000, "signInError": null, "autoRefresh": true,
-        "autoRefreshLeadMinutes": 5
+        "autoRefreshSeconds": 1500
     }));
     round_trip::<AutoRefreshRequest>(json!({"enabled": false}));
+    let exported = round_trip::<ExportTokenResponse>(json!({"token": "fake-token-json"}));
+    assert!(!format!("{exported:?}").contains("fake-"));
     for debug in [
         format!(
             "{:?}",
@@ -259,8 +262,8 @@ fn jobs_name_themselves_and_an_absent_schedule_field_changes_nothing() {
     });
     round_trip::<JobsResponse>(json!({"jobs": [{
         "id": "tokenRefresh", "enabled": true, "running": false,
-        "intervalSeconds": {"value": 30, "min": 15, "max": 120},
-        "leadMinutes": {"value": 5, "min": 3, "max": 25},
+        "intervalSeconds": {"value": 1500, "min": 300, "max": 1500},
+        "waitingFor": "appCredentials",
         "nextRunAt": null, "lastRun": run
     }]}));
     round_trip::<JobHistoryResponse>(json!({"runs": [run]}));
@@ -268,5 +271,5 @@ fn jobs_name_themselves_and_an_absent_schedule_field_changes_nothing() {
     round_trip::<RunJobRequest>(json!({"job": "orderTracking"}));
     let change: JobScheduleRequest =
         serde_json::from_value(json!({"job": "orderTracking", "enabled": false})).unwrap();
-    assert_eq!((change.interval_seconds, change.lead_minutes), (None, None));
+    assert_eq!(change.interval_seconds, None);
 }

@@ -35,7 +35,8 @@ export function runs(keys: string[]): Run[] {
 export function heat(cents: number | null, most: number): string {
   if (cents === null || cents === 0 || most <= 0) return "transparent";
   const share = Math.min(Math.abs(cents) / most, 1);
-  // Capped so that light text stays readable on the strongest cell.
+  // Capped so that text stays readable on the strongest cell.
   const alpha = 0.06 + share * (cents > 0 ? 0.34 : 0.52);
-  return `rgb(${cents > 0 ? "79 255 171" : "243 76 104"} / ${(alpha * 100).toFixed(1)}%)`;
+  const color = cents > 0 ? "--pos" : "--neg";
+  return `color-mix(in srgb, var(${color}) ${(alpha * 100).toFixed(1)}%, transparent)`;
 }

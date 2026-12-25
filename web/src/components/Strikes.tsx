@@ -7,14 +7,17 @@ import {
   type PointerEvent,
 } from "react";
 
+import type { FeedStatus } from "../api.gen";
 import { isBuy, type Desk, type Leg, type StrikeRow } from "../desk";
-import { contractName, easternTime, shortDate, strike, UNKNOWN, symbolName } from "../format";
-import { clampCenter, commonStep, labelStep, nearest, spread, STEP_PX } from "../strikes";
+import { contractName, easternTime, groupedPrice, shortDate, strike, UNKNOWN, symbolName } from "../format";
+import { clampCenter, commonStep, labelStep, nearest, placeBeside, spread, STEP_PX } from "../strikes";
 import { AddMenu } from "./AddMenu";
 import { LegMenu } from "./LegMenu";
-import type { Anchor } from "./Menu";
-import { DRAG_PX } from "./useDragScroll";
-import { useSize } from "./useSize";
+import { expiryColor } from "../expiry";
+import type { Anchor } from "../ui/Menu";
+import { cx, toneText, type Tone } from "../ui/tone";
+import { DRAG_PX } from "../ui/useDragScroll";
+import { useSize } from "../ui/useSize";
 
 /** Five points in API units, until a chain says otherwise. */
 const FALLBACK_STEP = 50_000;
@@ -22,7 +25,28 @@ const FALLBACK_STEP = 50_000;
 const EDGE = 40;
 const AXIS_Y = 48;
 
-type Drag = { x: number; moved: boolean; dismissing: boolean } & (
+/** The spot's light, which pulses only while its price is live. */
+const LIGHTS: Record<FeedStatus, Tone> = {
+  live: "pos",
+  delayed: "warn",
+  stale: "warn",
+  offline: "neg",
+  unknown: "muted",
+};
+/** Room for the panel's title, which the spot's label must not cover. */
+const TITLE = 68;
+/** How far a chip's date sticks out at its right. */
+const DATE = 8;
+const GAP = 4;
+/** A chip out of view, pinned at an edge. */
+const PIN = 56;
+const PINNED_EDGE = 2;
+
+/** A leg's pill, whether at its strike or pinned at an edge. */
+const PILL =
+  "absolute z-2 flex cursor-grab items-center justify-center gap-0.5 rounded-full font-semibold whitespace-nowrap text-on-chip focus-visible:outline-offset-2";
+
+type Drag = { pointer: number; x: number; moved: boolean; dismissing: boolean } & (
   | { kind: "pan"; center: number }
   | { kind: "leg"; id: number; strike: number }
 );
@@ -48,6 +72,8 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
   const [hover, setHover] = useState<number | null>(null);
   const [open, setOpen] = useState<Open | null>(null);
   const drag = useRef<Drag | null>(null);
+  /** The leg being dragged, and where the others stood from their strikes when it began. */
+  const [held, setHeld] = useState<{ id: number; shifts: Map<number, number> } | null>(null);
   /** The press that dismissed a leg menu, so it does not also open the add menu. */
   const dismissed = useRef<Event | null>(null);
   const [lastStep, setLastStep] = useState(FALLBACK_STEP);
@@ -76,18 +102,23 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
   };
 
   // React's wheel listener is passive and could not stop the page scrolling.
-  const wheeled = useRef<(by: number) => void>(() => {});
+  const wheeled = useRef<(by: number) => boolean>(() => false);
   useEffect(() => {
-    wheeled.current = (by) => scrollTo(center + by / scale);
+    // Says whether it moved: at the last strike the wheel is the page's again.
+    wheeled.current = (by) => {
+      // A drag is measured from where the line stood when it began.
+      if (drag.current) return true;
+      if (clamped(center + by / scale) === center) return false;
+      scrollTo(center + by / scale);
+      return true;
+    };
   });
   useEffect(() => {
     const element = line.current;
     if (!element) return;
     const wheel = (event: WheelEvent) => {
-      event.preventDefault();
-      wheeled.current(
-        Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY,
-      );
+      const by = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (wheeled.current(by)) event.preventDefault();
     };
     element.addEventListener("wheel", wheel, { passive: false });
     return () => element.removeEventListener("wheel", wheel);
@@ -116,12 +147,13 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
   };
 
   const down = (event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    // A second finger does not take over.
+    if (event.button !== 0 || (drag.current && drag.current.pointer !== event.pointerId)) return;
     const chip = (event.target as Element).closest("[data-leg]")?.getAttribute("data-leg");
     const leg = desk.legs[desk.legIndex(Number(chip ?? -1))];
     const dismissing = dismissed.current === event.nativeEvent;
     dismissed.current = null;
-    const start = { x: event.clientX, moved: false, dismissing };
+    const start = { pointer: event.pointerId, x: event.clientX, moved: false, dismissing };
     drag.current =
       leg && !desk.builderLocked
         ? { ...start, kind: "leg", id: leg.id, strike: leg.contract.strike }
@@ -129,15 +161,34 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
     event.currentTarget.setPointerCapture?.(event.pointerId);
   };
 
+  const release = () => {
+    drag.current = null;
+    setHeld(null);
+  };
+
   const move = (event: PointerEvent<HTMLDivElement>) => {
     const current = drag.current;
+    if (current && current.pointer !== event.pointerId) return;
     if (!current || event.buttons === 0) {
-      const onChip = (event.target as Element).closest(".leg-chip") !== null;
+      // The button went up where this could not hear it.
+      if (current) release();
+      const onChip = (event.target as Element).closest("[data-chip]") !== null;
       setHover(onChip ? null : (rowAt(local(event))?.strike ?? null));
       return;
     }
     const by = event.clientX - current.x;
     if (!current.moved && Math.abs(by) < DRAG_PX) return;
+    if (!current.moved && current.kind === "leg") {
+      const { id } = current;
+      setHeld({
+        id,
+        shifts: new Map(
+          chips.filter(inView).map((chip) => [chip.leg.id, lefts.get(chip.leg.id)! - chip.at]),
+        ),
+      });
+      // The ring marks the leg that moves, not the one it passes.
+      if (desk.selectedLeg !== null) desk.selectLeg(desk.legIndex(id));
+    }
     current.moved = true;
     setHover(null);
     if (current.kind === "pan") {
@@ -148,12 +199,17 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
     const leg = desk.legs[index];
     if (!leg) return;
     setOpen(null);
-    // Only strikes listed for the leg's own expiry.
+    const occupied = new Set(
+      desk.legs
+        .filter((each) => each !== leg && each.order.instruction === leg.order.instruction)
+        .map((each) => each.order.symbol),
+    );
+    // Only strikes listed for the leg's own expiry, past those of other legs.
     const listed = desk
       .chainFor(leg.contract.expiration.key)
       .flatMap((row) => {
         const contract = row[leg.contract.right]?.contract;
-        return contract ? [contract] : [];
+        return contract && !occupied.has(contract.symbol) ? [contract] : [];
       });
     const target = nearest(listed, current.strike + by / scale, (contract) => contract.strike);
     if (target) desk.moveStrike(index, target);
@@ -161,7 +217,8 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
 
   const up = (event: PointerEvent<HTMLDivElement>) => {
     const current = drag.current;
-    drag.current = null;
+    if (current && current.pointer !== event.pointerId) return;
+    release();
     if (!current || current.moved || Math.abs(event.clientX - current.x) >= DRAG_PX) return;
     if (current.kind === "leg") {
       const chip = line.current?.querySelector<HTMLElement>(`[data-leg="${current.id}"]`);
@@ -202,17 +259,34 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
     };
   });
   const inView = (chip: Chip) => chip.at >= 0 && chip.at <= width;
+  // Chips out of view are pinned at the edge they left by. One dragged there goes
+  // after the others, which keep their places.
+  const out = chips
+    .filter((chip) => !inView(chip))
+    .sort((a, b) => Number(a.leg.id === held?.id) - Number(b.leg.id === held?.id))
+    .map((chip) => ({ chip, before: chip.at < 0 }));
+  const pinned = (buy: boolean, before: boolean) =>
+    out.filter((each) => each.chip.buy === buy && each.before === before);
+  const pins = out.map(({ chip, before }) => {
+    const place = pinned(chip.buy, before).findIndex((each) => each.chip === chip);
+    const inset = PINNED_EDGE + place * (PIN + PINNED_EDGE);
+    return { chip, before, left: before ? inset : width - inset - PIN };
+  });
   // Chips that would overlap on a side are moved apart; their pointers stay put.
+  // While one is dragged it passes over the others, which keep their places.
   const lefts = new Map<number, number>();
   for (const buy of [true, false]) {
     const side = chips.filter((chip) => chip.buy === buy && inView(chip));
     const placed = spread(
       side.map((chip) => ({ center: chip.at, width: chip.width })),
-      4,
-      4,
-      width - 4,
+      GAP + DATE,
+      GAP + pinned(buy, true).length * (PIN + PINNED_EDGE),
+      width - GAP - DATE - pinned(buy, false).length * (PIN + PINNED_EDGE),
     );
-    side.forEach((chip, at) => lefts.set(chip.leg.id, placed[at]!));
+    side.forEach((chip, at) => {
+      const shift = chip.leg.id === held?.id ? -chip.width / 2 : held?.shifts.get(chip.leg.id);
+      lefts.set(chip.leg.id, shift === undefined ? placed[at]! : chip.at + shift);
+    });
   }
 
   const describe = (chip: Chip) => {
@@ -220,52 +294,94 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
     const date = shortDate(chip.leg.contract.expiration.key.date, today);
     return {
       date,
-      className: [
-        "leg-chip",
-        chip.leg.contract.right,
-        chip.buy ? "long" : "short",
-        `expiry-${(color % 4) + 1}`,
-        chip.leg.excluded ? "excluded" : "",
-        desk.selectedLeg === chip.index ? "selected" : "",
-      ].join(" "),
+      className: cx(
+        PILL,
+        expiryColor(color),
+        chip.leg.contract.right === "call" ? "bg-call" : "bg-put",
+        chip.leg.excluded && "opacity-45",
+        desk.selectedLeg === chip.index && "ring-2 ring-ink",
+        held?.id === chip.leg.id && "z-3",
+        // An edge of its own over a leg of the same color.
+        held?.id === chip.leg.id && desk.selectedLeg !== chip.index && "ring-2 ring-surface",
+      ),
       label: `${chip.buy ? "Long" : "Short"} ${chip.text} ${date}${chip.leg.excluded ? ", excluded" : ""}`,
     };
   };
 
+  const spotAt = spot !== null && strikes.length > 0 ? x(spot) : null;
+  const spotText = spot === null ? "" : `${symbolName(desk.symbol)} ${groupedPrice(spot)}`;
+  const spotWidth = Math.round(spotText.length * 7 + 28);
+  // Clear of the legs, on the side where it stays nearer to spot.
+  const labels = [true, false].flatMap((buy) => {
+    if (spotAt === null) return [];
+    const taken = [
+      ...chips.flatMap((chip): [number, number][] => {
+        const left = lefts.get(chip.leg.id);
+        return chip.buy === buy && left !== undefined ? [[left, left + chip.width + DATE]] : [];
+      }),
+      ...pins.flatMap(({ chip, left }): [number, number][] =>
+        chip.buy === buy ? [[left, left + PIN]] : [],
+      ),
+    ];
+    const left = placeBeside(spotAt, spotWidth, taken, GAP, [buy ? TITLE : GAP, width - GAP]);
+    return left === null ? [] : [{ buy, left }];
+  });
+  const tag = nearest(labels, (spotAt ?? 0) - spotWidth / 2, ({ left }) => left);
+
   const hovered = hover === null ? null : x(hover);
   return (
-    <section className={`strikes panel-part ${desk.health ? "" : "offline"}`}>
-      <span className="label strikes-label">
-        STRIKES
-        {desk.marketError && strikes.length > 0 && <em className="neg"> {desk.marketError}</em>}
+    <section
+      aria-label="Strikes"
+      className={cx("relative border-t border-line", !desk.health && "opacity-65")}
+    >
+      <span className="pointer-events-none absolute top-1.5 left-3 z-1 text-sm font-semibold">
+        Strikes
+        {desk.marketError && strikes.length > 0 && (
+          <span className="font-normal text-neg"> {desk.marketError}</span>
+        )}
       </span>
       <div
         ref={line}
-        className="strike-line"
+        className="relative h-24 cursor-grab touch-none overflow-hidden select-none focus-visible:-outline-offset-2 active:cursor-grabbing"
         role="group"
         aria-label="Strike line"
         tabIndex={0}
         onPointerDown={down}
         onPointerMove={move}
         onPointerUp={up}
-        onPointerCancel={() => (drag.current = null)}
+        onPointerCancel={(event) => event.pointerId === drag.current?.pointer && release()}
         onPointerLeave={() => setHover(null)}
         onKeyDown={keydown}
       >
-        <div className="ticks">
+        <svg
+          width="100%"
+          height="100%"
+          aria-hidden="true"
+          data-more-left="true"
+          data-more-right="true"
+          className="absolute inset-0 fade-x"
+        >
           {strikes.map((value) => {
             const at = x(value);
             if (at < -20 || at > width + 20) return null;
             const labelled = value % every === 0;
             return (
-              <span key={value} className={`tick ${labelled ? "major" : ""}`} style={{ left: at }}>
-                {labelled && <span>{strike(value)}</span>}
-              </span>
+              <g key={value} data-tick transform={`translate(${at},0)`}>
+                <path
+                  d={labelled ? "M0 34v7M0 56v7" : "M0 37v4M0 56v4"}
+                  className={labelled ? "stroke-secondary" : "stroke-disabled"}
+                />
+                {labelled && (
+                  <text y="52" textAnchor="middle" className="fill-secondary text-xs">
+                    {strike(value)}
+                  </text>
+                )}
+              </g>
             );
           })}
-        </div>
+        </svg>
         {strikes.length === 0 && (
-          <p className="strip-empty">
+          <p className="absolute inset-x-0 top-9 text-center text-muted">
             {desk.marketError ??
               (!desk.health
                 ? UNKNOWN
@@ -274,14 +390,63 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
                   : "No listed strikes.")}
           </p>
         )}
-        {spot !== null && strikes.length > 0 && x(spot) >= 0 && x(spot) <= width && (
-          <span className="spot-mark" style={{ left: x(spot) }}>
-            <span>{symbolName(desk.symbol)}</span>
-          </span>
+        {spotAt !== null && spotAt >= 0 && spotAt <= width && (
+          <>
+            <span
+              data-spot={LIGHTS[desk.feed]}
+              className={cx(
+                "pointer-events-none absolute top-[30px] flex h-9 w-8 -translate-x-1/2 justify-center",
+                toneText[LIGHTS[desk.feed]],
+              )}
+              style={{ left: spotAt }}
+            >
+              <span className="absolute inset-0 bg-linear-to-r from-transparent via-current to-transparent opacity-30" />
+              <span className="absolute inset-y-0 w-0.5 rounded-full bg-current" />
+            </span>
+            {tag && (tag.left > spotAt || tag.left + spotWidth < spotAt) && (
+              // Ties a label that had to step aside to the line it names.
+              <span
+                className={cx(
+                  "pointer-events-none absolute h-px bg-current",
+                  toneText[LIGHTS[desk.feed]],
+                  tag.buy ? "top-[30px]" : "top-[65px]",
+                )}
+                style={
+                  tag.left > spotAt
+                    ? { left: spotAt, width: tag.left + spotWidth / 2 - spotAt }
+                    : { left: tag.left + spotWidth / 2, width: spotAt - tag.left - spotWidth / 2 }
+                }
+              />
+            )}
+            {tag && (
+              <span
+                data-spot-label
+                data-side={tag.buy ? "above" : "below"}
+                className={cx(
+                  "pointer-events-none absolute z-1 flex h-5 items-center justify-center gap-1.5 rounded-full border border-current bg-surface text-xs font-semibold whitespace-nowrap",
+                  toneText[LIGHTS[desk.feed]],
+                  tag.buy ? "top-2.5" : "top-[66px]",
+                )}
+                style={{ left: tag.left, width: spotWidth }}
+              >
+                <span className="relative size-2 rounded-full bg-current">
+                  {desk.feed === "live" && (
+                    <span className="absolute inset-0 rounded-full bg-current opacity-60 motion-safe:animate-ping" />
+                  )}
+                </span>
+                <span className="text-ink">{spotText}</span>
+              </span>
+            )}
+          </>
         )}
         {hovered !== null && (
-          <span className="tick-hover" style={{ left: hovered }}>
-            <span>{strike(hover!)}</span>
+          <span
+            className="pointer-events-none absolute top-[33px] z-1 h-[31px] w-px bg-accent"
+            style={{ left: hovered }}
+          >
+            <span className="absolute top-2 -translate-x-1/2 rounded-sm bg-selected px-1 text-xs font-semibold text-accent">
+              {strike(hover!)}
+            </span>
           </span>
         )}
         {chips.filter(inView).map((chip) => {
@@ -291,8 +456,10 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
           return (
             <button
               key={chip.leg.id}
+              data-chip
               data-leg={chip.leg.id}
-              className={className}
+              data-side={chip.buy ? "above" : "below"}
+              className={cx(className, "h-5 text-sm", chip.buy ? "top-2.5" : "top-[66px]")}
               style={{ left, width: chip.width }}
               aria-label={label}
               aria-haspopup="menu"
@@ -300,40 +467,58 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
               // A pointer click is handled on release; this is the keyboard's.
               onClick={(event) => event.detail === 0 && openLeg(chip.leg.id, event.currentTarget)}
             >
-              <span className="chip-badge">{date}</span>
-              {chip.text}
-              {doubt && <span className="chip-warn">!</span>}
               <span
-                className="chip-pointer"
+                className={cx(
+                  "absolute -right-2 rounded-sm bg-expiry px-1 text-2xs font-bold text-on-expiry",
+                  chip.buy ? "-top-2" : "-bottom-2",
+                )}
+              >
+                {date}
+              </span>
+              {chip.text}
+              {doubt && (
+                <span className="flex size-3 items-center justify-center rounded-full bg-on-chip text-2xs font-bold text-put">
+                  !
+                </span>
+              )}
+              <span
+                className={cx(
+                  "absolute -z-1 size-2.5 -translate-x-1/2 rotate-45 bg-inherit",
+                  chip.buy ? "-bottom-0.5" : "-top-0.5",
+                )}
                 style={{ left: Math.max(8, Math.min(chip.at - left, chip.width - 8)) }}
               />
             </button>
           );
         })}
-        {chips
-          .filter((chip) => !inView(chip))
-          .map((chip) => {
-            const { className, label } = describe(chip);
-            const before = chip.at < 0;
-            const stacked = chips
-              .slice(0, chip.index)
-              .filter((each) => !inView(each) && each.buy === chip.buy && each.at < 0 === before);
-            return (
-              <button
-                key={chip.leg.id}
-                className={`${className} pinned ${before ? "pin-left" : "pin-right"}`}
-                style={{ [before ? "left" : "right"]: 2 + stacked.length * 58 }}
-                aria-label={`Show ${label}`}
-                onPointerDown={(event) => event.stopPropagation()}
-                onPointerUp={(event) => event.stopPropagation()}
-                onClick={() => scrollTo(chip.leg.contract.strike)}
-              >
-                {before ? "‹ " : ""}
-                {contractName(chip.leg.contract)}
-                {before ? "" : " ›"}
-              </button>
-            );
-          })}
+        {pins.map(({ chip, before, left }) => {
+          const { className, label } = describe(chip);
+          return (
+            <button
+              key={chip.leg.id}
+              data-chip
+              data-side={chip.buy ? "above" : "below"}
+              className={cx(
+                className,
+                "h-[18px] cursor-pointer text-2xs",
+                chip.buy ? "top-6" : "top-[66px]",
+              )}
+              style={{ left, width: PIN }}
+              aria-label={`Show ${label}`}
+              onPointerDown={(event) => event.stopPropagation()}
+              onPointerUp={(event) => event.stopPropagation()}
+              onClick={() => {
+                scrollTo(chip.leg.contract.strike);
+                // This button is about to go.
+                line.current?.focus({ preventScroll: true });
+              }}
+            >
+              {before ? "‹ " : ""}
+              {contractName(chip.leg.contract)}
+              {before ? "" : " ›"}
+            </button>
+          );
+        })}
       </div>
       {!gone && open?.kind === "add" && openRow && (
         <AddMenu desk={desk} row={openRow} anchor={open.anchor} onClose={() => setOpen(null)} />

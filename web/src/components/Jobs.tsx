@@ -1,8 +1,15 @@
 import { useEffect, useState, type FormEvent } from "react";
 
-import type { Job, JobId, JobOutcome, JobRun, JobSetting, JobTrigger } from "../api.gen";
+import type { Job, JobId, JobNeed, JobOutcome, JobRun, JobTrigger } from "../api.gen";
 import type { Desk } from "../desk";
 import { clockTime, elapsed, parseQuantity, time, title, UNKNOWN } from "../format";
+import { Badge } from "../ui/Badge";
+import { Button } from "../ui/Button";
+import { Callout } from "../ui/Callout";
+import { Card, CardHeader, Empty } from "../ui/Card";
+import { Field, Input } from "../ui/Field";
+import { Facts } from "../ui/Figures";
+import { cx, toneText, type Tone } from "../ui/tone";
 
 const names: Record<JobId, [name: string, does: string]> = {
   orderTracking: [
@@ -11,8 +18,21 @@ const names: Record<JobId, [name: string, does: string]> = {
   ],
   tokenRefresh: [
     "Token refresh",
-    "Renews the Schwab access token before it expires. Pause and Resume are the automatic refresh setting.",
+    "Renews the Schwab access token, which lasts 30 minutes, before it expires. Pause and Resume are the automatic refresh setting.",
   ],
+};
+
+/** What each interval is shown and typed in. */
+const units: Record<JobId, [seconds: number, short: string, name: string]> = {
+  orderTracking: [1, "s", "seconds"],
+  tokenRefresh: [60, "min", "minutes"],
+};
+
+const needs: Record<JobNeed, string> = {
+  connection: "Waiting for a Schwab connection.",
+  appCredentials:
+    "Waiting for the app key and secret: Schwab renews a token only with them. Add them under Schwab in the sidebar.",
+  signIn: "Waiting for a new sign-in: this token cannot be renewed. Connect under Schwab in the sidebar.",
 };
 
 const triggers: Record<JobTrigger, string> = {
@@ -22,7 +42,7 @@ const triggers: Record<JobTrigger, string> = {
 };
 
 /** The outcome is always written out; its color only repeats it. */
-const tones: Record<JobOutcome, string> = { succeeded: "pos", failed: "neg", skipped: "muted" };
+const tones: Record<JobOutcome, Tone> = { succeeded: "pos", failed: "neg", skipped: "muted" };
 
 export function Jobs({ desk }: { desk: Desk }) {
   const board = desk.jobs;
@@ -31,38 +51,37 @@ export function Jobs({ desk }: { desk: Desk }) {
     return () => board.close();
   }, [board]);
   return (
-    <main className="jobs" aria-label="Jobs">
-      <div className="job-list">
+    <div className="grid items-start gap-gutter @5xl:grid-cols-[440px_minmax(0,1fr)]">
+      <div className="flex flex-col gap-gutter @5xl:sticky @5xl:top-0 @5xl:max-h-[100cqh] @5xl:overflow-y-auto">
         {board.actionError && (
-          <p className="neg" role="alert">
+          <Callout tone="neg" role="alert">
             {board.actionError}
-          </p>
+          </Callout>
         )}
         {board.readError && (
-          <p className="warn" role="alert">
+          <Callout tone="warn" role="alert">
             {board.readError} What is shown may be old.
-          </p>
+          </Callout>
         )}
-        {board.jobs === null && !board.readError && <p className="muted">Loading jobs…</p>}
+        {board.jobs === null && !board.readError && <p className="text-muted">Loading jobs…</p>}
         {board.jobs?.map((job) => (
           <JobCard key={job.id} desk={desk} job={job} />
         ))}
       </div>
       <History key={board.selected} desk={desk} />
-    </main>
+    </div>
   );
 }
 
 function schedule(job: Job): string {
-  const every = `Every ${job.intervalSeconds.value} s`;
-  return job.leadMinutes
-    ? `${every}, renewing ${job.leadMinutes.value} min before expiry`
-    : every;
+  const [seconds, short] = units[job.id];
+  return `Every ${job.intervalSeconds.value / seconds} ${short}`;
 }
 
 function nextRun(job: Job): string {
   if (job.running) return "Running now";
   if (!job.enabled) return "None while paused";
+  if (job.waitingFor) return "None while waiting";
   return time(job.nextRunAt);
 }
 
@@ -77,130 +96,118 @@ function JobCard({ desk, job }: { desk: Desk; job: Job }) {
     else void board.setSchedule(job.id, { enabled: !job.enabled });
   };
   return (
-    <section className="panel job" aria-label={name}>
-      <div className="side-title">
-        <strong>{name}</strong>
-        <span className={`badge ${job.enabled ? "pos" : "warn"}`}>
-          {job.running ? "Running" : job.enabled ? "Active" : "Paused"}
-        </span>
+    <Card label={name} data-job={job.id}>
+      <CardHeader title={name}>
+        <Badge tone={job.enabled && !job.waitingFor ? "pos" : "warn"}>
+          {job.running
+            ? "Running"
+            : !job.enabled
+              ? "Paused"
+              : job.waitingFor
+                ? "Waiting"
+                : "Active"}
+        </Badge>
+      </CardHeader>
+      <div className="flex flex-col gap-3 px-3 pb-3">
+        <p className="text-secondary">{does}</p>
+        {job.waitingFor && <p className="text-warn">{needs[job.waitingFor]}</p>}
+        <Facts
+          facts={[
+            ["Schedule", schedule(job)],
+            [
+              "Last result",
+              last ? (
+                <>
+                  <span className={toneText[tones[last.outcome]]}>{title(last.outcome)}</span>
+                  {` · ${time(last.lastStartedAt)} · ${last.summary}`}
+                </>
+              ) : (
+                "Not run yet"
+              ),
+            ],
+            ["Next run", nextRun(job)],
+          ]}
+        />
+        <div className="flex flex-wrap gap-2">
+          <Button
+            disabled={board.busy || job.running || job.waitingFor !== null}
+            onClick={() => {
+              board.select(job.id);
+              void board.runNow(job.id);
+            }}
+          >
+            Run now
+          </Button>
+          <Button disabled={board.busy} onClick={toggle}>
+            {job.enabled ? "Pause" : "Resume"}
+          </Button>
+          <Button aria-expanded={editing} onClick={() => setEditing(!editing)}>
+            Edit schedule
+          </Button>
+          <Button
+            className="ml-auto"
+            variant="soft"
+            aria-pressed={board.selected === job.id}
+            onClick={() => board.select(job.id)}
+          >
+            History
+          </Button>
+        </div>
+        {editing && <ScheduleForm desk={desk} job={job} close={() => setEditing(false)} />}
       </div>
-      <p className="secondary">{does}</p>
-      <dl className="job-facts">
-        <div>
-          <dt>Schedule</dt>
-          <dd>{schedule(job)}</dd>
-        </div>
-        <div>
-          <dt>Last result</dt>
-          <dd>
-            {last ? (
-              <>
-                <span className={tones[last.outcome]}>{title(last.outcome)}</span>
-                {` · ${time(last.lastStartedAt)} · ${last.summary}`}
-              </>
-            ) : (
-              "Not run yet"
-            )}
-          </dd>
-        </div>
-        <div>
-          <dt>Next run</dt>
-          <dd>{nextRun(job)}</dd>
-        </div>
-      </dl>
-      <div className="actions">
-        <button
-          className="button"
-          disabled={board.busy || job.running}
-          onClick={() => {
-            board.select(job.id);
-            void board.runNow(job.id);
-          }}
-        >
-          Run now
-        </button>
-        <button className="button" disabled={board.busy} onClick={toggle}>
-          {job.enabled ? "Pause" : "Resume"}
-        </button>
-        <button className="button" aria-expanded={editing} onClick={() => setEditing(!editing)}>
-          Edit schedule
-        </button>
-        <span className="spacer" />
-        <button
-          className="button"
-          aria-pressed={board.selected === job.id}
-          onClick={() => board.select(job.id)}
-        >
-          History
-        </button>
-      </div>
-      {editing && <ScheduleForm desk={desk} job={job} close={() => setEditing(false)} />}
-    </section>
+    </Card>
   );
 }
 
 function ScheduleForm({ desk, job, close }: { desk: Desk; job: Job; close: () => void }) {
   // Starts from the schedule as it was when opened; polls do not overwrite typing.
-  const [seconds, setSeconds] = useState(() => String(job.intervalSeconds.value));
-  const [lead, setLead] = useState(() => String(job.leadMinutes?.value ?? ""));
+  const [unit, , unitName] = units[job.id];
+  const { value, min, max } = job.intervalSeconds;
+  const [interval, setInterval] = useState(() => String(value / unit));
   const [error, setError] = useState<string | null>(null);
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    const intervalSeconds = parseQuantity(seconds);
-    const leadMinutes = job.leadMinutes ? parseQuantity(lead) : null;
-    if (intervalSeconds === null || (job.leadMinutes && leadMinutes === null)) {
-      setError("Enter whole numbers.");
+    const typed = parseQuantity(interval);
+    if (typed === null) {
+      setError("Enter a whole number.");
       return;
     }
     setError(null);
     // The host holds the bounds and says why it refuses.
-    if (await desk.jobs.setSchedule(job.id, { intervalSeconds, leadMinutes })) close();
+    if (await desk.jobs.setSchedule(job.id, { intervalSeconds: typed * unit })) close();
   };
-  const field = (
-    label: string,
-    value: string,
-    change: (value: string) => void,
-    bounds: JobSetting,
-  ) => (
-    <label>
-      {label}
-      <input
-        className="input"
-        inputMode="numeric"
-        autoComplete="off"
-        value={value}
-        onChange={(event) => change(event.target.value)}
-      />
-      <span className="muted small">
-        {bounds.min} to {bounds.max}
-      </span>
-    </label>
-  );
   return (
-    <form className="job-schedule" aria-label="Schedule" onSubmit={(event) => void save(event)}>
-      {field("Interval (seconds)", seconds, setSeconds, job.intervalSeconds)}
-      {job.leadMinutes &&
-        field("Renew before expiry (minutes)", lead, setLead, job.leadMinutes)}
-      <div className="actions">
-        <button className="button" disabled={desk.jobs.busy}>
-          Save
-        </button>
-        <button
+    <form
+      className="flex flex-col gap-3 border-t border-line pt-3"
+      aria-label="Schedule"
+      onSubmit={(event) => void save(event)}
+    >
+      <div className="grid grid-cols-2 gap-3">
+        <Field label={`Interval (${unitName})`} hint={`${min / unit} to ${max / unit}`}>
+          <Input
+            inputMode="numeric"
+            value={interval}
+            onChange={(event) => setInterval(event.target.value)}
+          />
+        </Field>
+      </div>
+      {error && (
+        <Callout tone="neg" role="alert">
+          {error}
+        </Callout>
+      )}
+      <div className="flex gap-2">
+        <Button disabled={desk.jobs.busy}>Save</Button>
+        <Button
           type="button"
-          className="button"
           onClick={() => {
             desk.jobs.dismissError();
             close();
           }}
         >
           Cancel
-        </button>
+        </Button>
       </div>
-      {error && (
-        <p className="neg" role="alert">
-          {error}
-        </p>
-      )}
     </form>
   );
 }
@@ -214,52 +221,58 @@ function History({ desk }: { desk: Desk }) {
     setOpen(next);
   };
   return (
-    <section className="panel job-history" aria-label="History">
-      <div className="side-head">
-        <strong>History · {names[selected][0]}</strong>
+    <Card label="History" className="overflow-clip">
+      <div className="sticky top-0 z-1 border-b border-line bg-surface">
+        <CardHeader title={`History · ${names[selected][0]}`} />
       </div>
       {runs === null ? (
-        <p className="empty">{desk.jobs.readError ? UNKNOWN : "Loading history…"}</p>
+        <Empty>{desk.jobs.readError ? UNKNOWN : "Loading history…"}</Empty>
       ) : runs.length === 0 ? (
-        <p className="empty">No runs recorded.</p>
+        <Empty>No runs recorded.</Empty>
       ) : (
-        <ul className="runs">
+        <ul className="divide-y divide-line">
           {runs.map((run) => (
             <Run key={run.id} run={run} open={open.has(run.id)} toggle={() => toggle(run.id)} />
           ))}
         </ul>
       )}
-    </section>
+    </Card>
   );
 }
 
 function Run({ run, open, toggle }: { run: JobRun; open: boolean; toggle: () => void }) {
   return (
-    <li>
-      <button className="run" aria-expanded={open} onClick={toggle}>
-        <span className={tones[run.outcome]}>{title(run.outcome)}</span>
+    <li data-run>
+      <button
+        className="grid w-full grid-cols-[76px_minmax(0,1fr)_auto] gap-x-3 gap-y-0.5 px-3 py-2 text-left hover:bg-hover focus-visible:-outline-offset-2 aria-expanded:bg-raised"
+        aria-expanded={open}
+        onClick={toggle}
+      >
+        <span className={cx("font-semibold", toneText[tones[run.outcome]])}>
+          {title(run.outcome)}
+        </span>
         <span>
           {time(run.startedAt)}
           {run.runs > 1 && (
-            <span className="muted small">
+            <span className="text-xs text-muted">
               {` ×${run.runs}, latest ${time(run.lastStartedAt)}`}
             </span>
           )}
         </span>
-        <span className="run-summary">{run.summary}</span>
-        <span className="muted small">
+        <span className="text-right text-xs text-muted">
           {triggers[run.trigger]} · {elapsed(run.durationMs)}
         </span>
+        <span className="col-start-2 wrap-anywhere text-secondary">{run.summary}</span>
       </button>
       {open &&
         (run.steps.length === 0 ? (
-          <p className="run-steps muted">No steps.</p>
+          <p className="bg-raised pr-3 pb-2 pl-[100px] text-muted">No steps.</p>
         ) : (
-          <ol className="run-steps">
+          <ol className="bg-raised pr-3 pb-2 pl-[100px]">
             {run.steps.map((step, index) => (
-              <li key={index}>
-                <span className="muted">{clockTime(step.at)}</span>
-                <span className={step.error ? "neg" : undefined}>
+              <li key={index} className="flex gap-3">
+                <span className="shrink-0 text-muted">{clockTime(step.at)}</span>
+                <span className={cx(step.error && "text-neg")}>
                   {step.error && <strong>Error: </strong>}
                   {step.message}
                 </span>

@@ -1,7 +1,7 @@
 import { isBuy, type Desk } from "../desk";
 import { grouped, known, legTitle, price } from "../format";
-import { Icon } from "./Icons";
-import { Menu, type Anchor } from "./Menu";
+import { IconButton } from "../ui/Button";
+import { Menu, MenuItem, MenuTitle, type Anchor } from "../ui/Menu";
 
 export function LegMenu({
   desk,
@@ -29,9 +29,9 @@ export function LegMenu({
     onClose();
     act();
   };
-  const stats: [string, string, string?][] = [
-    ["Bid", known(bid, price), "pos"],
-    ["Ask", known(ask, price), "neg"],
+  const stats: [string, string][] = [
+    ["Bid", known(bid, price)],
+    ["Ask", known(ask, price)],
     ["Volume", count(quote?.volume)],
     ["OI", count(quote?.openInterest)],
     ["IV", known(quote?.impliedVolatility, (v) => `${(v * 100).toFixed(1)}%`)],
@@ -43,84 +43,66 @@ export function LegMenu({
   ];
   return (
     <Menu anchor={anchor} label={name} onClose={onClose}>
-      <div className="menu-title">{name}</div>
-      <div className="menu-split">
+      <MenuTitle>{name}</MenuTitle>
+      <div className="grid grid-cols-2 divide-x divide-line border-b border-line text-center *:flex *:flex-col *:items-center *:gap-1 *:py-2">
         <div>
-          <span className="menu-caption">Quantity</span>
-          <span className="stepper">
-            <button
+          <span className="text-muted">Quantity</span>
+          <span className="flex items-center gap-1.5">
+            <IconButton
               role="menuitem"
-              className="step"
-              aria-label="Fewer contracts"
+              icon="minus"
+              label="Fewer contracts"
+              className="bg-raised"
               disabled={leg.order.quantity <= 1}
               onClick={() => desk.setLegQuantity(index, leg.order.quantity - 1)}
-            >
-              <Icon name="minus" size={12} />
-            </button>
-            <output aria-label="Quantity">{`${buy ? "" : "−"}${leg.order.quantity}`}</output>
-            <button
+            />
+            <output aria-label="Quantity" className="min-w-7 text-lg font-semibold">
+              {`${buy ? "" : "−"}${leg.order.quantity}`}
+            </output>
+            <IconButton
               role="menuitem"
-              className="step"
-              aria-label="More contracts"
+              icon="plus"
+              label="More contracts"
+              className="bg-raised"
               onClick={() => desk.setLegQuantity(index, leg.order.quantity + 1)}
-            >
-              <Icon name="plus" size={12} />
-            </button>
+            />
           </span>
         </div>
         <div>
-          <span className="menu-caption">Price</span>
-          <span className="menu-price">{known(quote?.mark, price)}</span>
+          <span className="text-muted">Price</span>
+          <span className="text-lg font-semibold">{known(quote?.mark, price)}</span>
         </div>
       </div>
-      <dl className="menu-grid">
-        {stats.map(([label, value, tone]) => (
-          <div key={label}>
-            <dt>{label}</dt>
-            <dd className={tone}>{value}</dd>
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-0.5 px-3 py-2">
+        {stats.map(([label, value]) => (
+          <div key={label} className="flex justify-between gap-1.5">
+            <dt className="text-muted">{label}</dt>
+            <dd className="font-semibold">{value}</dd>
           </div>
         ))}
       </dl>
-      <button
-        role="menuitem"
-        className="menu-item"
+      <MenuItem
+        icon="swap"
         disabled={!desk.otherRight(index)}
         onClick={choose(() => desk.switchRight(index))}
       >
-        <Icon name="swap" />
-        <span>
-          Switch to{" "}
-          <span className={other === "call" ? "pos" : "neg"}>
-            {other === "call" ? "Call" : "Put"}
-          </span>
-        </span>
-      </button>
-      <button role="menuitem" className="menu-item" onClick={choose(() => desk.flipSide(index))}>
-        <Icon name="side" />
-        <span>
-          Switch to <span className={buy ? "neg" : "pos"}>{buy ? "Sell" : "Buy"}</span>
-        </span>
-      </button>
-      <button
-        role="menuitem"
-        className="menu-item"
-        onClick={choose(() => desk.startExpiryPick(index))}
-      >
-        <Icon name="calendar" />
+        Switch to {other === "call" ? "Call" : "Put"}
+      </MenuItem>
+      <MenuItem icon="side" onClick={choose(() => desk.flipSide(index))}>
+        Switch to {buy ? "Sell" : "Buy"}
+      </MenuItem>
+      <MenuItem icon="calendar" onClick={choose(() => desk.startExpiryPick(index))}>
         Change expiration
-      </button>
-      <button
-        role="menuitem"
-        className="menu-item"
+      </MenuItem>
+      <MenuItem
+        icon={leg.excluded ? "eye" : "eyeOff"}
         onClick={choose(() => desk.toggleExcluded(index))}
       >
-        <Icon name={leg.excluded ? "eye" : "eyeOff"} />
         {leg.excluded ? "Include" : "Exclude"}
-      </button>
-      <button role="menuitem" className="menu-item" onClick={choose(() => desk.removeLeg(index))}>
-        <Icon name="close" />
+      </MenuItem>
+      <MenuItem icon="close" onClick={choose(() => desk.removeLeg(index))}>
         Remove
-      </button>
+      </MenuItem>
     </Menu>
   );
 }

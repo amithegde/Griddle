@@ -24,6 +24,10 @@ use crate::now;
 /// whole interval old. Order reads are refused any sooner.
 const LEEWAY: Duration = Duration::from_millis(100);
 
+/// How often a job that may not run looks whether it may: what it lacks can
+/// arrive without notice, such as credentials saved by another program.
+const IDLE_CHECK: Duration = Duration::from_secs(60);
+
 /// When a job runs, as last configured.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Timing {
@@ -38,8 +42,10 @@ pub(crate) struct Slot {
     lock: Arc<tokio::sync::Mutex<()>>,
     running: AtomicBool,
     changed: Notify,
-    /// When the latest scheduled run started.
+    /// When the latest scheduled run started. None makes the next one due.
     started: Mutex<Option<Instant>>,
+    /// The latest scheduled run left its work undone.
+    unfinished: AtomicBool,
 }
 
 /// The right to run a job, until dropped.
@@ -70,14 +76,39 @@ impl Slot {
         self.changed.notify_one();
     }
 
+    /// Makes the next scheduled run due now, if the job is enabled.
+    pub fn run_soon(&self) {
+        self.set_started(None);
+        self.reschedule();
+    }
+
+    fn started(&self) -> Option<Instant> {
+        *self.started.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_started(&self, started: Option<Instant>) {
+        *self.started.lock().unwrap_or_else(PoisonError::into_inner) = started;
+    }
+
+    /// Notes how a run ended. One by hand can finish the work, but its failure
+    /// does not bring a scheduled run forward.
+    fn note(&self, trigger: api::JobTrigger, report: &Report) {
+        if trigger == api::JobTrigger::Scheduled || !report.unfinished {
+            self.unfinished.store(report.unfinished, Ordering::SeqCst);
+        }
+    }
+
+    pub fn unfinished(&self) -> bool {
+        self.unfinished.load(Ordering::SeqCst)
+    }
+
     pub fn running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
 
     /// How long until the next scheduled run, once one has started.
     pub fn next_run_in(&self, timing: Timing) -> Option<Duration> {
-        let started = *self.started.lock().unwrap_or_else(PoisonError::into_inner);
-        started.filter(|_| timing.enabled).map(|started| {
+        self.started().filter(|_| timing.enabled).map(|started| {
             (started + timing.every + LEEWAY).saturating_duration_since(Instant::now())
         })
     }
@@ -106,13 +137,18 @@ pub(crate) fn schedule<T, Run>(
     Run: Future<Output = ()> + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut last = None;
         while let Some(Timing { enabled, every }) = target.upgrade().map(&timing) {
             let now = Instant::now();
-            let due = last.map_or(now, |started| started + every + LEEWAY);
+            let due = slot
+                .started()
+                .map_or(now, |started| started + every + LEEWAY);
             if !enabled || due > now {
-                // Paused, it still wakes to notice that its target has gone.
-                let wake = if enabled { due } else { now + every };
+                // Paused, it also notices that its target has gone.
+                let wake = if enabled {
+                    due
+                } else {
+                    now + every.min(IDLE_CHECK)
+                };
                 tokio::select! {
                     () = sleep_until(wake) => {}
                     () = slot.changed.notified() => {}
@@ -127,9 +163,9 @@ pub(crate) fn schedule<T, Run>(
             if !timing(target.clone()).enabled {
                 continue;
             }
-            let started = Instant::now();
-            last = Some(started);
-            *slot.started.lock().unwrap_or_else(PoisonError::into_inner) = last;
+            // Before the run reads anything, so that a change made during it
+            // still brings another.
+            slot.set_started(Some(Instant::now()));
             execute(claim, run(target)).await;
         }
     });
@@ -215,6 +251,8 @@ pub(crate) struct Report {
     summary: String,
     /// The work had just been done outside the job.
     done_elsewhere: bool,
+    /// The work is still to be done.
+    unfinished: bool,
 }
 
 impl Report {
@@ -223,7 +261,7 @@ impl Report {
     }
 
     pub fn failed(summary: impl Into<String>) -> Self {
-        Self::new(api::JobOutcome::Failed, summary)
+        Self::new(api::JobOutcome::Failed, summary).unfinished()
     }
 
     /// There was nothing to do.
@@ -241,6 +279,14 @@ impl Report {
         }
     }
 
+    /// Leaves the work to be tried again.
+    pub fn unfinished(self) -> Self {
+        Self {
+            unfinished: true,
+            ..self
+        }
+    }
+
     pub fn was_done_elsewhere(&self) -> bool {
         self.done_elsewhere
     }
@@ -250,6 +296,7 @@ impl Report {
             outcome,
             summary: summary.into(),
             done_elsewhere: false,
+            unfinished: false,
         }
     }
 }
@@ -258,6 +305,7 @@ impl Report {
 /// run with the steps it got to. Returns the entry to record, if any.
 pub(crate) async fn perform<F>(
     job: &str,
+    slot: &Slot,
     trigger: api::JobTrigger,
     body: impl FnOnce(Log) -> F,
 ) -> Option<api::JobRun>
@@ -274,6 +322,7 @@ where
             Report::failed(STOPPED)
         }
     };
+    slot.note(trigger, &report);
     if report.done_elsewhere && trigger == api::JobTrigger::Scheduled {
         return None;
     }
@@ -424,6 +473,98 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_run_asked_for_soon_starts_the_interval_again() {
+        let probe = Probe::new(Duration::from_secs(2));
+        let slot = begin(&probe);
+        at(&probe, 5).await;
+        slot.run_soon();
+        at(&probe, 6).await;
+        assert_eq!(probe.starts(), [0, 5]);
+        // Asked for during a run, it follows that run.
+        slot.run_soon();
+        at(&probe, 8).await;
+        assert_eq!(probe.starts(), [0, 5, 7]);
+        at(&probe, 18).await;
+        assert_eq!(probe.starts(), [0, 5, 7, 17]);
+        // A paused job stays paused, and is due once resumed.
+        probe.set(&slot, false, EVERY);
+        slot.run_soon();
+        at(&probe, 40).await;
+        assert_eq!(probe.starts(), [0, 5, 7, 17]);
+        probe.set(&slot, true, EVERY);
+        at(&probe, 41).await;
+        assert_eq!(probe.starts(), [0, 5, 7, 17, 40]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_allowed_without_notice_runs_within_a_minute() {
+        let probe = Probe::new(Duration::ZERO);
+        let long = Duration::from_secs(1_500);
+        *probe.timing.lock().unwrap() = Timing {
+            enabled: false,
+            every: long,
+        };
+        begin(&probe);
+        at(&probe, 90).await;
+        probe.timing.lock().unwrap().enabled = true;
+        at(&probe, 121).await;
+        assert_eq!(probe.starts(), [120]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_work_is_tried_again_soon_and_then_waits_the_interval() {
+        let slot = Arc::new(Slot::default());
+        let began = Instant::now();
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let (timed, ran) = (slot.clone(), slot.clone());
+        schedule(
+            slot,
+            Arc::downgrade(&starts),
+            move |_| Timing {
+                enabled: true,
+                every: if timed.unfinished() {
+                    EVERY
+                } else {
+                    EVERY * 10
+                },
+            },
+            move |starts: Arc<Mutex<Vec<u64>>>| {
+                let slot = ran.clone();
+                async move {
+                    starts.lock().unwrap().push(began.elapsed().as_secs());
+                    let fails = starts.lock().unwrap().len() < 3;
+                    perform("test", &slot, api::JobTrigger::Scheduled, |_| async move {
+                        if fails {
+                            Report::failed("no")
+                        } else {
+                            Report::succeeded("yes")
+                        }
+                    })
+                    .await;
+                }
+            },
+        );
+        sleep_until(began + Duration::from_secs(125)).await;
+        assert_eq!(*starts.lock().unwrap(), [0, 10, 20, 120]);
+    }
+
+    #[test]
+    fn only_a_scheduled_failure_leaves_the_work_unfinished() {
+        use api::JobTrigger::{Manual, Scheduled};
+        let slot = Slot::default();
+        for (trigger, report, expected) in [
+            (Manual, Report::failed("no"), false),
+            (Scheduled, Report::failed("no"), true),
+            (Manual, Report::failed("no"), true),
+            (Scheduled, Report::skipped("waiting").unfinished(), true),
+            (Manual, Report::succeeded("yes"), false),
+        ] {
+            slot.note(trigger, &report);
+            assert_eq!(slot.unfinished(), expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn manual_and_scheduled_runs_never_overlap() {
         let probe = Probe::new(Duration::from_secs(4));
         let slot = begin(&probe);
@@ -513,17 +654,24 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_panicked_run_is_recorded_as_failed_with_the_steps_it_got_to() {
-        let run = perform("test", api::JobTrigger::Manual, |log| async move {
-            log.note("Began");
-            if !log.steps().is_empty() {
-                panic!("this run fails on purpose");
-            }
-            Report::succeeded("never")
-        })
+        let slot = Slot::default();
+        let run = perform(
+            "test",
+            &slot,
+            api::JobTrigger::Scheduled,
+            |log| async move {
+                log.note("Began");
+                if !log.steps().is_empty() {
+                    panic!("this run fails on purpose");
+                }
+                Report::succeeded("never")
+            },
+        )
         .await
         .unwrap();
         assert_eq!(run.outcome, api::JobOutcome::Failed);
-        assert_eq!(run.trigger, api::JobTrigger::Manual);
+        assert_eq!(run.trigger, api::JobTrigger::Scheduled);
+        assert!(slot.unfinished(), "it is tried again");
         let steps: Vec<_> = run
             .steps
             .iter()
@@ -545,7 +693,7 @@ mod tests {
             (api::JobTrigger::Scheduled, false),
             (api::JobTrigger::Manual, true),
         ] {
-            let run = perform("test", trigger, |_| async {
+            let run = perform("test", &Slot::default(), trigger, |_| async {
                 Report::done_elsewhere("Just done")
             })
             .await;

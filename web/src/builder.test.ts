@@ -238,7 +238,7 @@ describe("duplicate legs", () => {
       desk.dismissNotice();
       const before = desk.legs;
       act();
-      expect(desk.notice).toBe(refused);
+      expect(desk.notice).toEqual({ text: refused, tone: "warn" });
       expect(desk.legs).toBe(before);
     };
     desk.addLeg(contract(6005, "call"), "buyToOpen");

@@ -8,9 +8,11 @@ import {
   type AnalyzeResponse,
   type AutoRefreshRequest,
   type CancelOrderResponse,
+  type CancellationState,
   type Expiration,
   type ExpirationKey,
   type ExpirationsResponse,
+  type ExportTokenResponse,
   type FeedStatus,
   type HealthResponse,
   type Instruction,
@@ -34,13 +36,19 @@ import {
   type TimeInForce,
   type TokenStatus,
 } from "./api.gen";
-import { contractName, limitPrice, marketDate, parsePrice, parseQuantity, symbolName, title } from "./format";
+import { contractName, legTitle, limitPrice, marketDate, parsePrice, parseQuantity, symbolName, title } from "./format";
 import { JobsBoard } from "./jobs";
 import type { Measure } from "./measure";
 import type { Pick } from "./strategies";
 
 const POLL_MS = 3_000;
 const ANALYSIS_DEBOUNCE_MS = 100;
+const CANCEL_TONES: Record<CancellationState, Notice["tone"]> = {
+  confirmed: "pos",
+  pending: "info",
+  rejected: "neg",
+  unknown: "warn",
+};
 /** Marks a submission whose outcome this browser has not seen. */
 const SENDING_PREFIX = "griddle.sending.";
 const UNKNOWN_CANCEL = "Cancel status unknown. Check your orders at Schwab.";
@@ -52,6 +60,13 @@ export interface Leg {
   order: OrderLeg;
   /** Left out of the analysis and the order, but kept in the builder. */
   excluded?: boolean;
+}
+
+/** A result or refusal to show until it is dismissed. */
+export interface Notice {
+  text: string;
+  /** Done, under way, refused or uncertain, failed. */
+  tone: "pos" | "info" | "warn" | "neg";
 }
 
 export type View = "builder" | "chain";
@@ -97,8 +112,11 @@ export type Confirmation =
   | { kind: "pauseTracking" };
 
 export interface Scenario {
+  /** Percent of the way to the earliest expiry. null is now. */
   date: number | null;
+  /** Percent either side of spot. null is the host's fit. */
   range: number | null;
+  /** Multiplier on every leg's IV. null is 1. */
   iv: number | null;
 }
 
@@ -191,7 +209,7 @@ export class Desk {
 
   confirmation: Confirmation | null = null;
   private canceling = false;
-  notice: string | null = null;
+  notice: Notice | null = null;
 
   private healthBusy = false;
   private marketBusy = false;
@@ -312,6 +330,15 @@ export class Desk {
   /** Sends a pasted token. Returns why it was refused, or null. */
   setToken(request: SetTokenRequest): Promise<string | null> {
     return this.changeToken(this.api.post<TokenStatus>(routes.TOKEN, request));
+  }
+
+  /** The connected token's JSON, handed to the caller and not kept here. */
+  async exportToken(): Promise<{ token: string } | { error: string }> {
+    try {
+      return await this.api.post<ExportTokenResponse>(routes.TOKEN_EXPORT, {});
+    } catch (error) {
+      return { error: message(error) };
+    }
   }
 
   invalidateToken(): Promise<string | null> {
@@ -734,7 +761,10 @@ export class Desk {
     const row = this.chainFor(key).find((each) => each.strike === strike);
     const target = row?.[right]?.contract;
     if (!target) {
-      this.notice = "That strike is unavailable for the selected expiration.";
+      this.notice = {
+        text: "That strike is unavailable for the selected expiration.",
+        tone: "warn",
+      };
     } else if (this.changeContract(index, target, "The leg expiration changed.")) {
       void this.pollQuotes();
     }
@@ -808,19 +838,24 @@ export class Desk {
 
   /** Why these cannot join the legs already there, or null. */
   addRefusal(picks: Pick[]): string | null {
-    const opposed = picks.some(({ contract, instruction }) =>
+    const opposed = picks.find(({ contract, instruction }) =>
       this.includedLegs.some(
         ({ order }) => order.symbol === contract.symbol && order.instruction !== instruction,
       ),
     );
-    if (opposed) return "A current leg has the other side of the same contract.";
+    if (opposed) {
+      return `${legTitle(opposed.contract)} is already here on the other side. One order cannot buy and sell it.`;
+    }
     const added = picks.filter(
       ({ contract, instruction }) =>
         !this.legs.some(
           ({ order }) => order.symbol === contract.symbol && order.instruction === instruction,
         ),
     );
-    return this.legs.length + added.length > MAX_LEGS ? "The ticket holds up to four legs." : null;
+    const total = this.legs.length + added.length;
+    return total > MAX_LEGS
+      ? `That would make ${total} legs. An order holds up to ${MAX_LEGS}, so remove ${total - MAX_LEGS} first.`
+      : null;
   }
 
   /** Adds a strategy's legs, or puts them in place of the current ones. */
@@ -851,7 +886,7 @@ export class Desk {
     const pick = { contract, instruction, quantity: 1 };
     const refusal = this.addRefusal([pick]);
     if (refusal) {
-      this.notice = refusal;
+      this.notice = { text: refusal, tone: "warn" };
       this.changed();
       return;
     }
@@ -878,7 +913,7 @@ export class Desk {
         at !== index && leg.order.symbol === symbol && leg.order.instruction === instruction,
     );
     if (taken) {
-      this.notice = DUPLICATE;
+      this.notice = { text: DUPLICATE, tone: "warn" };
       this.changed();
     }
     return taken;
@@ -1060,7 +1095,7 @@ export class Desk {
       valuationAt: null,
       ivMultiplier: iv,
       range: null,
-      datePercent: date ?? 100,
+      datePercent: date ?? 0,
       rangePercent: range,
       ...(table && { table }),
     };
@@ -1293,11 +1328,16 @@ export class Desk {
     this.changed();
     try {
       const data = await this.api.post<CancelOrderResponse>(routes.CANCEL_ORDER, { orderId });
-      this.notice = `Cancel ${title(data.cancellationState)} · ${data.order.orderId}`;
+      this.notice = {
+        text: `Cancel ${title(data.cancellationState)} · ${data.order.orderId}`,
+        tone: CANCEL_TONES[data.cancellationState],
+      };
       this.updateResult([data.order]);
     } catch (error) {
       this.notice =
-        error instanceof HostError && error.rejected ? error.message : UNKNOWN_CANCEL;
+        error instanceof HostError && error.rejected
+          ? { text: error.message, tone: "neg" }
+          : { text: UNKNOWN_CANCEL, tone: "warn" };
     }
     this.canceling = false;
     this.changed();

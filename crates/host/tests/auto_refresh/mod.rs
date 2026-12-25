@@ -122,29 +122,18 @@ async fn a_version_1_database_gains_the_setting_and_keeps_its_rows() {
 }
 
 #[tokio::test]
-async fn the_job_refreshes_only_when_turned_on_and_near_expiry() {
+async fn the_job_refreshes_only_when_turned_on() {
     let fixture = Fixture::new().await;
     let host = fixture.open(false, fixture.config.clone());
     let app = fixture.router(&host);
     let refreshes = || fixture.mock.refreshes.load(Ordering::SeqCst);
-    // Each start runs every job at once.
-    let run_jobs = || async {
-        host.start_jobs();
-        sleep(Duration::from_millis(300)).await;
-    };
-
-    ok(&app, paste(&fixture, expiring_in(4))).await;
-    run_jobs().await;
+    host.start_jobs();
+    let before = ok(&app, paste(&fixture, expiring_in(4))).await;
+    sleep(Duration::from_millis(300)).await;
     assert_eq!(refreshes(), 0, "off");
 
-    // Turning it on wakes the job, so the token it finds is in place first.
-    ok(&app, paste(&fixture, expiring_in(10))).await;
+    // Turning it on looks at the token at once.
     ok(&app, switch(&fixture, true)).await;
-    run_jobs().await;
-    assert_eq!(refreshes(), 0, "not yet due");
-
-    let before = ok(&app, paste(&fixture, expiring_in(4))).await;
-    host.start_jobs();
     let after = timeout(Duration::from_secs(5), async {
         loop {
             let after = status(&app, &fixture).await;

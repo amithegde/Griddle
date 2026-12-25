@@ -1,17 +1,21 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
+import { accessDown, tokenSummary } from "../connection";
 import type { Desk } from "../desk";
 import { PAGES, usePage } from "../pages";
-import { Expirations } from "./Expirations";
-import { Chain } from "./Chain";
+import { Button } from "../ui/Button";
+import { Callout } from "../ui/Callout";
+import { Card, Empty } from "../ui/Card";
+import { Page } from "../ui/Page";
+import { Toast } from "../ui/Toast";
+import { Builder } from "./Builder";
 import { Dialog } from "./Dialog";
-import { Header, SymbolBar } from "./Header";
 import { Jobs } from "./Jobs";
-import { Payoff } from "./Payoff";
-import { Strikes } from "./Strikes";
-import { SidePanel } from "./SidePanel";
-import { Stats } from "./Stats";
+import { ModeBadge } from "./ModeBadge";
+import { Settings } from "./Settings";
+import { Sidebar } from "./Sidebar";
 import { StrategyModal } from "./StrategyModal";
+import { SymbolBar } from "./SymbolBar";
 import { TokenModal } from "./TokenModal";
 
 export function App({ desk }: { desk: Desk }) {
@@ -23,6 +27,7 @@ export function App({ desk }: { desk: Desk }) {
   const symbol = useRef<HTMLInputElement>(null);
   // Each symbol's strike scroll, kept while the chain view hides the line.
   const [places] = useState(() => new Map<string, number>());
+  const openAccount = useCallback(() => setAccount(true), []);
   const closeAccount = useCallback(() => setAccount(false), []);
   const closeStrategies = useCallback(() => setStrategies(false), []);
   // The strategy dialog belongs to the builder and does not wait for its return.
@@ -69,47 +74,88 @@ export function App({ desk }: { desk: Desk }) {
   }, [desk]);
 
   return (
-    <div className="workspace">
-      <Header desk={desk} page={page} openAccount={() => setAccount(true)} />
-      {building && (
-        <SymbolBar desk={desk} symbolInput={symbol} openStrategies={() => setStrategies(true)} />
-      )}
-      {desk.token && !desk.token.connected && (
-        <div className="first-run" role="status">
-          Not connected to Schwab. Sign in or paste your token JSON using the user icon at the top right.
-        </div>
-      )}
-      {building ? (
-        <div className="middle">
-          <main className="builder">
-            <div className="market panel">
-              <Expirations desk={desk} />
-              {desk.view === "builder" && <Strikes desk={desk} places={places} />}
-            </div>
-            <Stats desk={desk} />
-            {desk.view === "chain" ? <Chain desk={desk} /> : <Payoff desk={desk} />}
-          </main>
-          <SidePanel desk={desk} />
-        </div>
-      ) : page === "jobs" ? (
-        <Jobs desk={desk} />
-      ) : (
-        <main className="placeholder panel empty" aria-label={PAGES[page]}>
-          Not built yet: this page will {page === "positions" ? "list" : "analyze"} held positions.
-        </main>
-      )}
+    <>
+      <div
+        className="flex h-full"
+        inert={account || strategies || desk.confirmation !== null}
+      >
+        <Sidebar desk={desk} page={page} openAccount={openAccount} />
+        <Page
+          key={page}
+          title={PAGES[page]}
+          toolbar={
+            building && (
+              <SymbolBar
+                desk={desk}
+                symbolInput={symbol}
+                openStrategies={() => setStrategies(true)}
+              />
+            )
+          }
+          aside={
+            <>
+              <AccessAlert desk={desk} open={openAccount} />
+              <ModeBadge live={desk.health?.liveOrders ?? null} />
+            </>
+          }
+          banner={
+            desk.token &&
+            !desk.token.connected && (
+              <Callout tone="warn" role="status" className="mx-gutter mb-gutter">
+                <span className="flex items-center justify-between gap-3">
+                  Not connected to Schwab. Sign in or import a token.
+                  <Button onClick={openAccount}>Connect</Button>
+                </span>
+              </Callout>
+            )
+          }
+        >
+          {building ? (
+            <Builder desk={desk} places={places} />
+          ) : page === "jobs" ? (
+            <Jobs desk={desk} />
+          ) : page === "settings" ? (
+            <Settings />
+          ) : (
+            <Card className="flex flex-1">
+              <Empty>
+                Not built yet: this page will {page === "positions" ? "list" : "analyze"} held
+                positions.
+              </Empty>
+            </Card>
+          )}
+        </Page>
+      </div>
       {desk.notice && (
-        <div className="notice" role="alert">
-          <span>{desk.notice}</span>
-          <button className="button" onClick={() => desk.dismissNotice()}>
-            Dismiss
-          </button>
-        </div>
+        <Toast tone={desk.notice.tone} onDismiss={() => desk.dismissNotice()}>
+          {desk.notice.text}
+        </Toast>
       )}
       {desk.confirmation && <Dialog desk={desk} />}
       {strategies && <StrategyModal key={desk.symbol} desk={desk} close={closeStrategies} />}
       {account && <TokenModal desk={desk} close={closeAccount} />}
-    </div>
+    </>
+  );
+}
+
+/** On every page while the connected token gives no access. Opens the way to fix it. */
+function AccessAlert({ desk, open }: { desk: Desk; open: () => void }) {
+  const token = desk.tokenUnknown ? null : desk.token;
+  const down = token && accessDown(token, desk.now());
+  return (
+    <span role="status">
+      {down && (
+        <Button
+          variant="alert"
+          icon="alert"
+          aria-haspopup="dialog"
+          title={tokenSummary(token, desk.now())[0]}
+          onClick={open}
+        >
+          {down}
+        </Button>
+      )}
+    </span>
   );
 }
 

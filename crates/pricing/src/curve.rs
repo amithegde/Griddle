@@ -126,6 +126,13 @@ impl CurveDates {
     pub fn projected_ms(self) -> i64 {
         self.projected_ms
     }
+
+    /// Three quarters of the way from the projected date to the front expiry,
+    /// where about half of the time value left at the projected date remains:
+    /// time value falls with the square root of the time to expiry.
+    pub fn later_ms(self) -> i64 {
+        self.projected_ms + (self.front_ms - self.projected_ms) / 4 * 3
+    }
 }
 
 /// Unsigned option values in ticks, with unpriceable points represented by None.
@@ -133,6 +140,7 @@ impl CurveDates {
 pub struct LegValues {
     pub current: Option<i64>,
     pub projected: Option<i64>,
+    pub later: Option<i64>,
     pub front_expiry: Option<i64>,
 }
 
@@ -187,6 +195,7 @@ pub fn leg_values(
         .map(|&spot| LegValues {
             current: price(spot, dates.as_of_ms),
             projected: price(spot, dates.projected_ms),
+            later: price(spot, dates.later_ms()),
             front_expiry: price(spot, dates.front_ms),
         })
         .collect()

@@ -1618,6 +1618,24 @@ async fn market_payoff_positions_and_groups_use_the_v1_contract() {
     assert!(exact["greeks"]["delta"].as_f64().unwrap() > 0.0);
     assert!(exact["greeks"]["gamma"].as_f64().unwrap() > 0.0);
     assert!(exact["greeks"]["theta"].as_f64().unwrap() < 0.0);
+    // Each curve has its own breakeven, which nears the expiry's as time passes.
+    let mut early = analysis.clone();
+    early["datePercent"] = json!(0.0);
+    let (_, early) = request(&app, fixture.request(api::routes::ANALYZE, Some(early))).await;
+    let curves = early["curves"].as_array().unwrap();
+    let kinds: Vec<_> = curves.iter().map(|curve| &curve["kind"]).collect();
+    assert_eq!(kinds, ["current", "projected", "later", "frontExpiry"]);
+    assert_eq!(curves[1]["valuationAt"], early["asOf"]);
+    let at = |index: usize| curves[index]["valuationAt"].as_i64().unwrap();
+    assert!(at(1) < at(2) && at(2) < at(3));
+    let zero = |index: usize| {
+        let zeros = curves[index]["breakevens"].as_array().unwrap();
+        assert_eq!(zeros.len(), 1, "{zeros:?}");
+        zeros[0]["spot"].as_i64().unwrap()
+    };
+    assert_eq!(zero(0), zero(1));
+    assert!(zero(1) < zero(2) && zero(2) < zero(3));
+    assert_eq!(zero(3), 50_100_000);
     let mut request_with = analysis.clone();
     request_with["table"] = json!({"rows":5,"columns":8});
     let (status, body) = request(
@@ -1636,7 +1654,7 @@ async fn market_payoff_positions_and_groups_use_the_v1_contract() {
     assert_eq!(rows[0]["spot"], 50_500_000);
     assert_eq!(rows[2]["spot"], 50_000_000);
     assert_eq!(rows[4]["spot"], 49_500_000);
-    let expiry = body["curves"][2]["points"].as_array().unwrap();
+    let expiry = body["curves"][3]["points"].as_array().unwrap();
     for row in [&rows[0], &rows[2], &rows[4]] {
         let point = expiry
             .iter()

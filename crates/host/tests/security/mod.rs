@@ -318,7 +318,12 @@ async fn a_pasted_token_can_be_set_inspected_and_removed() {
     let (status, refused) = request(&app, fixture.request(&quotes, None)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(refused["code"], "brokerAuthRequired");
-    assert!(refused["message"].as_str().unwrap().contains("user icon"));
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("Schwab button")
+    );
     let (_, health) = request(&app, fixture.request(api::routes::HEALTH, None)).await;
     assert_eq!(health["auth"]["state"], "authorizationRequired");
     assert_eq!(health["stream"]["state"], "idle");
@@ -528,6 +533,72 @@ async fn token_text_stays_out_of_responses_logs_errors_and_files() {
     assert_no_secret(&seen, "a response");
     assert_no_secret_on_disk(fixture.directory.path());
 
+    tracing::trace!("capture-marker");
+    let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    assert!(logged.contains("capture-marker"), "{logged}");
+    assert_no_secret(&logged, "the log");
+}
+
+#[tokio::test]
+async fn an_exported_token_connects_another_host() {
+    let log = Log::default();
+    let writer = log.clone();
+    let _capture = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let export = |app: &Router| {
+        let (app, req) = (
+            app.clone(),
+            fixture.request(api::routes::TOKEN_EXPORT, Some(json!({}))),
+        );
+        async move { text(&app, req).await }
+    };
+    let (status, _, refused) = export(&app).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+
+    let issued = Utc::now();
+    let (_, before) = request(&app, paste(&fixture, refreshable(ACCESS, issued))).await;
+    let anonymous = make_request(api::routes::TOKEN_EXPORT, Some(HOST), None, Some(json!({})));
+    let (status, _, refused) = text(&app, anonymous).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_no_secret(&refused, "a refusal");
+
+    let (status, headers, body) = export(&app).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    for secret in [APP_KEY, APP_SECRET] {
+        assert!(!body.contains(secret), "the export holds {secret}");
+    }
+    let body: Value = serde_json::from_str(&body).unwrap();
+
+    let other = Fixture::new().await;
+    let second = other.router(&other.open(false, other.config.clone()));
+    let (status, after) = request(&second, paste(&other, body)).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    for field in [
+        "accessIssuedAt",
+        "accessExpiresAt",
+        "refreshIssuedAt",
+        "refreshExpiresAt",
+    ] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    let quotes = format!("{}?symbols=SPX", api::routes::QUOTES);
+    assert_eq!(
+        request(&second, other.request(&quotes, None)).await.0,
+        StatusCode::OK
+    );
+
+    request(&app, delete(api::routes::TOKEN, &fixture)).await;
+    let (status, _, refused) = export(&app).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert_no_secret(&refused, "a refusal");
+    assert_no_secret_on_disk(fixture.directory.path());
     tracing::trace!("capture-marker");
     let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
     assert!(logged.contains("capture-marker"), "{logged}");

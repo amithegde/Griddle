@@ -55,7 +55,7 @@ pub struct AnalyzeResponse {
     pub net_debit_cents: Option<MoneyCents>,
     pub max_profit: Option<PayoffBound>,
     pub max_loss: Option<PayoffBound>,
-    /// An empty list means the known curve has no breakevens.
+    /// At the front expiry. An empty list means the known curve has none.
     pub breakevens: Option<Vec<Breakeven>>,
     pub curves: Vec<PayoffCurve>,
     pub strategy_type: Option<StrategyType>,
@@ -162,6 +162,10 @@ pub struct PayoffCurve {
     pub kind: CurveKind,
     pub valuation_at: UnixMillis,
     pub estimated: bool,
+    /// Where the curve crosses zero, None when it is unknown. A curve before
+    /// the front expiry gives only the crossings within its points.
+    #[serde(default)]
+    pub breakevens: Option<Vec<Breakeven>>,
     pub points: Vec<CurvePoint>,
 }
 
@@ -171,6 +175,8 @@ pub struct PayoffCurve {
 pub enum CurveKind {
     Current,
     Projected,
+    /// Between the projected date and the front expiry.
+    Later,
     FrontExpiry,
 }
 

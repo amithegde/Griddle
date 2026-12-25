@@ -46,7 +46,7 @@ The page signs in with a single-use link. If it says it has no session, run
 ## Connect to Schwab
 
 The host starts disconnected. Register `https://127.0.0.1:8182` as a callback
-URL on your Schwab developer app, then click the user icon at the top right,
+URL on your Schwab developer app, then click `Schwab` at the bottom left,
 enter the app key and app secret, and click **Connect with Schwab**. Sign in on
 the page that opens in a small window, which closes once you are connected.
 
@@ -65,7 +65,7 @@ The token stays in the host's memory, so sign in again after a restart. Access
 tokens last 30 minutes and the sign-in lasts seven days. The host renews the
 access token when it has the app key and secret.
 
-You can instead paste a token JSON, for example from `schwab-tool`:
+You can instead import a token JSON, for example from `schwab-tool`:
 
 ```powershell
 # Once: store the app credentials ({"appKey":"…","appSecret":"…"} on stdin)
@@ -77,6 +77,11 @@ cargo run -p griddle-schwab --bin schwab-tool -- auth login --redirect-uri <regi
 The printed token is a live credential for your account. Without the app key
 and secret, a pasted token ends when its access token expires; add them in the
 dialog and click **Renew** to carry on for the rest of the seven days.
+
+To move the token to another host, click **Copy token** in the dialog and paste
+it there under **Import token**. The app key and secret are not included. The
+copy is a live credential: afterwards, clear it from your clipboard, and from the
+clipboard history (Win+V) if you use it.
 
 "Invalidate token" makes Griddle forget the token. Schwab is not told and
 accepts it until it expires. All times shown are US Eastern (ET).

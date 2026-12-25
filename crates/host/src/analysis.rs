@@ -496,11 +496,9 @@ pub(crate) async fn evaluate(
     // The lowest sampled spot, where the sampled geometry begins.
     let floor = geometry.as_ref().map_or(0, |(_, floor)| *floor);
     let geometry = geometry.map(|(geometry, _)| geometry);
-    let breakevens = geometry.as_ref().map(|geometry| {
-        let mut zeros: Vec<_> = geometry.breakevens.iter().filter_map(zero).collect();
-        zeros.dedup();
-        zeros
-    });
+    let breakevens = geometry
+        .as_ref()
+        .map(|geometry| zeros(&geometry.breakevens));
     let mut curves = Vec::new();
     let mut range_percent = None;
     let mut payoff_table = None;
@@ -536,7 +534,7 @@ pub(crate) async fn evaluate(
         if let (Some(dates), Some(spot)) = (dates, spot) {
             for (leg, vol) in models.iter().zip(&volatilities) {
                 if let Some(vol) = vol {
-                    for at in [as_of, dates.projected_ms(), front] {
+                    for at in [as_of, dates.projected_ms(), dates.later_ms(), front] {
                         let model = pricing::Valuation {
                             side: leg.side,
                             spot: points(spot),
@@ -566,27 +564,35 @@ pub(crate) async fn evaluate(
             for (kind, at) in [
                 (api::CurveKind::Current, as_of),
                 (api::CurveKind::Projected, dates.projected_ms()),
+                (api::CurveKind::Later, dates.later_ms()),
                 (api::CurveKind::FrontExpiry, front),
             ] {
+                let nodes: Vec<_> = grid
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &spot)| {
+                        let values = columns.iter().map(|leg| match kind {
+                            api::CurveKind::Current => leg[index].current,
+                            api::CurveKind::Projected => leg[index].projected,
+                            api::CurveKind::Later => leg[index].later,
+                            api::CurveKind::FrontExpiry => leg[index].front_expiry,
+                        });
+                        (spot, profit(&domain, terms, spot, values))
+                    })
+                    .collect();
                 curves.push(api::PayoffCurve {
                     kind,
                     valuation_at: at,
                     estimated: models.iter().any(|leg| leg.settlement_ms > at),
-                    points: grid
-                        .iter()
-                        .enumerate()
-                        .map(|(index, &spot)| api::CurvePoint {
+                    breakevens: match kind {
+                        api::CurveKind::FrontExpiry => breakevens.clone(),
+                        _ => crossings(&nodes),
+                    },
+                    points: nodes
+                        .into_iter()
+                        .map(|(spot, pnl)| api::CurvePoint {
                             spot,
-                            profit_loss_cents: profit_cents(
-                                &domain,
-                                terms,
-                                spot,
-                                columns.iter().map(|leg| match kind {
-                                    api::CurveKind::Current => leg[index].current,
-                                    api::CurveKind::Projected => leg[index].projected,
-                                    api::CurveKind::FrontExpiry => leg[index].front_expiry,
-                                }),
-                            ),
+                            profit_loss_cents: pnl.map(core::cash_to_cents),
                         })
                         .collect(),
                 });
@@ -596,6 +602,7 @@ pub(crate) async fn evaluate(
                 kind: api::CurveKind::FrontExpiry,
                 valuation_at: front,
                 estimated: false,
+                breakevens: breakevens.clone(),
                 points: grid
                     .into_iter()
                     .map(|spot| api::CurvePoint {
@@ -622,7 +629,7 @@ pub(crate) async fn evaluate(
                             profit_loss_cents: dates
                                 .iter()
                                 .map(|&at| {
-                                    profit_cents(
+                                    profit(
                                         &domain,
                                         terms,
                                         spot,
@@ -630,6 +637,7 @@ pub(crate) async fn evaluate(
                                             pricing::leg_value(leg, spot, at, rates, iv, multiplier)
                                         }),
                                     )
+                                    .map(core::cash_to_cents)
                                 })
                                 .collect(),
                         })
@@ -702,16 +710,24 @@ fn fitted_percent(spot: i64, points: &[i64]) -> f64 {
     (percent * 10.0 - 1e-9).ceil() / 10.0
 }
 
-fn profit_cents(
+fn profit(
     legs: &[core::PayoffLeg],
     terms: Option<core::PayoffTerms>,
     spot: i64,
     values: impl Iterator<Item = Option<i64>>,
-) -> Option<api::MoneyCents> {
+) -> Option<core::Cash> {
     let values: Vec<_> = values.collect::<Option<_>>()?;
-    core::payoff_at(legs, terms?, spot, core::Values::Quantized(&values))
-        .ok()
-        .map(core::cash_to_cents)
+    core::payoff_at(legs, terms?, spot, core::Values::Quantized(&values)).ok()
+}
+
+/// Where a sampled curve crosses zero, on straight lines between its samples.
+fn crossings(nodes: &[(i64, Option<core::Cash>)]) -> Option<Vec<api::Breakeven>> {
+    let nodes = nodes
+        .iter()
+        .map(|&(spot, pnl)| pnl.map(|pnl| core::CurvePoint { spot, pnl }))
+        .collect::<Option<Vec<_>>>()?;
+    let geometry = core::curve_geometry(&nodes, core::TailSlope::Indeterminate).ok()?;
+    Some(zeros(&geometry.breakevens))
 }
 
 /// Sums the legs' model sensitivities now, in position dollars. None when a
@@ -894,6 +910,12 @@ fn api_bound(cents: Option<api::MoneyCents>) -> api::PayoffBound {
         Some(cents) => api::PayoffBound::Finite { cents },
         None => api::PayoffBound::Unbounded,
     }
+}
+
+fn zeros(spans: &[core::ZeroSpan]) -> Vec<api::Breakeven> {
+    let mut zeros: Vec<_> = spans.iter().filter_map(zero).collect();
+    zeros.dedup();
+    zeros
 }
 
 fn zero(span: &core::ZeroSpan) -> Option<api::Breakeven> {

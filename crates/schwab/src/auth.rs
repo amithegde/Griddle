@@ -655,7 +655,7 @@ fn with_refresh_of(grant: &TokenGrant, renewed: &TokenGrant) -> TokenGrant {
     kept
 }
 
-fn access_expiry(grant: &TokenGrant) -> Option<DateTime<Utc>> {
+pub(crate) fn access_expiry(grant: &TokenGrant) -> Option<DateTime<Utc>> {
     if grant.token_dictionary.access_token.expose().is_empty() {
         return None;
     }
@@ -665,7 +665,7 @@ fn access_expiry(grant: &TokenGrant) -> Option<DateTime<Utc>> {
         .checked_add_signed(TimeDelta::try_seconds(seconds)?)
 }
 
-fn refresh_expiry(grant: &TokenGrant) -> Option<DateTime<Utc>> {
+pub(crate) fn refresh_expiry(grant: &TokenGrant) -> Option<DateTime<Utc>> {
     grant
         .token_dictionary
         .refresh_token

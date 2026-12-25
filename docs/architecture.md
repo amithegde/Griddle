@@ -17,8 +17,9 @@ app and CLI share the v1 HTTP polling contract with future clients.
 
 ## Web app
 
-`web/` is a React and TypeScript app built with Vite, outside the Cargo
-workspace. It renders host results, calls the HTTP API, and enforces the
+`web/` is a React and TypeScript app built with Vite, Tailwind and D3, outside
+the Cargo workspace. `src/ui` and `src/charts` are its shared components and
+`src/components` its pages. It renders host results, calls the HTTP API, and enforces the
 [review and submit interaction](ui.md#order-ticket-review-to-submit). It holds
 no pricing, payoff, order, or money rules beyond formatting, chart scaling,
 and rescaling the host's P/L for display (percent, contract value, share of
@@ -45,7 +46,7 @@ is stale.
   exchanges the code for a session token, and keeps that in `localStorage`.
   Minting a code requires the API token. Sessions are bounded in number and
   end when the host stops. No cookies.
-- Keep the Schwab token in host memory only. See
+- Keep the Schwab token in host memory only, unless the user exports it. See
   [token handling](#schwab-token).
 - Show every time a person reads in America/New_York and label it ET: the web
   app, CLI tables, and `schwab-tool` diagnostics. Count days and pick market
@@ -67,8 +68,12 @@ is stale.
 - The host starts disconnected. A session or API token holder signs in on
   Schwab's page or pastes a token, reads its status, or removes it through
   `/v1/token`. Status carries no token text.
-- Never write the token to disk, logs, error text, responses, or browser
-  storage, and write app credentials only encrypted, when the user asks to
+- `POST /v1/token/export` returns the token JSON, without app credentials, so
+  that the user can move it to another host. It is the only response that
+  carries the token. The web app calls it on a click and passes the text to the
+  clipboard without showing or keeping it.
+- Otherwise never write the token to disk, logs, error text, responses, or
+  browser storage, and write app credentials only encrypted, when the user asks to
   remember them. Wrap both in types that redact `Debug` and zero their memory
   on drop. Copies made by libraries and the operating system are not
   controlled.
@@ -82,8 +87,9 @@ is stale.
   revocation endpoint.
 - A request refreshes an access token about to expire. With the stored setting
   `autoRefresh`, set through `POST /v1/token/auto-refresh` or the job's
-  schedule and off by default, a [job](#background-jobs) also refreshes it from
-  its lead time before expiry, five minutes by default.
+  schedule and off by default, a [job](#background-jobs) also refreshes it
+  every 25 minutes, ahead of the 30 it lasts. Either needs the app key and
+  secret and a sign-in that has not ended.
 - While the access token works, a refresh ahead that fails or is refused
   records its outcome and keeps it, and requests and status do not wait for
   Schwab's answer. `invalid_grant` ends the sign-in either way.
@@ -122,16 +128,23 @@ end the schedule, and jobs stop when the host does.
 | Job | Every (allowed) | Work |
 | --- | --- | --- |
 | Order tracking | 15 s (15 to 900) | Reconcile unknown sends and read open orders. |
-| Token refresh | 30 s (15 to 120) | [Refresh ahead](#schwab-token), from 5 (3 to 25) minutes before expiry. |
+| Token refresh | 25 min (5 to 25, whole) | [Refresh ahead](#schwab-token), unless the token outlasts the next run by a minute. |
 
 - `/v1/jobs` lists the jobs, reads a job's history, changes its schedule and
   runs it now. Changes apply at once and are stored.
 - Pausing stops a job's schedule, never a run in progress. Order endpoints read
   orders on demand whether or not tracking is paused. Token refresh is enabled
   exactly when `autoRefresh` is on.
-- A manual token refresh renews without waiting for the lead time, under the
-  same rules as a scheduled one. The shortest lead exceeds the longest interval
-  by a minute.
+- Token refresh also runs, and starts its interval again, when a token is
+  imported or signed in, the app key and secret are added, or its schedule
+  changes. So an imported token close to its expiry is renewed at once.
+- Without a token, the app key and secret, or a sign-in that lasts, token
+  refresh has no scheduled runs, and `waitingFor` names what is
+  missing. The host looks again within a minute.
+- After a scheduled renewal that fails the job runs again in a minute. Schwab is
+  not asked again while a refusal is throttled.
+- A manual token refresh renews however long the token still lasts, under the
+  same rules as a scheduled one.
 - Each run records its trigger, start, duration, outcome (succeeded, failed, or
   skipped for nothing to do), summary and steps. A panicked run is recorded as
   failed. A scheduled run that finds orders just read on demand leaves no

@@ -146,18 +146,15 @@ async fn schedules_start_at_their_defaults_and_stay_within_bounds() {
         tracking["intervalSeconds"],
         json!({"value": 15, "min": 15, "max": 900})
     );
-    assert_eq!(tracking["leadMinutes"], Value::Null);
+    assert_eq!(tracking["waitingFor"], Value::Null);
     assert_eq!(tracking["lastRun"], Value::Null);
     let token = job(&listed, TOKEN);
     assert_eq!(token["enabled"], false);
     assert_eq!(
         token["intervalSeconds"],
-        json!({"value": 30, "min": 15, "max": 120})
+        json!({"value": 1500, "min": 300, "max": 1500})
     );
-    assert_eq!(
-        token["leadMinutes"],
-        json!({"value": 5, "min": 3, "max": 25})
-    );
+    assert_eq!(token["waitingFor"], "connection");
 
     for (refused, message) in [
         (
@@ -170,24 +167,16 @@ async fn schedules_start_at_their_defaults_and_stay_within_bounds() {
             "Order tracking runs every 15 to 900 seconds",
         ),
         (
-            json!({"job": TRACKING, "leadMinutes": 5}),
-            "This job has no lead time",
+            json!({"job": TOKEN, "intervalSeconds": 1560}),
+            "Token refresh runs every 5 to 25 whole minutes",
         ),
         (
-            json!({"job": TOKEN, "intervalSeconds": 121}),
-            "Token refresh checks every 15 to 120 seconds",
+            json!({"job": TOKEN, "intervalSeconds": 240}),
+            "Token refresh runs every 5 to 25 whole minutes",
         ),
         (
-            json!({"job": TOKEN, "intervalSeconds": 14}),
-            "Token refresh checks every 15 to 120 seconds",
-        ),
-        (
-            json!({"job": TOKEN, "leadMinutes": 2}),
-            "Token refresh renews 3 to 25 minutes before expiry",
-        ),
-        (
-            json!({"job": TOKEN, "enabled": true, "leadMinutes": 26}),
-            "Token refresh renews 3 to 25 minutes before expiry",
+            json!({"job": TOKEN, "enabled": true, "intervalSeconds": 330}),
+            "Token refresh runs every 5 to 25 whole minutes",
         ),
     ] {
         let (status, body) = request(&app, change(&fixture, refused.clone())).await;
@@ -196,24 +185,13 @@ async fn schedules_start_at_their_defaults_and_stay_within_bounds() {
     }
     assert_eq!(jobs_of(&app, &fixture).await, listed);
 
-    for (id, interval, lead) in [
-        (TRACKING, 900, None),
-        (TRACKING, 15, None),
-        (TOKEN, 120, Some(3)),
-        (TOKEN, 15, Some(25)),
-    ] {
+    for (id, interval) in [(TRACKING, 900), (TRACKING, 15), (TOKEN, 300), (TOKEN, 1500)] {
         let changed = ok(
             &app,
-            change(
-                &fixture,
-                json!({"job": id, "intervalSeconds": interval, "leadMinutes": lead}),
-            ),
+            change(&fixture, json!({"job": id, "intervalSeconds": interval})),
         )
         .await;
         assert_eq!(job(&changed, id)["intervalSeconds"]["value"], interval);
-        if let Some(lead) = lead {
-            assert_eq!(job(&changed, id)["leadMinutes"]["value"], lead);
-        }
     }
 }
 
@@ -225,7 +203,7 @@ async fn schedules_survive_a_restart_and_agree_with_the_token_dialog() {
         let (app, req) = (app.clone(), fixture.request(api::routes::TOKEN, None));
         async move { ok(&app, req).await }
     };
-    assert_eq!(token(&app).await["autoRefreshLeadMinutes"], 5);
+    assert_eq!(token(&app).await["autoRefreshSeconds"], 1500);
     ok(
         &app,
         change(
@@ -238,13 +216,13 @@ async fn schedules_survive_a_restart_and_agree_with_the_token_dialog() {
         &app,
         change(
             &fixture,
-            json!({"job": TOKEN, "enabled": true, "intervalSeconds": 45, "leadMinutes": 10}),
+            json!({"job": TOKEN, "enabled": true, "intervalSeconds": 600}),
         ),
     )
     .await;
     let status = token(&app).await;
     assert_eq!(status["autoRefresh"], true);
-    assert_eq!(status["autoRefreshLeadMinutes"], 10);
+    assert_eq!(status["autoRefreshSeconds"], 600);
 
     drop(app);
     let app = fixture.router(&fixture.open(false, fixture.config.clone()));
@@ -252,8 +230,7 @@ async fn schedules_survive_a_restart_and_agree_with_the_token_dialog() {
     assert_eq!(job(&listed, TRACKING)["enabled"], false);
     assert_eq!(job(&listed, TRACKING)["intervalSeconds"]["value"], 60);
     assert_eq!(job(&listed, TOKEN)["enabled"], true);
-    assert_eq!(job(&listed, TOKEN)["intervalSeconds"]["value"], 45);
-    assert_eq!(job(&listed, TOKEN)["leadMinutes"]["value"], 10);
+    assert_eq!(job(&listed, TOKEN)["intervalSeconds"]["value"], 600);
 
     // The dialog's checkbox is the job's pause.
     ok(
@@ -270,7 +247,7 @@ async fn schedules_survive_a_restart_and_agree_with_the_token_dialog() {
         change(&fixture, json!({"job": TOKEN, "enabled": true})),
     )
     .await;
-    assert_eq!(job(&resumed, TOKEN)["intervalSeconds"]["value"], 45);
+    assert_eq!(job(&resumed, TOKEN)["intervalSeconds"]["value"], 600);
     assert_eq!(token(&app).await["autoRefresh"], true);
 }
 
@@ -285,6 +262,8 @@ async fn databases_from_versions_1_and_2_gain_the_history() {
             db.execute_batch(
                 "CREATE TABLE settings (name TEXT PRIMARY KEY NOT NULL, value INTEGER NOT NULL);
                  INSERT INTO settings VALUES ('autoRefresh', 1);
+                 INSERT INTO settings VALUES ('tokenRefresh.intervalSeconds', 30);
+                 INSERT INTO settings VALUES ('tokenRefresh.leadMinutes', 5);
                  PRAGMA user_version = 2;",
             )
             .unwrap();
@@ -297,6 +276,8 @@ async fn databases_from_versions_1_and_2_gain_the_history() {
         assert_eq!(now.unwrap(), 3);
         let listed = jobs_of(&app, &fixture).await;
         assert_eq!(job(&listed, TOKEN)["enabled"], version == 2);
+        // Earlier timings meant something else and do not become this one.
+        assert_eq!(job(&listed, TOKEN)["intervalSeconds"]["value"], 1500);
         assert_eq!(job(&listed, TRACKING)["enabled"], true);
         let entry = run(&app, &fixture, TRACKING).await;
         assert_eq!(entry["outcome"], "skipped");
@@ -376,77 +357,169 @@ async fn run_now_renews_early_and_keeps_every_rule_of_a_refresh_ahead() {
     assert_eq!(bearers.last().unwrap(), &format!("Bearer {ACCESS}"));
 }
 
-#[tokio::test]
-async fn a_scheduled_run_waits_for_the_configured_lead_time() {
-    let fixture = Fixture::new().await;
-    let host = fixture.open(false, fixture.config.clone());
-    let app = fixture.router(&host);
-    let refreshes = || fixture.mock.refreshes.load(Ordering::SeqCst);
-    let first = || async {
-        timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(entry) = history(&app, &fixture, TOKEN).await.first()
-                    && entry["trigger"] == "scheduled"
-                {
-                    return entry.clone();
-                }
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap()
+/// The token refresh entries once they stand for `count` runs, newest first,
+/// with the job idle again. Runs that did the same share an entry.
+async fn renewals(app: &Router, fixture: &Fixture, count: u64) -> Vec<Value> {
+    let ran = |entries: Vec<Value>| -> u64 {
+        entries
+            .iter()
+            .map(|entry| entry["runs"].as_u64().unwrap())
+            .sum()
     };
-    connect(&app, &fixture, expiring_in(10)).await;
-    ok(
-        &app,
-        change(&fixture, json!({"job": TOKEN, "enabled": true})),
-    )
-    .await;
-    host.start_jobs();
-    let entry = first().await;
-    assert_eq!(entry["outcome"], "skipped");
-    assert!(
-        entry["summary"]
-            .as_str()
-            .unwrap()
-            .starts_with("Not due until ")
-    );
-    assert!(entry["summary"].as_str().unwrap().ends_with(" ET"));
-    let listed = jobs_of(&app, &fixture).await;
-    let next = job(&listed, TOKEN)["nextRunAt"].as_i64().unwrap();
-    let wait = next - Utc::now().timestamp_millis();
-    assert!((20_000..=31_000).contains(&wait), "{wait}");
-    assert_eq!(refreshes(), 0);
-
-    // With the lead past the ten minutes left, the first check renews.
-    ok(
-        &app,
-        change(
-            &fixture,
-            json!({"job": TOKEN, "enabled": false, "leadMinutes": 15}),
-        ),
-    )
-    .await;
-    let listed = jobs_of(&app, &fixture).await;
-    assert_eq!(job(&listed, TOKEN)["nextRunAt"], Value::Null);
-    ok(
-        &app,
-        change(&fixture, json!({"job": TOKEN, "enabled": true})),
-    )
-    .await;
-    idle(&app, &fixture, TOKEN).await;
-    drop((app, host));
-    let host = fixture.open(false, fixture.config.clone());
-    let app = fixture.router(&host);
-    connect(&app, &fixture, expiring_in(10)).await;
-    host.start_jobs();
     timeout(Duration::from_secs(10), async {
-        while refreshes() == 0 {
+        while ran(history(app, fixture, TOKEN).await) < count {
             sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .unwrap();
+    idle(app, fixture, TOKEN).await;
+    history(app, fixture, TOKEN).await
+}
+
+/// Seconds until the token refresh runs next.
+async fn next_renewal(app: &Router, fixture: &Fixture) -> i64 {
+    let at = job(&jobs_of(app, fixture).await, TOKEN)["nextRunAt"]
+        .as_i64()
+        .unwrap();
+    (at - Utc::now().timestamp_millis()) / 1_000
+}
+
+fn enable(fixture: &Fixture) -> Request<Body> {
+    change(fixture, json!({"job": TOKEN, "enabled": true}))
+}
+
+#[tokio::test]
+async fn an_imported_token_is_renewed_at_once_unless_it_outlasts_the_next_run() {
+    let fixture = Fixture::new().await;
+    let host = fixture.open(false, fixture.config.clone());
+    let app = fixture.router(&host);
+    let refreshes = || fixture.mock.refreshes.load(Ordering::SeqCst);
+    ok(&app, enable(&fixture)).await;
+    host.start_jobs();
+    sleep(Duration::from_millis(100)).await;
+    assert!(history(&app, &fixture, TOKEN).await.is_empty());
+
+    // Two minutes past the next run: left until then.
+    connect(&app, &fixture, expiring_in(27)).await;
+    let entry = renewals(&app, &fixture, 1).await.remove(0);
+    assert_eq!(entry["outcome"], "skipped");
+    let summary = entry["summary"].as_str().unwrap();
+    assert!(summary.starts_with("Not needed yet; expires "), "{summary}");
+    assert_eq!(refreshes(), 0);
+    assert!((1_480..=1_500).contains(&next_renewal(&app, &fixture).await));
+
+    // Each import is looked at on its own, however long ago the last run was.
+    for (minutes, expected) in [(20, 1), (-5, 2)] {
+        connect(&app, &fixture, expiring_in(minutes)).await;
+        let entry = renewals(&app, &fixture, expected + 1).await.remove(0);
+        assert_eq!(entry["trigger"], "scheduled");
+        assert_eq!(entry["outcome"], "succeeded", "{entry}");
+        assert_eq!(refreshes() as u64, expected);
+        assert!((1_480..=1_500).contains(&next_renewal(&app, &fixture).await));
+    }
+
+    // Off, an import is left alone; on again, it is renewed without a wait.
+    ok(
+        &app,
+        change(&fixture, json!({"job": TOKEN, "enabled": false})),
+    )
+    .await;
+    connect(&app, &fixture, expiring_in(20)).await;
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(refreshes(), 2);
+    ok(&app, enable(&fixture)).await;
+    renewals(&app, &fixture, 4).await;
+    assert_eq!(refreshes(), 3);
+
+    // With the shortest interval it lasts until the next run.
+    connect(&app, &fixture, expiring_in(20)).await;
+    renewals(&app, &fixture, 5).await;
+    assert_eq!(refreshes(), 4);
+    ok(
+        &app,
+        change(&fixture, json!({"job": TOKEN, "intervalSeconds": 300})),
+    )
+    .await;
+    let entry = renewals(&app, &fixture, 6).await.remove(0);
+    assert_eq!(entry["outcome"], "skipped");
+    assert!((280..=300).contains(&next_renewal(&app, &fixture).await));
+}
+
+#[tokio::test]
+async fn nothing_is_scheduled_without_what_a_renewal_needs() {
+    let fixture = Fixture::new().await;
+    let host = fixture.open(false, fixture.config.clone());
+    let app = fixture.router(&host);
+    ok(&app, enable(&fixture)).await;
+    host.start_jobs();
+    let waiting = || async {
+        sleep(Duration::from_millis(200)).await;
+        let listed = jobs_of(&app, &fixture).await;
+        let token = job(&listed, TOKEN).clone();
+        assert_eq!(token["enabled"], true);
+        assert_eq!(token["nextRunAt"], Value::Null);
+        token["waitingFor"].clone()
+    };
+    assert_eq!(waiting().await, "connection");
+    let issued = Utc::now() - TimeDelta::minutes(10);
+    connect(
+        &app,
+        &fixture,
+        json!({"token": pasted(ACCESS, Some("a-refresh-grant"), issued)}),
+    )
+    .await;
+    assert_eq!(waiting().await, "appCredentials");
+    // The app key and secret would not help a token without a sign-in.
+    let mut unrenewable = expiring_in(20);
+    unrenewable["token"] = pasted(ACCESS, None, issued).into();
+    connect(&app, &fixture, unrenewable.clone()).await;
+    assert_eq!(waiting().await, "signIn");
+    connect(&app, &fixture, json!({"token": unrenewable["token"]})).await;
+    assert_eq!(waiting().await, "signIn");
+    assert!(history(&app, &fixture, TOKEN).await.is_empty());
+    assert_eq!(fixture.mock.refreshes.load(Ordering::SeqCst), 0);
+
+    // Adding them renews the token, and the schedule starts from there.
+    connect(
+        &app,
+        &fixture,
+        json!({"token": pasted(ACCESS, Some("a-refresh-grant"), issued)}),
+    )
+    .await;
+    let add = json!({"appKey": "added-app-key", "appSecret": "added-app-secret"});
+    ok(&app, fixture.request(api::routes::TOKEN_APP, Some(add))).await;
+    let entry = renewals(&app, &fixture, 1).await.remove(0);
+    assert_eq!(entry["outcome"], "skipped", "{entry}");
+    assert_eq!(fixture.mock.refreshes.load(Ordering::SeqCst), 1);
+    let listed = jobs_of(&app, &fixture).await;
+    assert_eq!(job(&listed, TOKEN)["waitingFor"], Value::Null);
+    assert!((1_480..=1_500).contains(&next_renewal(&app, &fixture).await));
+
+    // Without a token it waits again.
+    ok(&app, delete(api::routes::TOKEN, &fixture)).await;
+    assert_eq!(waiting().await, "connection");
+}
+
+#[tokio::test]
+async fn a_failed_renewal_is_tried_again_within_a_minute() {
+    let fixture = Fixture::new().await;
+    let host = fixture.open(false, fixture.config.clone());
+    let app = fixture.router(&host);
+    ok(&app, enable(&fixture)).await;
+    fixture.mock.refuse_token.store(true, Ordering::SeqCst);
+    connect(&app, &fixture, expiring_in(4)).await;
+    host.start_jobs();
+    let entry = renewals(&app, &fixture, 1).await.remove(0);
+    assert_eq!(entry["outcome"], "failed");
+    assert!((40..=60).contains(&next_renewal(&app, &fixture).await));
+
+    // Once renewed, it is not due so soon.
+    fixture.mock.refuse_token.store(false, Ordering::SeqCst);
+    connect(&app, &fixture, expiring_in(4)).await;
+    let entry = renewals(&app, &fixture, 2).await.remove(0);
+    assert_eq!(entry["outcome"], "succeeded");
+    assert!((1_480..=1_500).contains(&next_renewal(&app, &fixture).await));
 }
 
 #[tokio::test]

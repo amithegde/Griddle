@@ -259,6 +259,7 @@ describe("cancel", () => {
     setup.desk.confirm();
     await flush();
     expect(cancels(setup)).toEqual([{ orderId: open.orderId }]);
+    expect(setup.desk.notice?.tone).toBe("info");
     expect(setup.desk.ticket).toMatchObject({ kind: "result", order: { status: "canceled" } });
   });
 
@@ -268,7 +269,8 @@ describe("cancel", () => {
     setup.desk.ask({ kind: "cancel", orderId: open.orderId });
     setup.desk.confirm();
     await flush();
-    expect(setup.desk.notice).toContain("Cancel status unknown");
+    expect(setup.desk.notice?.text).toContain("Cancel status unknown");
+    expect(setup.desk.notice?.tone).toBe("warn");
     expect(cancels(setup)).toHaveLength(1);
     expect(setup.desk.canCancel(open)).toBe(true);
   });
@@ -304,7 +306,7 @@ describe("cancel", () => {
     setup.desk.ask({ kind: "cancel", orderId: open.orderId });
     setup.desk.confirm();
     await flush();
-    expect(setup.desk.notice).toBe("Refused.");
+    expect(setup.desk.notice).toEqual({ text: "Refused.", tone: "neg" });
   });
 });
 
@@ -397,7 +399,7 @@ describe("builder", () => {
     }
     setup.desk.addLeg(contract(6005, "call"), "buyToOpen");
     expect(setup.desk.legs).toHaveLength(4);
-    expect(setup.desk.notice).toBe("The ticket holds up to four legs.");
+    expect(setup.desk.notice?.text).toMatch("up to 4, so remove 1 first");
 
     setup.desk.setSymbolInput("AAPL");
     setup.desk.loadSymbol();

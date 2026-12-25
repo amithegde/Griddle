@@ -1,23 +1,38 @@
 // @vitest-environment jsdom
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { HostError } from "../api";
-import { routes, type Job, type JobId, type JobRun } from "../api.gen";
+import {
+  routes,
+  type AnalyzeRequest,
+  type AnalyzeResponse,
+  type CurveKind,
+  type Job,
+  type JobId,
+  type JobRun,
+  type PayoffCurve,
+} from "../api.gen";
 import {
   analysis,
   analyze,
   contract,
+  expiration,
   flush,
   NOW,
   order,
+  quote,
   ready,
   tokenStatus,
   workspace,
 } from "../testing";
+import { MirrorBars } from "../charts/MirrorBars";
+import { restoreTheme } from "../theme";
+import { Field, Input } from "../ui/Field";
 import { App } from "./App";
-import { tokenSummary } from "./Header";
+import { tokenSummary } from "../connection";
+import { openHome } from "../pages";
 import { TokenModal } from "./TokenModal";
 
 beforeAll(() => {
@@ -27,12 +42,12 @@ beforeAll(() => {
 });
 
 const mounted: (() => void)[] = [];
+beforeEach(() => window.history.replaceState(null, "", "/#/builder"));
 afterEach(() => {
   for (const unmount of mounted.splice(0)) act(unmount);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   window.localStorage.clear();
-  window.history.replaceState(null, "", "/");
 });
 
 function render(node: ReactNode): HTMLElement {
@@ -59,6 +74,13 @@ const click = async (host: HTMLElement, name: string) => {
   });
 };
 
+const account = (host: HTMLElement) =>
+  host.querySelector<HTMLButtonElement>('[aria-label^="Schwab connection:"]')!;
+
+/** The tone of each line of the token's status. */
+const toneOf = (host: HTMLElement) =>
+  [...host.querySelectorAll('[aria-label="Token status"] dd')].map((dd) => dd.getAttribute("data-tone"));
+
 const TOKEN = '{"tokenDictionary":{"accessToken":"fake-access-value"}}';
 
 function field(host: HTMLElement, label: string): HTMLInputElement {
@@ -77,7 +99,7 @@ function fillApp(host: HTMLElement) {
 }
 
 function paste(host: HTMLElement) {
-  const token = field(host, "Or paste token JSON");
+  const token = field(host, "Import token");
   token.value = TOKEN;
   return [token, ...fillApp(host)];
 }
@@ -146,8 +168,8 @@ describe("sign in with Schwab", () => {
     });
     await desk.poll();
     const host = render(<App desk={desk} />);
-    const show = () => act(() => host.querySelector<HTMLButtonElement>(".account")!.click());
-    const link = () => host.querySelector<HTMLAnchorElement>(".account-dialog a");
+    const show = () => act(() => account(host).click());
+    const link = () => host.querySelector<HTMLAnchorElement>('[role="dialog"] a');
     const poll = async (signInExpiresAt: number | null) => {
       state.token = pending(signInExpiresAt);
       await act(async () => {
@@ -163,7 +185,7 @@ describe("sign in with Schwab", () => {
     expect(api.sent("POST", routes.SIGN_IN)).toMatchObject([{ appKey: null, appSecret: null }]);
 
     // Closing the dialog does not lose it.
-    await click(host, "Close");
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Close"]')!.click());
     show();
     expect(link()!.href).toBe(SCHWAB);
 
@@ -196,7 +218,7 @@ describe("sign in with Schwab", () => {
     });
     await desk.poll();
     const host = render(<App desk={desk} />);
-    act(() => host.querySelector<HTMLButtonElement>(".account")!.click());
+    act(() => account(host).click());
     expect(host.textContent).toContain("Waiting for Schwab.");
 
     const address = field(host, "If that page cannot connect");
@@ -220,8 +242,8 @@ describe("sign in with Schwab", () => {
     const { desk } = workspace();
     desk.applyToken(tokenStatus({ refreshAvailable: true, appCredentials: "entered" }));
     const host = render(<TokenModal desk={desk} close={() => {}} />);
-    const tones = () => [...host.querySelectorAll(".token-status dd")].map((dd) => dd.className);
-    expect(tones()).toEqual(["pos", "", "pos", "", "pos", "pos", ""]);
+    const tones = () => toneOf(host);
+    expect(tones()).toEqual(["pos", null, "pos", null, "pos", "pos", null]);
     expect(host.textContent).toContain("held in the host's memory.");
   });
 
@@ -234,8 +256,8 @@ describe("sign in with Schwab", () => {
     });
     desk.applyToken(unanswered);
     const host = render(<TokenModal desk={desk} close={() => {}} />);
-    const tones = [...host.querySelectorAll(".token-status dd")].map((dd) => dd.className);
-    expect(tones).toEqual(["warn", "", "warn", "", "pos", "warn", "neg"]);
+    const tones = toneOf(host);
+    expect(tones).toEqual(["warn", null, "warn", null, "pos", "warn", "neg"]);
     expect(tokenSummary(unanswered, NOW)[1]).toBe("warn");
   });
 
@@ -251,8 +273,8 @@ describe("sign in with Schwab", () => {
     });
     desk.applyToken(refused);
     const host = render(<TokenModal desk={desk} close={() => {}} />);
-    const tones = [...host.querySelectorAll(".token-status dd")].map((dd) => dd.className);
-    expect(tones).toEqual(["warn", "", "warn", "", "pos", "warn", "neg"]);
+    const tones = toneOf(host);
+    expect(tones).toEqual(["warn", null, "warn", null, "pos", "warn", "neg"]);
     expect(tokenSummary(refused, NOW)).toEqual(["Sign-in 7d 0h", "warn"]);
   });
 
@@ -286,16 +308,16 @@ describe("an expired access token", () => {
       lastRefresh: { at: NOW, outcome: "rejected" },
     });
     const host = render(<TokenModal desk={desk} close={() => {}} />);
-    const tones = () => [...host.querySelectorAll(".token-status dd")].map((dd) => dd.className);
-    expect(tones()).toEqual(["neg", "", "neg", "", "pos", "neg", "neg"]);
+    const tones = () => toneOf(host);
+    expect(tones()).toEqual(["neg", null, "neg", null, "pos", "neg", "neg"]);
     expect(host.textContent).not.toContain("held in the host's memory. Connect");
     expect(host.textContent).not.toContain("are used when these are empty");
 
     const gone = workspace().desk;
     gone.applyToken(tokenStatus({ connected: false, validUntil: null }));
     const other = render(<TokenModal desk={gone} close={() => {}} />);
-    const rows = [...other.querySelectorAll(".token-status dd")].map((dd) => dd.className);
-    expect(rows).toEqual(["neg", "", "", "", "", "", ""]);
+    const rows = toneOf(other);
+    expect(rows).toEqual(["neg", null, null, null, null, null, null]);
   });
 
   it("says how long the sign-in remains and that the app key renews it", async () => {
@@ -346,6 +368,33 @@ describe("header token", () => {
     });
     expect(tokenSummary(refreshing, NOW)).toEqual(["Sign-in 3d 0h", "pos"]);
   });
+
+  it("puts lost access at the top of every page and opens the way to fix it", async () => {
+    const { desk } = await ready();
+    const host = render(<App desk={desk} />);
+    const alert = () =>
+      host.querySelector<HTMLButtonElement>('header [role="status"] button')?.textContent;
+    const shown = (over: Parameters<typeof tokenStatus>[0]) => {
+      act(() => desk.applyToken(tokenStatus(over)));
+      return alert();
+    };
+    expect(alert()).toBeUndefined();
+    const over = { accessExpiresAt: NOW - 1, validUntil: null, warnAt: null };
+    expect(shown({ ...over, refreshExpiresAt: NOW })).toBe("Sign-in expired");
+    expect(shown({ ...over, refreshExpiresAt: NOW + 1, appCredentials: "saved" })).toBe(
+      "Renewal refused",
+    );
+    // The host renews an expired access token by itself, so nothing is lost.
+    const renewed = { refreshAvailable: true, appCredentials: "saved" as const };
+    expect(shown({ ...renewed, accessExpiresAt: NOW - 1, validUntil: NOW + 1 })).toBeUndefined();
+    // The banner says this one.
+    expect(shown({ connected: false, validUntil: null })).toBeUndefined();
+    expect(shown({ ...over, refreshExpiresAt: NOW + 1 })).toBe("Access token expired");
+    await visit("#/jobs");
+    expect(alert()).toBe("Access token expired");
+    await click(host.querySelector("header")!, "Access token expired");
+    expect(host.querySelector('[aria-label="Schwab connection"]')).not.toBeNull();
+  });
 });
 
 
@@ -361,7 +410,7 @@ describe("token modal", () => {
       "off",
     ]);
 
-    await click(host, "Connect token");
+    await click(host, "Import token");
 
     expect(api.sent("POST", routes.TOKEN)).toEqual([
       { token: TOKEN, appKey: "fake-key", appSecret: "fake-secret", remember: false },
@@ -381,11 +430,39 @@ describe("token modal", () => {
     });
     const host = render(<TokenModal desk={desk} close={() => {}} />);
     const fields = paste(host);
-    await click(host, "Connect token");
+    await click(host, "Import token");
     expect(fields.map((input) => input.value)).toEqual(["", "", ""]);
     expect(host.querySelector('[role="alert"]')?.textContent).toBe(
       "The token JSON was not recognized.",
     );
+  });
+
+  it("copies the token only when asked and shows none of it", async () => {
+    const { api, desk, storage } = workspace();
+    desk.applyToken(tokenStatus());
+    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue();
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    api.on("POST", routes.TOKEN_EXPORT, () => ({ token: TOKEN }));
+    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    expect(api.sent("POST", routes.TOKEN_EXPORT)).toEqual([]);
+
+    await click(host, "Copy token");
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(TOKEN);
+    expect(button(host, "Copied")).toBeTruthy();
+    expectNoSecrets(storage);
+
+    writeText.mockRejectedValue(new Error(TOKEN));
+    await click(host, "Copied");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("did not allow copying");
+    expect(button(host, "Copy token")).toBeTruthy();
+    expectNoSecrets(storage);
+  });
+
+  it("offers no export without a token", () => {
+    const { desk } = workspace();
+    desk.applyToken(tokenStatus({ connected: false, validUntil: null }));
+    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    expect(host.textContent).not.toContain("Copy token");
   });
 
   it("invalidates only after a confirmation that names the limit of it", async () => {
@@ -440,8 +517,8 @@ describe("workspace", () => {
     await act(async () => {
       await setup.desk.poll();
     });
-    const account = host.querySelector(".account")!;
-    expect(account.textContent).toBe("Token –");
+    expect(account(host).getAttribute("aria-label")).toBe("Schwab connection: Token –");
+    expect(account(host).querySelector("[data-beacon]")!.getAttribute("data-beacon")).toBe("muted");
   });
 
   it("repeats the order mode and warnings on review and shows an unknown outcome", async () => {
@@ -451,19 +528,22 @@ describe("workspace", () => {
     });
     const host = render(<App desk={setup.desk} />);
     await click(host, "Review order");
-    const side = host.querySelector<HTMLElement>(".side")!;
+    const side = host.querySelector<HTMLElement>("aside")!;
     expect(side.textContent).toContain("Order warnings");
     expect(side.textContent).toContain("Limit is below the market.");
-    expect(side.querySelectorAll(".badge")[1]?.textContent).toBe("DRY RUN");
+    expect(side.querySelector('[aria-label="Order"] [data-badge]')?.textContent).toBe("DRY RUN");
+    expect(side.querySelector('[aria-label="Order"] h2')?.textContent).toBe("Review order");
     expect(document.activeElement).not.toBe(button(host, "Submit order"));
 
-    expect(side.textContent).toContain("Buy to open 1 · SPX 6000C 7/8/26");
+    expect(side.textContent).toContain("BTO1 · SPX 6000C 7/8/26");
+    const pill = side.querySelector('[title="Buy to open"]')!;
+    expect(pill.getAttribute("data-tone")).toBe("pos");
     await click(host, "Submit order");
     expect(side.textContent).toContain("Status unknown. Check your orders at Schwab before resubmitting.");
     expect(setup.api.sent("POST", routes.ORDER_SUBMIT)).toHaveLength(1);
   });
 
-  it("leaves review on Escape and tells a first-time user where to paste", async () => {
+  it("leaves review on Escape and tells a first-time user to connect", async () => {
     const setup = await ready();
     const host = render(<App desk={setup.desk} />);
     await click(host, "Review order");
@@ -473,23 +553,22 @@ describe("workspace", () => {
     expect(setup.desk.ticket.kind).toBe("editing");
 
     act(() => setup.desk.applyToken(tokenStatus({ connectionId: "none", connected: false })));
-    expect(host.textContent).toContain("paste your token JSON using the user icon");
+    expect(host.textContent).toContain("Sign in or import a token.");
   });
 });
 
 describe("builder", () => {
   // The chain lists 5995, 6000 and 6005; spot 6000 sits mid-line, 12px a strike.
-  const line = (host: HTMLElement) => host.querySelector<HTMLElement>(".strike-line")!;
+  const line = (host: HTMLElement) => host.querySelector<HTMLElement>('[aria-label="Strike line"]')!;
   const menu = () => document.querySelector<HTMLElement>('[role="menu"]');
   const item = (name: string) =>
     [...menu()!.querySelectorAll<HTMLButtonElement>("button")].find(
       (b) => b.getAttribute("aria-label") === name || b.textContent!.startsWith(name),
     )!;
-  const pointer = (target: Element, type: string, clientX: number, buttons = 1) =>
+  const pointer = (target: Element, type: string, clientX: number, buttons = 1, pointerId = 1) =>
     act(() => {
-      target.dispatchEvent(
-        new MouseEvent(type, { bubbles: true, clientX, button: 0, buttons }),
-      );
+      const event = new MouseEvent(type, { bubbles: true, clientX, button: 0, buttons });
+      target.dispatchEvent(Object.assign(event, { pointerId }));
     });
   const tap = (target: Element, clientX: number) => {
     pointer(target, "pointerdown", clientX);
@@ -522,9 +601,63 @@ describe("builder", () => {
     });
   });
 
+  it("lights spot by its feed", async () => {
+    const { host, desk } = await open();
+    const light = () => line(host).querySelector("[data-spot]")?.getAttribute("data-spot");
+    expect(light()).toBe("pos");
+    act(() => {
+      desk.underlying = quote("SPX", { feed: "stale" });
+      desk.selectLeg(null);
+    });
+    expect(light()).toBe("warn");
+  });
+
+  /** What a chip covers from left to right, with the date that sticks out of it. */
+  const covers = (element: HTMLElement): [number, number] => {
+    const left = Number.parseFloat(element.style.left);
+    const date = element.hasAttribute("data-leg") ? 8 : 0;
+    return [left, left + Number.parseFloat(element.style.width) + date];
+  };
+  const above = (element: HTMLElement) => element.dataset.side === "above";
+  /** The chips and the spot label that cover each other. */
+  const overlaps = (host: HTMLElement) => {
+    const boxes = [...line(host).querySelectorAll<HTMLElement>("[data-side]")];
+    return boxes.flatMap((a, index) =>
+      boxes
+        .slice(index + 1)
+        .filter((b) => {
+          const [[fromA, toA], [fromB, toB]] = [covers(a), covers(b)];
+          return above(a) === above(b) && fromA < toB && fromB < toA;
+        })
+        .map((b) => `${a.textContent} over ${b.textContent}`),
+    );
+  };
+
+  it("keeps the spot price and the legs around it clear of each other", async () => {
+    const { host, desk } = await open();
+    const label = () => line(host).querySelector<HTMLElement>("[data-spot-label]")!;
+    const add = (...legs: [number, "call" | "put", "buyToOpen" | "sellToOpen"][]) =>
+      act(async () => {
+        for (const [strike, right, side] of legs) desk.addLeg(contract(strike, right), side);
+        await flush();
+      });
+    // One leg, long and so above the line: the price has the other side.
+    expect(label().textContent).toBe("SPX 6,000.00");
+    expect(above(label())).toBe(false);
+    expect(overlaps(host)).toEqual([]);
+
+    // Spot is covered on both sides, and the neighbours are 12px apart.
+    await add([6000, "put", "sellToOpen"]);
+    expect(label().textContent).toBe("SPX 6,000.00");
+    expect(overlaps(host)).toEqual([]);
+    await add([5995, "put", "buyToOpen"], [6005, "call", "sellToOpen"]);
+    expect(line(host).querySelectorAll("[data-leg]")).toHaveLength(4);
+    expect(overlaps(host)).toEqual([]);
+  });
+
   it("pans on a drag of 4px or more without opening the menu", async () => {
     const { host } = await open();
-    const at = () => [...host.querySelectorAll<HTMLElement>(".tick")].map((t) => t.style.left);
+    const at = () => [...host.querySelectorAll("[data-tick]")].map((t) => t.getAttribute("transform"));
     pointer(line(host), "pointerdown", 400);
     pointer(line(host), "pointermove", 403);
     pointer(line(host), "pointerup", 403, 0);
@@ -584,6 +717,137 @@ describe("builder", () => {
     expect(menu()).toBeNull();
   });
 
+  it("keeps the other legs still while one is dragged past them", async () => {
+    const { host, desk } = await open();
+    await act(async () => {
+      desk.addLeg(contract(5995, "call"), "buyToOpen");
+      await flush();
+      desk.selectLeg(0);
+    });
+    const other = () => chip(host, "Long 6000C");
+    const moved = chip(host, "Long 5995C");
+    const symbols = () => desk.legs.map((leg) => leg.order.symbol);
+    const [there, from] = [other().style.left, moved.style.left];
+    pointer(moved, "pointerdown", 380);
+    const seen = [384, 388, 392, 396, 400, 404].map((at) => {
+      pointer(moved, "pointermove", at);
+      return [other().style.left, symbols()[0]];
+    });
+    expect(seen).toEqual(seen.map(() => [there, contract(6000, "call").symbol]));
+    expect(symbols()[1]).toBe(contract(6005, "call").symbol);
+    expect(moved.style.left).not.toBe(from);
+    // It never took the contract it passed, so there was nothing to refuse.
+    expect(desk.notice).toBeNull();
+    expect(desk.selectedLeg).toBe(1);
+
+    // Let go beside the other, it no longer covers it.
+    pointer(moved, "pointerup", 404, 0);
+    expect(symbols()).toEqual([contract(6000, "call").symbol, contract(6005, "call").symbol]);
+    expect(overlaps(host)).toEqual([]);
+  });
+
+  /** Strikes from 5600 to 6400, so that legs can leave the 800px in view, and these legs. */
+  const wide = async (...legs: [number, "call" | "put", "buyToOpen" | "sellToOpen"][]) => {
+    const setup = workspace();
+    const strikes = Array.from({ length: 161 }, (_, index) => 5600 + index * 5);
+    setup.api.on("GET", routes.OPTION_CHAIN, () => ({
+      symbol: "SPX",
+      expiration,
+      capturedAt: NOW,
+      underlyingQuote: quote("SPX"),
+      contracts: strikes.flatMap((strike) =>
+        (["call", "put"] as const).map((right) => ({ contract: contract(strike, right), quote: null })),
+      ),
+    }));
+    await setup.desk.poll();
+    await flush();
+    for (const [strike, right, side] of legs) setup.desk.addLeg(contract(strike, right), side);
+    await flush();
+    return { ...setup, host: render(<App desk={setup.desk} />) };
+  };
+
+  it("keeps a leg pinned at the edge still while another is dragged out of view", async () => {
+    const { host, desk } = await wide([6100, "call", "sellToOpen"], [6300, "call", "sellToOpen"]);
+    const pinned = () => chip(host, "Show Short 6300C").style.left;
+    const before = pinned();
+    pointer(chip(host, "Short 6100C"), "pointerdown", 640);
+    pointer(line(host), "pointermove", 880);
+    expect(desk.legs[0]?.order.symbol).toBe(contract(6200, "call").symbol);
+    expect(chip(host, "Show Short 6200C")).not.toBeNull();
+    expect(pinned()).toBe(before);
+    expect(overlaps(host)).toEqual([]);
+  });
+
+  it("keeps a leg pinned at the edge clear of those in view, and scrolls to it", async () => {
+    const { host } = await wide([5990, "put", "sellToOpen"], [6010, "call", "sellToOpen"]);
+    pointer(line(host), "pointerdown", 600);
+    pointer(line(host), "pointermove", 205);
+    pointer(line(host), "pointerup", 205, 0);
+    const pin = chip(host, "Show Short 5990P");
+    expect(chip(host, "Short 6010C")).not.toBeNull();
+    expect(overlaps(host)).toEqual([]);
+
+    pin.focus();
+    act(() => pin.click());
+    expect(chip(host, "Short 5990P").dataset.leg).toBeDefined();
+    // Its button is gone, so the keyboard goes on from the line.
+    expect(document.activeElement).toBe(line(host));
+  });
+
+  it.each([
+    ["is canceled", "pointercancel", 1],
+    ["ended outside the window", "pointermove", 0],
+  ])("lets go of a leg when the drag %s", async (_, type, buttons) => {
+    const { host, desk } = await wide([6000, "call", "buyToOpen"], [6050, "call", "buyToOpen"]);
+    const leg = chip(host, "Long 6000C");
+    pointer(leg, "pointerdown", 400);
+    pointer(leg, "pointermove", 508);
+    expect(desk.legs[0]?.order.symbol).toBe(contract(6045, "call").symbol);
+    expect(overlaps(host)).toHaveLength(1);
+    pointer(leg, type, 508, buttons);
+    expect(overlaps(host)).toEqual([]);
+    pointer(leg, "pointermove", 640);
+    expect(desk.legs[0]?.order.symbol).toBe(contract(6045, "call").symbol);
+  });
+
+  it("follows only the pointer that took the leg, whatever the wheel does", async () => {
+    const { host, desk } = await wide([6000, "call", "buyToOpen"], [6050, "call", "sellToOpen"]);
+    const symbols = () => desk.legs.map((leg) => leg.order.symbol);
+    const wheel = () =>
+      act(() => {
+        const event = new WheelEvent("wheel", { deltaY: 120, bubbles: true, cancelable: true });
+        line(host).dispatchEvent(event);
+      });
+    const place = () => chip(host, "Short 6050C").style.left;
+    const before = place();
+    const leg = chip(host, "Long 6000C");
+    pointer(leg, "pointerdown", 400);
+    pointer(leg, "pointermove", 424);
+    wheel();
+    expect(place()).toBe(before);
+    // A second finger lands on the other leg and moves.
+    pointer(chip(host, "Short 6050C"), "pointerdown", 520, 1, 2);
+    pointer(line(host), "pointermove", 600, 1, 2);
+    pointer(line(host), "pointerup", 600, 0, 2);
+    expect(symbols()).toEqual([contract(6010, "call").symbol, contract(6050, "call").symbol]);
+    pointer(leg, "pointermove", 448);
+    pointer(leg, "pointerup", 448, 0);
+    expect(symbols()).toEqual([contract(6020, "call").symbol, contract(6050, "call").symbol]);
+    wheel();
+    expect(place()).not.toBe(before);
+  });
+
+  it("does not select a leg for being dragged when none was selected", async () => {
+    const { host, desk } = await open();
+    act(() => desk.selectLeg(null));
+    const leg = chip(host, "Long 6000C");
+    pointer(leg, "pointerdown", 400);
+    pointer(leg, "pointermove", 413);
+    pointer(leg, "pointerup", 413, 0);
+    expect(desk.legs[0]?.order.symbol).toBe(contract(6005, "call").symbol);
+    expect(desk.selectedLeg).toBeNull();
+  });
+
   it("disables a measure that has nothing to divide by", async () => {
     const setup = await ready();
     setup.api.on("POST", routes.ANALYZE, () => ({ ...analysis, maxLoss: { kind: "unbounded" } }));
@@ -596,11 +860,105 @@ describe("builder", () => {
   });
 });
 
+describe("the payoff chart", () => {
+  const FRONT = NOW + 6 * 86_400_000;
+  const curve = (kind: CurveKind, valuationAt: number, zero: number): PayoffCurve => ({
+    kind,
+    valuationAt,
+    estimated: kind !== "frontExpiry",
+    breakevens: [{ kind: "point", spot: zero * 10_000 }],
+    points: [5900, zero, 6100].map((spot, index) => ({
+      spot: spot * 10_000,
+      profitLossCents: (index - 1) * 50_000,
+    })),
+  });
+  /** A desk whose host values the asked date, and the dates it was asked for. */
+  const modeled = async (dropped: CurveKind[] = [], over: Partial<AnalyzeResponse> = {}) => {
+    const setup = workspace();
+    const start = over.asOf ?? NOW;
+    const asked: (number | null | undefined)[] = [];
+    setup.api.on<AnalyzeRequest>("POST", routes.ANALYZE, ({ datePercent }) => {
+      asked.push(datePercent);
+      const at = start + ((FRONT - start) * (datePercent ?? 50)) / 100;
+      return {
+        ...analysis,
+        frontExpiryAt: FRONT,
+        ...over,
+        curves: [
+          curve("current", start, 5990),
+          curve("projected", at, 6000 + (datePercent ?? 50) / 10),
+          curve("later", at + ((FRONT - at) * 3) / 4, 6020),
+          curve("frontExpiry", FRONT, 6030),
+        ].filter((each) => !dropped.includes(each.kind)),
+      };
+    });
+    await setup.desk.poll();
+    await flush();
+    setup.desk.addLeg(contract(6000, "call"), "buyToOpen");
+    await analyze(setup);
+    const host = render(<App desk={setup.desk} />);
+    const chart = () => host.querySelector<HTMLElement>('[role="group"][aria-label="Payoff chart"]')!;
+    const slider = host.querySelector<HTMLInputElement>('[aria-label="Valuation date"]')!;
+    const slide = async (date: number | null) => {
+      act(() => setup.desk.setScenario({ date }));
+      await act(() => analyze(setup));
+    };
+    const names = () => [...chart().querySelectorAll("li")].map((li) => li.textContent);
+    return { asked, chart, slider, slide, names };
+  };
+
+  it("starts now, over a later date and the expiration", async () => {
+    const { asked, chart, slider, names } = await modeled();
+    expect(asked.at(-1)).toBe(0);
+    expect(slider.value).toBe("0");
+    expect(slider.parentElement?.textContent).toContain("6d remaining");
+    expect(names()).toEqual([
+      "Now, Wed Jul 1 11:00 ET",
+      "Sun Jul 5 23:00 ET (4d)",
+      "Expiration (6d)",
+    ]);
+    // Its own breakeven, not the expiration's.
+    expect(chart().textContent).toContain("6,000.00");
+    expect(chart().textContent).not.toContain("6,030.00");
+  });
+
+  it("follows the date to the expiration, which it then shows alone", async () => {
+    const { asked, chart, slider, slide, names } = await modeled();
+    await slide(50);
+    expect(asked.at(-1)).toBe(50);
+    expect(names()[0]).toBe("Sat Jul 4 11:00 ET (3d)");
+    expect(chart().textContent).toContain("6,005.00");
+    await slide(100);
+    expect(asked.at(-1)).toBe(100);
+    expect(names()).toEqual([]);
+    expect(chart().textContent).toContain("6,030.00");
+    expect(slider.parentElement?.textContent).toContain("At expiration");
+  });
+
+  it("says when prices are the last quotes and when other legs outlive the expiry", async () => {
+    const { slider, slide, names } = await modeled(["later"], {
+      asOf: NOW - 86_400_000,
+      estimated: true,
+    });
+    expect(names()).toEqual(["Last quotes, Tue Jun 30 11:00 ET", "First expiration (6d)"]);
+    expect(slider.getAttribute("aria-valuetext")).toBe("Last quotes, Tue Jun 30 11:00 ET");
+    await slide(100);
+    expect(slider.parentElement?.textContent).toContain("At first expiration");
+  });
+
+  it("shows the expiration when no earlier date can be modeled", async () => {
+    const { chart, slider, names } = await modeled(["current", "projected", "later"]);
+    expect(names()).toEqual([]);
+    expect(chart().textContent).toContain("6,030.00");
+    expect([slider.value, slider.disabled]).toEqual(["100", true]);
+  });
+});
+
 describe("the feed badge", () => {
   it("tells the quote time, or why there are no quotes, in its tooltip", async () => {
     const { api, desk } = await ready();
     const host = render(<App desk={desk} />);
-    const badge = () => host.querySelector<HTMLElement>(".symbol-bar .badge")!;
+    const badge = () => host.querySelector<HTMLElement>('[aria-label="Underlying"] [data-badge]')!;
     expect(badge().title).toBe("Quotes Wed Jul 01 11:00 ET");
     api.on("GET", routes.HEALTH, () => {
       throw new HostError("The host stopped.", 0, null);
@@ -635,61 +993,112 @@ describe("the sent order", () => {
 const key = (name: string) =>
   act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: name, cancelable: true })));
 
-async function visit(hash: string) {
+/** Waits for the page to change: jsdom says so in a later task, which one flush may not reach. */
+async function navigate(go: () => void) {
   await act(async () => {
-    window.location.hash = hash;
-    await flush();
+    const changed = new Promise((resolve) =>
+      window.addEventListener("hashchange", resolve, { once: true }),
+    );
+    go();
+    await changed;
   });
 }
 
-describe("pages", () => {
-  const nav = (host: HTMLElement) => [...host.querySelectorAll<HTMLAnchorElement>(".header nav a")];
-  const current = (host: HTMLElement) =>
-    nav(host).find((link) => link.getAttribute("aria-current") === "page")?.textContent;
+const visit = (hash: string) => navigate(() => (window.location.hash = hash));
 
-  it("opens the builder by default and the page the fragment names", async () => {
+describe("pages", () => {
+  const home = (host: HTMLElement) =>
+    host.querySelector<HTMLAnchorElement>('nav a[aria-label="Griddle home"]')!;
+  const nav = (host: HTMLElement) =>
+    [...host.querySelectorAll<HTMLAnchorElement>("nav a")].filter((link) => link !== home(host));
+  const current = (host: HTMLElement) =>
+    nav(host).find((link) => link.getAttribute("aria-current") === "page")?.getAttribute("aria-label");
+
+  it("opens the page the fragment names, else Positions", async () => {
     window.history.replaceState(null, "", "/#/analytics");
     const { desk } = await ready();
     const host = render(<App desk={desk} />);
-    expect(nav(host).map((link) => [link.textContent, link.getAttribute("href")])).toEqual([
+    expect(nav(host).map((link) => [link.getAttribute("aria-label"), link.getAttribute("href")])).toEqual([
       ["Positions", "#/positions"],
       ["Builder", "#/builder"],
       ["Analytics", "#/analytics"],
       ["Jobs", "#/jobs"],
+      ["Settings", "#/settings"],
     ]);
     expect(current(host)).toBe("Analytics");
-    expect(host.querySelector(".placeholder")?.textContent).toBe(
+    expect(host.querySelector("main")?.textContent).toBe(
       "Not built yet: this page will analyze held positions.",
     );
     await visit("#/unknown");
+    expect(current(host)).toBe("Positions");
+    await visit("#/builder");
     expect(current(host)).toBe("Builder");
-    expect(host.querySelector(".symbol-bar")).not.toBeNull();
-    expect(host.querySelector(".placeholder")).toBeNull();
+    expect(host.querySelector('[aria-label="Underlying"]')).not.toBeNull();
+    expect(host.querySelector("main")?.textContent).not.toContain("Not built yet");
+  });
+
+  it("goes to the default page from the logo, and lets the settings choose it", async () => {
+    const { desk } = await ready();
+    const host = render(<App desk={desk} />);
+    await navigate(() => home(host).click());
+    expect(current(host)).toBe("Positions");
+
+    await visit("#/settings");
+    const choices = () => [
+      ...host.querySelectorAll<HTMLButtonElement>('[role="group"][aria-label="Default page"] button'),
+    ];
+    const chosen = () =>
+      choices().filter((each) => each.ariaPressed === "true").map((each) => each.textContent);
+    expect(choices().map((each) => each.textContent)).toEqual([
+      "Positions",
+      "Builder",
+      "Analytics",
+      "Jobs",
+    ]);
+    expect(chosen()).toEqual(["Positions"]);
+    act(() => choices()[3]!.click());
+    expect(chosen()).toEqual(["Jobs"]);
+    // The choice does not leave the settings.
+    expect(current(host)).toBe("Settings");
+    expect(home(host).title).toBe("Go to Jobs");
+    await navigate(() => home(host).click());
+    expect(current(host)).toBe("Jobs");
+  });
+
+  it("starts on the default page unless the address names one", () => {
+    const start = (hash: string, stored: string | null) => {
+      if (stored) window.localStorage.setItem("griddle.home", stored);
+      window.history.replaceState(null, "", `/${hash}`);
+      openHome();
+      return window.location.hash;
+    };
+    expect(start("", null)).toBe("#/positions");
+    expect(start("", "builder")).toBe("#/builder");
+    expect(start("#/jobs", "builder")).toBe("#/jobs");
+    // Only the listed pages count as a choice.
+    expect(start("", "settings")).toBe("#/positions");
   });
 
   it("keeps the legs, the strike scroll and the ticket across a switch", async () => {
     const { api, desk } = await ready();
     const host = render(<App desk={desk} />);
-    const ticks = () => [...host.querySelectorAll<HTMLElement>(".tick")].map((t) => t.style.left);
+    const ticks = () => [...host.querySelectorAll("[data-tick]")].map((t) => t.getAttribute("transform"));
     act(() => {
       host
-        .querySelector(".strike-line")!
+        .querySelector('[aria-label="Strike line"]')!
         .dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     });
     const scrolled = ticks();
     await click(host, "Review order");
     const calls = api.calls.length;
 
-    await act(async () => {
-      nav(host)[0]!.click();
-      await flush();
-    });
+    await navigate(() => nav(host)[0]!.click());
     expect(current(host)).toBe("Positions");
-    expect(host.querySelector(".placeholder")?.textContent).toBe(
+    expect(host.querySelector("main")?.textContent).toBe(
       "Not built yet: this page will list held positions.",
     );
-    expect(host.querySelector(".builder, .symbol-bar, .side")).toBeNull();
-    expect(host.querySelector(".header .account")).not.toBeNull();
+    expect(host.querySelector('aside, [aria-label="Underlying"], [aria-label="Strike line"]')).toBeNull();
+    expect(account(host)).not.toBeNull();
     expect(api.calls).toHaveLength(calls);
 
     await visit("#/builder");
@@ -717,9 +1126,9 @@ describe("pages", () => {
     expect(desk.ticket.kind).toBe("review");
 
     // Dialogs still close.
-    act(() => host.querySelector<HTMLButtonElement>(".account")!.click());
+    act(() => account(host).click());
     key("Escape");
-    expect(host.querySelector(".account-dialog")).toBeNull();
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
     act(() => desk.ask({ kind: "reconciled" }));
     expect(host.querySelector('[role="dialog"]')).not.toBeNull();
     key("Escape");
@@ -731,28 +1140,183 @@ describe("pages", () => {
     expect(desk.view).toBe("chain");
   });
 
+  it("closes every dialog on Escape and on a press outside it, not inside", async () => {
+    const { desk } = await ready();
+    const host = render(<App desk={desk} />);
+    const dialog = () => host.querySelector<HTMLElement>('[role="dialog"]');
+    const press = (target: Element) =>
+      act(() => void target.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true })));
+    const openers = [
+      () => button(host, "Add strategy").click(),
+      () => account(host).click(),
+      () => desk.ask({ kind: "reconciled" }),
+    ];
+    for (const open of openers) {
+      act(open);
+      press(dialog()!);
+      expect(dialog()).not.toBeNull();
+      press(dialog()!.parentElement!);
+      expect(dialog()).toBeNull();
+      act(open);
+      act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+      expect(dialog()).toBeNull();
+    }
+    expect(desk.confirmation).toBeNull();
+  });
+
   it("drops the strategy dialog with the builder and keeps the banner and notices", async () => {
     const { desk } = await ready();
     const host = render(<App desk={desk} />);
-    await click(host, " Add strategy");
-    expect(host.querySelector(".strategy-dialog")).not.toBeNull();
+    await click(host, "Add strategy");
+    expect(host.querySelector('[aria-label="Add a strategy"]')).not.toBeNull();
     await visit("#/positions");
-    expect(host.querySelector(".strategy-dialog")).toBeNull();
+    expect(host.querySelector('[aria-label="Add a strategy"]')).toBeNull();
     act(() => {
-      desk.notice = "A refused action.";
+      desk.notice = { text: "A refused action.", tone: "warn" };
       desk.applyToken(tokenStatus({ connectionId: "none", connected: false }));
     });
-    expect(host.querySelector(".first-run")?.textContent).toContain("Not connected to Schwab.");
-    expect(host.querySelector(".notice")?.textContent).toContain("A refused action.");
+    expect(host.querySelector("[data-callout]")?.textContent).toContain("Not connected to Schwab.");
+    expect(host.querySelector('[data-toast="warn"]')?.textContent).toContain("A refused action.");
     await visit("#/builder");
-    expect(host.querySelector(".strategy-dialog")).toBeNull();
+    expect(host.querySelector('[aria-label="Add a strategy"]')).toBeNull();
+  });
+});
+
+describe("the navigation", () => {
+  const main = (host: HTMLElement) => host.querySelector<HTMLElement>('nav[aria-label="Main"]')!;
+  const named = (host: HTMLElement, name: string) =>
+    [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+      (each) => (each.getAttribute("aria-label") ?? each.textContent) === name && (host.contains(each) || each.closest('[role="menu"]')),
+    )!;
+
+  it("collapses to icons that keep their names, and remembers it", async () => {
+    window.localStorage.setItem("griddle.nav", "wide");
+    const { desk } = await ready();
+    const host = render(<App desk={desk} />);
+    expect(main(host).textContent).toContain("Builder");
+    act(() => named(host, "Collapse navigation").click());
+    expect(main(host).textContent).toBe("");
+    expect(main(host).querySelector('[aria-current="page"]')!.getAttribute("aria-label")).toBe("Builder");
+    expect(account(host).getAttribute("aria-label")).toBe("Schwab connection: Token 30:00");
+    expect(account(host).querySelector('[data-beacon="pos"]')).not.toBeNull();
+    expect(main(render(<App desk={desk} />)).dataset.wide).toBe("false");
+    act(
+      () =>
+        void window.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "b", ctrlKey: true, cancelable: true }),
+        ),
+    );
+    expect(main(host).dataset.wide).toBe("true");
+  });
+
+  it("switches the theme from the swatches, or from a menu when collapsed", async () => {
+    window.localStorage.setItem("griddle.nav", "wide");
+    const { desk } = await ready();
+    const host = render(<App desk={desk} />);
+    act(() => named(host, "Ember").click());
+    expect(document.documentElement.dataset.theme).toBe("ember");
+    expect(window.localStorage.getItem("griddle.theme")).toBe("ember");
+    expect(named(host, "Ember").getAttribute("aria-pressed")).toBe("true");
+    act(() => named(host, "Collapse navigation").click());
+    act(() => named(host, "Theme").click());
+    act(() => named(host, "Lavender").click());
+    expect(document.documentElement.dataset.theme).toBe("lavender");
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    // A stored name that is no longer a theme falls back.
+    window.localStorage.setItem("griddle.theme", "toString");
+    restoreTheme(window.localStorage);
+    expect(document.documentElement.dataset.theme).toBe("seafoam");
+  });
+
+  it("makes the page behind a dialog inert", async () => {
+    const { desk } = await ready();
+    const host = render(<App desk={desk} />);
+    const behind = () => main(host).parentElement!.hasAttribute("inert");
+    expect(behind()).toBe(false);
+    account(host).focus();
+    act(() => account(host).click());
+    expect(behind()).toBe(true);
+    key("Escape");
+    expect(behind()).toBe(false);
+    expect(document.activeElement).toBe(account(host));
+  });
+});
+
+it("names a field without its hint, which describes it", () => {
+  const host = render(
+    <Field label="Callback URL" hint="Register it.">
+      <Input />
+    </Field>,
+  );
+  const input = host.querySelector("input")!;
+  expect(input.labels![0]!.textContent).toBe("Callback URL");
+  expect(document.getElementById(input.getAttribute("aria-describedby")!)!.textContent).toBe("Register it.");
+});
+
+describe("the chain's charts", () => {
+  it("draw what is reported and say when nothing is", async () => {
+    const { desk } = await ready();
+    const host = render(<App desk={desk} />);
+    const chart = (name: string) => host.querySelector(`section[aria-label="${name}"]`)!;
+    expect(chart("Open interest by strike").textContent).toContain("Not reported for these strikes");
+    act(() => {
+      for (const row of desk.chain) {
+        if (row.call) {
+          row.call.quote = quote(row.call.contract.symbol, {
+            openInterest: 1_200,
+            impliedVolatility: 0.2,
+          });
+        }
+      }
+      desk.setMeasure("percent");
+    });
+    const oi = chart("Open interest by strike").querySelector<HTMLElement>('[role="group"]')!;
+    expect(chart("Implied volatility by strike").querySelector("svg path")).not.toBeNull();
+    act(
+      () => void oi.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })),
+    );
+    // A side with no value reads as unknown, not zero.
+    expect(oi.querySelector('[role="status"]')!.textContent).toBe("6,0051,200Calls–Puts");
+  });
+
+  it("draw a bar for the only strike in range", () => {
+    const host = render(
+      <MirrorBars
+        label="Open interest"
+        bars={[{ x: 100, up: 5, down: 3 }]}
+        up={{ name: "Calls", color: "call" }}
+        down={{ name: "Puts", color: "put" }}
+        domain={[99.5, 100.5]}
+        formatX={String}
+        formatY={String}
+      />,
+    );
+    const paths = [...host.querySelectorAll("svg path")].map((each) => each.getAttribute("d")!);
+    expect(paths).toHaveLength(2);
+    expect(paths.join()).not.toMatch(/NaN|Infinity/);
+  });
+
+  it("say when an expiry lists nothing instead of loading forever", async () => {
+    const { api, desk } = workspace();
+    api.on("GET", routes.OPTION_CHAIN, () => ({
+      symbol: "SPX",
+      expiration: { date: "2026-03-20", settlement: "pm", root: "SPX" },
+      capturedAt: NOW,
+      underlyingQuote: quote("SPX"),
+      contracts: [],
+    }));
+    await desk.poll();
+    await flush();
+    const host = render(<App desk={desk} />);
+    const card = host.querySelector('section[aria-label="Open interest by strike"]')!;
+    expect(card.textContent).toContain("No listed contracts.");
   });
 });
 
 describe("automatic refresh", () => {
   const box = (host: HTMLElement) => field(host, "Refresh the access token automatically");
   const row = (host: HTMLElement) =>
-    [...host.querySelectorAll(".token-status > div")].find(
+    [...host.querySelectorAll('[aria-label="Token status"] > div')].find(
       (each) => each.querySelector("dt")?.textContent === "Automatic refresh",
     )!.querySelector("dd")!.textContent;
   const refreshable = { refreshAvailable: true, appCredentials: "saved" as const };
@@ -774,7 +1338,7 @@ describe("automatic refresh", () => {
     await change();
     expect(api.sent("POST", routes.TOKEN_AUTO_REFRESH)).toEqual([{ enabled: true }]);
     expect(box(host).checked).toBe(true);
-    expect(row(host)).toBe("5 minutes before expiry, with saved app credentials");
+    expect(row(host)).toBe("Every 25 minutes, with saved app credentials");
     expect(api.sent("POST", routes.SIGN_IN)).toEqual([]);
     await change();
     expect(api.sent("POST", routes.TOKEN_AUTO_REFRESH)).toEqual([
@@ -784,13 +1348,13 @@ describe("automatic refresh", () => {
     expect(box(host).checked).toBe(false);
   });
 
-  it("shows the lead time the host is set to", () => {
+  it("shows the interval the host is set to", () => {
     const { desk } = workspace();
     desk.applyToken(
-      tokenStatus({ ...refreshable, autoRefresh: true, autoRefreshLeadMinutes: 12 }),
+      tokenStatus({ ...refreshable, autoRefresh: true, autoRefreshSeconds: 720 }),
     );
     const host = render(<TokenModal desk={desk} close={() => {}} />);
-    expect(row(host)).toBe("12 minutes before expiry, with saved app credentials");
+    expect(row(host)).toBe("Every 12 minutes, with saved app credentials");
   });
 
   it("stays as the host has it when the change is refused", async () => {
@@ -816,9 +1380,15 @@ describe("automatic refresh", () => {
       desk.applyToken(tokenStatus(over));
       return render(<TokenModal desk={desk} close={() => {}} />);
     };
-    const unkeyed = shown({ autoRefresh: true });
+    const unkeyed = shown({ autoRefresh: true, refreshExpiresAt: null });
     expect(unkeyed.textContent).toContain("Automatic refresh needs the app key and secret");
     expect(row(unkeyed)).toBe("No. Validity ends at access expiry.");
+    // Without a sign-in to renew from, the key and secret alone would not do.
+    expect(unkeyed.textContent).toContain("connect again with them");
+    expect(unkeyed.textContent).not.toContain("Renew");
+    const keyless = shown({ autoRefresh: true });
+    expect(keyless.textContent).toContain("enter them above and Renew");
+    expect(button(keyless, "Renew").disabled).toBe(false);
     const over = shown({ autoRefresh: true, appCredentials: "saved" });
     expect(over.textContent).toContain("needs a sign-in that has not ended");
     const unread = shown({ autoRefresh: true, appCredentials: "unreadable" });
@@ -837,16 +1407,16 @@ describe("automatic refresh", () => {
     const { desk } = workspace();
     desk.applyToken({ ...EXPIRED, signInError: "It expired." });
     const host = render(<TokenModal desk={desk} close={() => {}} />);
-    const columns = [...host.querySelectorAll(".account-columns > section")];
+    const columns = [...host.querySelectorAll("[data-columns] > section")];
     expect(columns).toHaveLength(3);
-    expect(columns[0]!.querySelector(".token-status")).not.toBeNull();
+    expect(columns[0]!.querySelector('[aria-label="Token status"]')).not.toBeNull();
     expect(columns[0]!.textContent).toContain("Invalidate token");
     expect(columns[1]!.textContent).toContain("Refresh the access token automatically");
     expect(columns[1]!.textContent).toContain("Connect with Schwab");
-    expect(columns[2]!.textContent).toContain("Or paste token JSON");
-    const above = [...host.querySelectorAll('.account-dialog > .warnings, [role="alert"]')];
+    expect(columns[2]!.textContent).toContain("Import token");
+    const above = [...host.querySelectorAll("[data-callout]")];
     expect(above).toHaveLength(2);
-    expect(above.every((each) => each.closest(".account-columns") === null)).toBe(true);
+    expect(above.every((each) => each.closest("[data-columns]") === null)).toBe(true);
   });
 });
 
@@ -854,25 +1424,57 @@ describe("the strategy dialog", () => {
   it("previews the chosen strategy and adds it", async () => {
     const { api, desk } = await ready();
     const host = render(<App desk={desk} />);
-    await click(host, " Add strategy");
+    await click(host, "Add strategy");
     const item = (name: string) =>
-      [...host.querySelectorAll<HTMLButtonElement>(".strategy-item")].find((each) =>
+      [...host.querySelectorAll<HTMLButtonElement>("[data-strategy]")].find((each) =>
         each.firstChild?.textContent?.startsWith(name),
       )!;
     act(() => item("Long Straddle").click());
-    const legs = [...host.querySelectorAll(".strategy-legs li")].map((each) => each.textContent);
+    const legs = [...host.querySelectorAll('[aria-label="Resulting legs"] li')].map((each) => each.textContent);
     expect(legs).toEqual(["Buy 16000P7/8", "Buy 16000C7/8"]);
     const before = api.sent("POST", routes.ANALYZE).length;
     await act(() => new Promise((resolve) => setTimeout(resolve, 200)));
     expect(api.sent("POST", routes.ANALYZE)).toHaveLength(before + 1);
-    expect(host.querySelector(".strategy-figures")?.textContent).toContain("Unlimited");
+    expect(host.querySelector('[aria-label="Strategy"]')?.textContent).toContain("Unlimited");
 
     // The typed letter is not the chain view's shortcut, and Escape only closes the dialog.
     act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "c" })));
     expect(desk.view).toBe("builder");
     await click(host, "Replace current legs");
-    expect(host.querySelector(".strategy-dialog")).toBeNull();
+    expect(host.querySelector('[aria-label="Add a strategy"]')).toBeNull();
     expect(desk.legs.map((leg) => leg.contract.right)).toEqual(["put", "call"]);
+  });
+
+  it("chooses with the arrows from the search and from the list", async () => {
+    const { desk } = await ready();
+    const host = render(<App desk={desk} />);
+    await click(host, "Add strategy");
+    const search = host.querySelector<HTMLInputElement>('[aria-label="Find a strategy"]')!;
+    const chosen = () =>
+      host.querySelector('[data-strategy][aria-pressed="true"]')?.firstChild?.textContent;
+    const press = (target: Element, name: string) =>
+      act(() => void target.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true })));
+    press(search, "ArrowUp");
+    expect(chosen()).toBe("Long Call");
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "doub");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(chosen()).toBeUndefined();
+    const picked = ["ArrowDown", "ArrowDown", "ArrowDown", "ArrowUp"].map((name) => {
+      press(search, name);
+      return chosen();
+    });
+    expect(picked).toEqual(["Double Calendar", "Double Diagonal", "Double Diagonal", "Double Calendar"]);
+    expect(host.querySelector('[aria-label="Strategy"] h2')?.textContent).toContain("Double Calendar");
+
+    // In the list the focus goes along. The outlook keeps its own arrows.
+    const [first, second] = host.querySelectorAll<HTMLElement>("[data-strategy]");
+    act(() => first!.focus());
+    press(first!, "ArrowDown");
+    expect(document.activeElement).toBe(second);
+    press(host.querySelector('[aria-label="Outlook"]')!, "ArrowUp");
+    expect(chosen()).toBe("Double Diagonal");
   });
 
   it("asks for a width only where the strategy has one, and centers once spot is known", async () => {
@@ -880,11 +1482,11 @@ describe("the strategy dialog", () => {
     const underlying = desk.underlying;
     desk.underlying = null;
     const host = render(<App desk={desk} />);
-    await click(host, " Add strategy");
-    const detail = () => host.querySelector(".strategy-detail")!.textContent;
+    await click(host, "Add strategy");
+    const detail = () => host.querySelector('[aria-label="Strategy"]')!.textContent;
     const choose = (name: string) =>
       act(() =>
-        [...host.querySelectorAll<HTMLButtonElement>(".strategy-item")]
+        [...host.querySelectorAll<HTMLButtonElement>("[data-strategy]")]
           .find((each) => each.textContent?.startsWith(name))!
           .click(),
       );
@@ -898,22 +1500,22 @@ describe("the strategy dialog", () => {
     });
     expect(detail()).toContain("Enter a strike width.");
     choose("Long Straddle");
-    expect(host.querySelectorAll(".strategy-legs li")).toHaveLength(2);
+    expect(host.querySelectorAll('[aria-label="Resulting legs"] li')).toHaveLength(2);
   });
 
   it("says so when the listed strikes cannot hold the strategy", async () => {
     const { desk } = await ready();
     const host = render(<App desk={desk} />);
-    await click(host, " Add strategy");
+    await click(host, "Add strategy");
     act(() =>
-      [...host.querySelectorAll<HTMLButtonElement>(".strategy-item")]
+      [...host.querySelectorAll<HTMLButtonElement>("[data-strategy]")]
         .find((each) => each.textContent?.startsWith("Iron Condor"))!
         .click(),
     );
-    expect(host.querySelector(".strategy-detail")?.textContent).toContain("No listed strikes fit");
+    expect(host.querySelector('[aria-label="Strategy"]')?.textContent).toContain("No listed strikes fit");
     expect(button(host, "Replace current legs").disabled).toBe(true);
     act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
-    expect(host.querySelector(".strategy-dialog")).toBeNull();
+    expect(host.querySelector('[aria-label="Add a strategy"]')).toBeNull();
   });
 });
 
@@ -922,7 +1524,7 @@ describe("the jobs page", () => {
     enabled: true,
     running: false,
     intervalSeconds: { value: 15, min: 15, max: 900 },
-    leadMinutes: null,
+    waitingFor: null,
     nextRunAt: NOW + 15_000,
     lastRun: null,
     ...over,
@@ -951,8 +1553,7 @@ describe("the jobs page", () => {
         job({
           id: "tokenRefresh",
           enabled: false,
-          intervalSeconds: { value: 30, min: 15, max: 120 },
-          leadMinutes: { value: 5, min: 3, max: 25 },
+          intervalSeconds: { value: 1_500, min: 300, max: 1_500 },
           nextRunAt: null,
         }),
       ],
@@ -972,10 +1573,10 @@ describe("the jobs page", () => {
   }
 
   const card = (host: HTMLElement, name: string) =>
-    host.querySelector<HTMLElement>(`.job[aria-label="${name}"]`)!;
+    host.querySelector<HTMLElement>(`[data-job][aria-label="${name}"]`)!;
   const changes = (api: { sent: (method: "POST", route: string) => unknown[] }) =>
     api.sent("POST", routes.JOB_SCHEDULE);
-  const unchanged = { enabled: null, intervalSeconds: null, leadMinutes: null };
+  const unchanged = { enabled: null, intervalSeconds: null };
 
   it("lists each job's state, schedule, last result and next run in words and ET", async () => {
     const { host } = await open();
@@ -986,9 +1587,32 @@ describe("the jobs page", () => {
     expect(tracking).toContain("Wed Jul 01 11:00 ET");
     const token = card(host, "Token refresh").textContent;
     expect(token).toContain("Paused");
-    expect(token).toContain("Every 30 s, renewing 5 min before expiry");
+    expect(token).toContain("Every 25 min");
     expect(token).toContain("Not run yet");
     expect(token).toContain("None while paused");
+  });
+
+  it("says what a job waits for instead of a next run", async () => {
+    const { host, desk, jobsState } = await open();
+    const shown = async (over: Partial<Job>) => {
+      jobsState.jobs[1] = { ...jobsState.jobs[1]!, ...over };
+      await act(() => desk.jobs.read());
+      return card(host, "Token refresh");
+    };
+    const waiting = await shown({ enabled: true, waitingFor: "appCredentials" });
+    expect(waiting.textContent).toContain("Waiting for the app key and secret");
+    expect(waiting.textContent).toContain("None while waiting");
+    expect(waiting.textContent).not.toContain("Active");
+    expect(button(waiting, "Run now").disabled).toBe(true);
+    expect((await shown({ waitingFor: "connection" })).textContent).toContain(
+      "Waiting for a Schwab connection",
+    );
+    expect((await shown({ waitingFor: "signIn" })).textContent).toContain("Waiting for a new sign-in");
+    const paused = await shown({ enabled: false });
+    expect(paused.textContent).toContain("None while paused");
+    const able = await shown({ enabled: true, waitingFor: null });
+    expect(able.textContent).toContain("Active");
+    expect(button(able, "Run now").disabled).toBe(false);
   });
 
   it("asks before pausing order tracking and not before resuming a job", async () => {
@@ -1014,7 +1638,7 @@ describe("the jobs page", () => {
     const { api, host } = await open();
     await click(card(host, "Token refresh"), "Run now");
     expect(api.sent("POST", routes.RUN_JOB)).toEqual([{ job: "tokenRefresh" }]);
-    const history = host.querySelector(".job-history")!.textContent;
+    const history = host.querySelector('[aria-label="History"]')!.textContent;
     expect(history).toContain("History · Token refresh");
     expect(history).toContain("No runs recorded.");
   });
@@ -1032,22 +1656,22 @@ describe("the jobs page", () => {
         );
         input.dispatchEvent(new Event("input", { bubbles: true }));
       });
-    enter("Interval (seconds)", "1.5");
+    expect(field(token, "Interval (minutes)").value).toBe("25");
+    enter("Interval (minutes)", "1.5");
     await click(token, "Save");
-    expect(token.textContent).toContain("Enter whole numbers.");
+    expect(token.textContent).toContain("Enter a whole number.");
     expect(changes(api)).toEqual([]);
 
     api.on("POST", routes.JOB_SCHEDULE, () => {
-      throw new HostError("Token refresh checks every 15 to 120 seconds", 400, "invalidRequest");
+      throw new HostError("Token refresh runs every 5 to 25 whole minutes", 400, "invalidRequest");
     });
-    enter("Interval (seconds)", "500");
-    enter("Renew before expiry", "10");
+    enter("Interval (minutes)", "26");
     await click(token, "Save");
     expect(changes(api)).toEqual([
-      { ...unchanged, job: "tokenRefresh", intervalSeconds: 500, leadMinutes: 10 },
+      { ...unchanged, job: "tokenRefresh", intervalSeconds: 1_560 },
     ]);
     expect(host.querySelector('[role="alert"]')?.textContent).toBe(
-      "Token refresh checks every 15 to 120 seconds",
+      "Token refresh runs every 5 to 25 whole minutes",
     );
     expect(token.querySelector("form")).not.toBeNull();
     await click(token, "Cancel");
@@ -1057,15 +1681,15 @@ describe("the jobs page", () => {
 
   it("expands an entry to its steps and marks errors in words", async () => {
     const { host } = await open();
-    const row = host.querySelector<HTMLButtonElement>(".run")!;
+    const row = host.querySelector<HTMLButtonElement>("[data-run] button")!;
     expect(row.textContent).toContain("Failed");
     expect(row.textContent).toContain("×9, latest Wed Jul 01 11:02 ET");
     expect(row.textContent).toContain("Scheduled · 1.3 s");
     expect(row.getAttribute("aria-expanded")).toBe("false");
-    expect(host.querySelector(".run-steps")).toBeNull();
+    expect(host.querySelector("[data-run] ol")).toBeNull();
     act(() => row.click());
     expect(row.getAttribute("aria-expanded")).toBe("true");
-    const steps = [...host.querySelectorAll(".run-steps li")].map((step) => step.textContent);
+    const steps = [...host.querySelectorAll("[data-run] ol li")].map((step) => step.textContent);
     expect(steps).toEqual([
       "11:02:00 ETChecked 1 of 2 open orders",
       "11:02:01 ETError: Failed reads: 1, Schwab answered HTTP 500",
@@ -1074,7 +1698,7 @@ describe("the jobs page", () => {
 
   it("names an entry left by a failed on-demand read", async () => {
     const { host } = await open([entry({ trigger: "onDemand" })]);
-    expect(host.querySelector(".run")!.textContent).toContain("On demand · 1.3 s");
+    expect(host.querySelector("[data-run]")!.textContent).toContain("On demand · 1.3 s");
   });
 
   it("reads again while open, says when it cannot, and stops on leaving", async () => {
@@ -1090,16 +1714,16 @@ describe("the jobs page", () => {
     await later();
     jobsState.runs = [entry({ runs: 1 })];
     await later();
-    expect(host.querySelectorAll(".run")).toHaveLength(1);
+    expect(host.querySelectorAll("[data-run]")).toHaveLength(1);
 
     api.on("GET", routes.JOBS, () => {
       throw new HostError("The local host did not respond.");
     });
     await later();
-    expect(host.querySelector('.jobs [role="alert"]')?.textContent).toBe(
+    expect(host.querySelector('main [role="alert"]')?.textContent).toBe(
       "The local host did not respond. What is shown may be old.",
     );
-    expect(host.querySelectorAll(".job")).toHaveLength(2);
+    expect(host.querySelectorAll("[data-job]")).toHaveLength(2);
 
     await visit("#/builder");
     const before = reads();
