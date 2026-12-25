@@ -10,7 +10,8 @@ Windows 11 x64, MSVC.
 | Rust | 1.100.1; `1.100.1-x86_64-pc-windows-msvc` with rustfmt and clippy |
 | Verus | 0.2026.12.20.7c69201, `%LOCALAPPDATA%\Programs\verus` (user PATH), bundled Z3 4.16.0 |
 | verusfmt | 0.7.5: `cargo install verusfmt --version 0.7.5 --locked` |
-| MSVC / SDK | VS Build Tools 2022 17.14, MSVC 14.44.35207, Windows SDK 10.0.26100.0 (GPUI needs its `fxc.exe`) |
+| MSVC / SDK | VS Build Tools 2022 17.14, MSVC 14.44.35207, Windows SDK 10.0.26100.0 |
+| Node.js / npm | 26.7.0 / 11.17.0; `web/package.json` requires 22.22.2, 24.15.0, or 26 and later |
 
 Verus zip: `github.com/verus-lang/verus` release `0.2026.12.20.7c69201`, x86-win, SHA-256 `0373944e284447ed43ad71d5d8bab454914e15152028d66a828d4f186f9b4a98`.
 
@@ -30,8 +31,9 @@ Root `rust-toolchain.toml`, under `[toolchain]` (Verus requires exactly this Rus
 `channel = "1.100.1"`, `components = ["rustfmt", "clippy"]`, `profile = "minimal"`.
 
 - Core: `vstd = "=0.0.0-2026-12-20-0236"` (crates.io). Upgrade it together with the Verus binary.
-- Desktop: `gpui-kit = "=1.1.0"`, which brings `gpui` and `gpui_platform` 0.3.0 and
-  `gpui-component` 1.1.0 (all Apache-2.0). Commit `Cargo.lock`.
+- Commit `Cargo.lock` and `web/package-lock.json`.
+- Web: exact versions in `web/package.json`. TypeScript 7.1.2 only; do not add
+  an older TypeScript or force a peer range. Lint with oxlint.
 
 `griddle-core` manifest; without `verify = true` Verus skips the crate:
 
@@ -57,21 +59,32 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_k
 | Verify (gate) | `cargo verus verify -p griddle-core` |
 | Verify (inner loop) | `cargo verus focus -p griddle-core` (skips dependency proofs; separate cache) |
 | Verus flags | Append after `--`, e.g. `-- --rlimit 30 --time` |
+| Web install, in `web/` | `npm ci` |
+| Web checks, in `web/` | `npm run typecheck`, `npm run lint`, `npm test`, `npm run build` |
+| Regenerate web API types | `$env:GRIDDLE_UPDATE_TYPES = 1; cargo test -p griddle-api; Remove-Item Env:GRIDDLE_UPDATE_TYPES` |
 
-The full check tier is build, test, lint, both format checks, and the verify gate.
+## Check tiers
+
+| Stage | Run |
+| --- | --- |
+| While editing | `.\check.cmd`: unit tests for changed crates, web types and tests. After changing order, auth, or secret behavior, also `cargo test -p <crate>`. For `griddle-core`, `cargo verus focus`. |
+| Before review or commit | `.\check.cmd --full`, which also runs the next two rows as needed |
+| Add when `web/` or generated types changed | `npm run typecheck`, `npm run lint`, `npm test`, `npm run build` |
+| Add when `crates/core`, its `vstd` pin, or Verus changed | `cargo verus fmt --check`, `cargo verus verify -p griddle-core` |
+| Add when web dependencies changed | `npm audit` |
+| Add when sign-in, the run script, or serving changed | One headless smoke test through `run.cmd --no-open` |
+
+- Skip the Rust rows when only `web/` or docs changed.
+- Do not build into a new empty directory: it repeats every dependency build and
+  proof. If a running host locks `target/debug`, use `--target-dir target/agent`
+  and keep it between rounds.
+- Run web commands from a path with an uppercase drive letter. Vitest finds no
+  tests under `c:\`. If PowerShell blocks `npm.ps1`, call `npm.cmd`.
 
 - A cached verify exits 0 and prints no result. Before the gate, force a report:
   `(Get-Item crates\core\src\lib.rs).LastWriteTime = Get-Date`
 - Pass: exit 0 and `verification results:: N verified, 0 errors` for core. A failed proof exits 101.
-- Cold times: first `verify` 3-7 min (`vstd`, 2408 items), GPUI debug build 9-12 min. Cached runs take seconds.
-
-## GPUI
-
-A window with table, input, slider and button compiled and opened in a scratch workspace. In
-`gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(..)`, call `gpui_kit::init(cx)`,
-then `gpui_kit::open_window(options, cx, |window, cx| cx.new(..)).detach_and_log_err(cx)`.
-Widgets are under `gpui_kit::component`: `input::{Input, InputState}`, `slider::{Slider, SliderState}`
-(`f32`), `table::{DataTable, TableState, TableDelegate, Column}`, `button::*`.
+- Cold times: first `verify` 3-7 min (`vstd`, 2408 items). Cached runs take seconds.
 
 ## Verus limits and patterns
 

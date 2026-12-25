@@ -1,6 +1,6 @@
 ---
 name: perform-code-review
-description: Reviews a change through evidence-based Rust and Verus lanes. Use before accepting implementation or when asked for review.
+description: Reviews a change through evidence-based Rust, Verus, and web lanes. Use before accepting implementation or when asked for review.
 ---
 
 # Perform code review
@@ -9,7 +9,9 @@ description: Reviews a change through evidence-based Rust and Verus lanes. Use b
    branch diff from its merge base. Record the base and candidate.
 2. Map changed entry points to callers, invariants, boundary crossings, and
    checks. Read `code-review-focus-areas` for the boundaries crossed.
-3. Investigate the lanes below. Try to refute each candidate by following the
+3. Reuse the candidate's recorded check results. Run only the check or probe
+   that settles a finding.
+   Investigate the lanes below. Try to refute each candidate by following the
    actual caller, guard, and error path. Drop findings without a concrete
    input, failing behavior, and consequence.
 4. Lead with `Ship it`, `Fix first - N blocking`, or `Block - <reason>`.
@@ -28,5 +30,8 @@ description: Reviews a change through evidence-based Rust and Verus lanes. Use b
 | RESIL | Partial data, disconnects, retry, cancellation, panic, and recoverability |
 | TEST | Behavior-sensitive tests and coverage of new failure paths |
 | CONTRACT | HTTP, broker, persistence, configuration, and compatibility |
+| WEB | Review, submit, cancel, stale, and unknown states in `web/`; no pricing, payoff, order, or money rules beyond formatting and chart scaling; generated types current |
+| AUTH | Browser sign-in, session and API token scope, Host and Origin checks, response headers, the Schwab callback listener |
+| SECRET | The Schwab token stays in host memory; app credentials reach disk only encrypted and on request; neither reaches logs, errors, responses, or browser storage |
 | HYGIENE | Dead paths, duplication, and warnings |
 | GAP | Missing wiring, callers, or acceptance requirements |
