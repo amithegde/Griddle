@@ -35,6 +35,7 @@ import {
   type TokenStatus,
 } from "./api.gen";
 import { contractName, limitPrice, marketDate, parsePrice, parseQuantity, symbolName, title } from "./format";
+import { JobsBoard } from "./jobs";
 import type { Measure } from "./measure";
 import type { Pick } from "./strategies";
 
@@ -92,7 +93,8 @@ export type Confirmation =
   | { kind: "cancel"; orderId: string }
   | { kind: "legQuantity"; index: number }
   | { kind: "reconciled" }
-  | { kind: "leaveOrder"; orderId: string };
+  | { kind: "leaveOrder"; orderId: string }
+  | { kind: "pauseTracking" };
 
 export interface Scenario {
   date: number | null;
@@ -206,6 +208,8 @@ export class Desk {
   private accountGeneration = 0;
   private tokenGeneration = 0;
 
+  readonly jobs: JobsBoard;
+
   private version = 0;
   private listeners = new Set<() => void>();
 
@@ -214,6 +218,7 @@ export class Desk {
     private readonly storage: Storage,
     private readonly clock: Clock = systemClock,
   ) {
+    this.jobs = new JobsBoard(api, () => this.changed());
     if (this.pendingSends().length > 0) this.ticket = { kind: "unknown" };
   }
 
@@ -241,6 +246,7 @@ export class Desk {
     const now = this.clock.monotonic();
     if (this.lastPoll === null || now - this.lastPoll >= POLL_MS) void this.poll();
     if (this.analysisDue !== null && now >= this.analysisDue) void this.pollAnalysis();
+    this.jobs.tick(now);
     const second = Math.floor(this.clock.wall() / 1000);
     if (second !== this.lastSecond) {
       this.lastSecond = second;
@@ -1336,6 +1342,9 @@ export class Desk {
         if (this.ticket.kind === "result" && !isUncertain(this.ticket.order)) {
           this.ticket = { kind: "editing" };
         }
+        break;
+      case "pauseTracking":
+        void this.jobs.setSchedule("orderTracking", { enabled: false });
         break;
     }
     this.changed();

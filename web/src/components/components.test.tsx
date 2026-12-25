@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { HostError } from "../api";
-import { routes } from "../api.gen";
+import { routes, type Job, type JobId, type JobRun } from "../api.gen";
 import {
   analysis,
   analyze,
@@ -655,6 +655,7 @@ describe("pages", () => {
       ["Positions", "#/positions"],
       ["Builder", "#/builder"],
       ["Analytics", "#/analytics"],
+      ["Jobs", "#/jobs"],
     ]);
     expect(current(host)).toBe("Analytics");
     expect(host.querySelector(".placeholder")?.textContent).toBe(
@@ -702,10 +703,12 @@ describe("pages", () => {
     const host = render(<App desk={desk} />);
     act(() => desk.selectLeg(0));
     await click(host, "Review order");
-    await visit("#/analytics");
     const expiry = desk.activeExpiry;
     const stepped = vi.spyOn(desk, "stepExpiry");
-    for (const name of ["c", "Delete", "[", "]", "/", "Escape"]) key(name);
+    for (const page of ["#/jobs", "#/analytics"]) {
+      await visit(page);
+      for (const name of ["c", "Delete", "[", "]", "/", "Escape"]) key(name);
+    }
     expect(desk.view).toBe("builder");
     expect(desk.legs).toHaveLength(1);
     expect(desk.selectedLeg).toBe(0);
@@ -779,6 +782,15 @@ describe("automatic refresh", () => {
       { enabled: false },
     ]);
     expect(box(host).checked).toBe(false);
+  });
+
+  it("shows the lead time the host is set to", () => {
+    const { desk } = workspace();
+    desk.applyToken(
+      tokenStatus({ ...refreshable, autoRefresh: true, autoRefreshLeadMinutes: 12 }),
+    );
+    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    expect(row(host)).toBe("12 minutes before expiry, with saved app credentials");
   });
 
   it("stays as the host has it when the change is refused", async () => {
@@ -902,5 +914,197 @@ describe("the strategy dialog", () => {
     expect(button(host, "Replace current legs").disabled).toBe(true);
     act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
     expect(host.querySelector(".strategy-dialog")).toBeNull();
+  });
+});
+
+describe("the jobs page", () => {
+  const job = (over: Partial<Job> & Pick<Job, "id">): Job => ({
+    enabled: true,
+    running: false,
+    intervalSeconds: { value: 15, min: 15, max: 900 },
+    leadMinutes: null,
+    nextRunAt: NOW + 15_000,
+    lastRun: null,
+    ...over,
+  });
+  const entry = (over: Partial<JobRun> = {}): JobRun => ({
+    id: 1,
+    trigger: "scheduled",
+    outcome: "failed",
+    summary: "Failed order reads: 1",
+    startedAt: NOW,
+    lastStartedAt: NOW + 120_000,
+    runs: 9,
+    durationMs: 1_250,
+    steps: [
+      { at: NOW + 120_000, error: false, message: "Checked 1 of 2 open orders" },
+      { at: NOW + 121_000, error: true, message: "Failed reads: 1, Schwab answered HTTP 500" },
+    ],
+    ...over,
+  });
+
+  async function open(runs: JobRun[] = [entry()]) {
+    const setup = await ready();
+    const state = {
+      jobs: [
+        job({ id: "orderTracking", lastRun: entry() }),
+        job({
+          id: "tokenRefresh",
+          enabled: false,
+          intervalSeconds: { value: 30, min: 15, max: 120 },
+          leadMinutes: { value: 5, min: 3, max: 25 },
+          nextRunAt: null,
+        }),
+      ],
+      runs,
+    };
+    const listed = () => ({ jobs: state.jobs });
+    setup.api.on("GET", routes.JOBS, listed);
+    setup.api.on<{ job: JobId }>("GET", routes.JOB_HISTORY, (query) => ({
+      runs: query.job === "orderTracking" ? state.runs : [],
+    }));
+    setup.api.on("POST", routes.JOB_SCHEDULE, listed);
+    setup.api.on("POST", routes.RUN_JOB, listed);
+    window.history.replaceState(null, "", "/#/jobs");
+    const host = render(<App desk={setup.desk} />);
+    await act(flush);
+    return { ...setup, host, jobsState: state };
+  }
+
+  const card = (host: HTMLElement, name: string) =>
+    host.querySelector<HTMLElement>(`.job[aria-label="${name}"]`)!;
+  const changes = (api: { sent: (method: "POST", route: string) => unknown[] }) =>
+    api.sent("POST", routes.JOB_SCHEDULE);
+  const unchanged = { enabled: null, intervalSeconds: null, leadMinutes: null };
+
+  it("lists each job's state, schedule, last result and next run in words and ET", async () => {
+    const { host } = await open();
+    const tracking = card(host, "Order tracking").textContent;
+    expect(tracking).toContain("Active");
+    expect(tracking).toContain("Every 15 s");
+    expect(tracking).toContain("Failed · Wed Jul 01 11:02 ET · Failed order reads: 1");
+    expect(tracking).toContain("Wed Jul 01 11:00 ET");
+    const token = card(host, "Token refresh").textContent;
+    expect(token).toContain("Paused");
+    expect(token).toContain("Every 30 s, renewing 5 min before expiry");
+    expect(token).toContain("Not run yet");
+    expect(token).toContain("None while paused");
+  });
+
+  it("asks before pausing order tracking and not before resuming a job", async () => {
+    const { api, host } = await open();
+    const tracking = card(host, "Order tracking");
+    await click(tracking, "Pause");
+    const dialog = () => host.querySelector('[role="dialog"]');
+    expect(dialog()?.textContent).toContain(
+      "Order status and fills, and reconciliation of sends with unknown outcome, then update only when something lists orders.",
+    );
+    await click(host, "Back");
+    expect(changes(api)).toEqual([]);
+    await click(tracking, "Pause");
+    await click(host, "Confirm");
+    expect(dialog()).toBeNull();
+    expect(changes(api)).toEqual([{ ...unchanged, job: "orderTracking", enabled: false }]);
+    await click(card(host, "Token refresh"), "Resume");
+    expect(dialog()).toBeNull();
+    expect(changes(api)[1]).toEqual({ ...unchanged, job: "tokenRefresh", enabled: true });
+  });
+
+  it("runs a job now and shows that job's history", async () => {
+    const { api, host } = await open();
+    await click(card(host, "Token refresh"), "Run now");
+    expect(api.sent("POST", routes.RUN_JOB)).toEqual([{ job: "tokenRefresh" }]);
+    const history = host.querySelector(".job-history")!.textContent;
+    expect(history).toContain("History · Token refresh");
+    expect(history).toContain("No runs recorded.");
+  });
+
+  it("sends an edited schedule and shows why the host refuses one", async () => {
+    const { api, host } = await open();
+    const token = card(host, "Token refresh");
+    await click(token, "Edit schedule");
+    const enter = (label: string, value: string) =>
+      act(() => {
+        const input = field(token, label);
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          input,
+          value,
+        );
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    enter("Interval (seconds)", "1.5");
+    await click(token, "Save");
+    expect(token.textContent).toContain("Enter whole numbers.");
+    expect(changes(api)).toEqual([]);
+
+    api.on("POST", routes.JOB_SCHEDULE, () => {
+      throw new HostError("Token refresh checks every 15 to 120 seconds", 400, "invalidRequest");
+    });
+    enter("Interval (seconds)", "500");
+    enter("Renew before expiry", "10");
+    await click(token, "Save");
+    expect(changes(api)).toEqual([
+      { ...unchanged, job: "tokenRefresh", intervalSeconds: 500, leadMinutes: 10 },
+    ]);
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(
+      "Token refresh checks every 15 to 120 seconds",
+    );
+    expect(token.querySelector("form")).not.toBeNull();
+    await click(token, "Cancel");
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(token.querySelector("form")).toBeNull();
+  });
+
+  it("expands an entry to its steps and marks errors in words", async () => {
+    const { host } = await open();
+    const row = host.querySelector<HTMLButtonElement>(".run")!;
+    expect(row.textContent).toContain("Failed");
+    expect(row.textContent).toContain("×9, latest Wed Jul 01 11:02 ET");
+    expect(row.textContent).toContain("Scheduled · 1.3 s");
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelector(".run-steps")).toBeNull();
+    act(() => row.click());
+    expect(row.getAttribute("aria-expanded")).toBe("true");
+    const steps = [...host.querySelectorAll(".run-steps li")].map((step) => step.textContent);
+    expect(steps).toEqual([
+      "11:02:00 ETChecked 1 of 2 open orders",
+      "11:02:01 ETError: Failed reads: 1, Schwab answered HTTP 500",
+    ]);
+  });
+
+  it("names an entry left by a failed on-demand read", async () => {
+    const { host } = await open([entry({ trigger: "onDemand" })]);
+    expect(host.querySelector(".run")!.textContent).toContain("On demand · 1.3 s");
+  });
+
+  it("reads again while open, says when it cannot, and stops on leaving", async () => {
+    const { api, desk, host, time, jobsState } = await open([]);
+    const reads = () => api.sent("GET", routes.JOBS).length;
+    const later = async () => {
+      time.monotonic += 3_000;
+      await act(async () => {
+        desk.tick();
+        await flush();
+      });
+    };
+    await later();
+    jobsState.runs = [entry({ runs: 1 })];
+    await later();
+    expect(host.querySelectorAll(".run")).toHaveLength(1);
+
+    api.on("GET", routes.JOBS, () => {
+      throw new HostError("The local host did not respond.");
+    });
+    await later();
+    expect(host.querySelector('.jobs [role="alert"]')?.textContent).toBe(
+      "The local host did not respond. What is shown may be old.",
+    );
+    expect(host.querySelectorAll(".job")).toHaveLength(2);
+
+    await visit("#/builder");
+    const before = reads();
+    await later();
+    await later();
+    expect(reads()).toBe(before);
   });
 });

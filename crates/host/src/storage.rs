@@ -9,6 +9,17 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{Failure, Result};
 
+/// Version 3 added what each job's runs did.
+const VERSION_3: &str = "
+    CREATE TABLE job_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job TEXT NOT NULL,
+        body TEXT NOT NULL
+    );
+    CREATE INDEX job_runs_job ON job_runs(job, id);
+    PRAGMA user_version = 3;
+";
+
 /// Version 2 added the settings the user chose. They are not secrets.
 const VERSION_2: &str = "
     CREATE TABLE settings (name TEXT PRIMARY KEY NOT NULL, value INTEGER NOT NULL);
@@ -37,7 +48,7 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))?;
-        if !(0..=2).contains(&version) {
+        if !(0..=3).contains(&version) {
             return Err("Unsupported Griddle database version".into());
         }
         if version == 0 {
@@ -46,6 +57,9 @@ impl Store {
         if version < 2 {
             tx.execute_batch(VERSION_2)?;
         }
+        if version < 3 {
+            tx.execute_batch(VERSION_3)?;
+        }
         tx.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -53,25 +67,32 @@ impl Store {
         })
     }
 
-    /// A setting that is off until the user turns it on.
-    pub fn flag(&self, name: &str) -> Result<bool> {
+    /// A setting the user chose, if any.
+    pub fn setting(&self, name: &str) -> Result<Option<i64>> {
         self.read(|db| {
             Ok(db
                 .query_row("SELECT value FROM settings WHERE name=?1", [name], |row| {
                     row.get(0)
                 })
-                .optional()?
-                .unwrap_or(false))
+                .optional()?)
         })
     }
 
-    pub fn set_flag(&self, name: &str, value: bool) -> Result<()> {
+    /// A setting that is off until the user turns it on.
+    pub fn flag(&self, name: &str) -> Result<bool> {
+        Ok(self.setting(name)?.is_some_and(|value| value != 0))
+    }
+
+    /// Saves all of `settings`, or none of them.
+    pub fn save_settings(&self, settings: &[(&str, i64)]) -> Result<()> {
         self.write(|tx| {
-            tx.execute(
-                "INSERT INTO settings (name, value) VALUES (?1, ?2)
-                 ON CONFLICT(name) DO UPDATE SET value=excluded.value",
-                params![name, value],
-            )?;
+            for (name, value) in settings {
+                tx.execute(
+                    "INSERT INTO settings (name, value) VALUES (?1, ?2)
+                     ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                    params![name, value],
+                )?;
+            }
             Ok(())
         })
     }

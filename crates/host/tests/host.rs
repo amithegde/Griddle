@@ -48,6 +48,7 @@ fn grant(issued: DateTime<Utc>) -> TokenGrant {
 }
 
 mod auto_refresh;
+mod jobs;
 mod security;
 #[cfg(windows)]
 mod sign_in;
@@ -100,6 +101,22 @@ struct Mock {
     /// The form of the last token request.
     token_form: Mutex<std::collections::BTreeMap<String, String>>,
     refuse_token: AtomicBool,
+    /// Fails order reads with a body no one may repeat.
+    fail_order_reads: AtomicBool,
+    /// Fails token requests with this status and OAuth error, likewise.
+    token_failure: Mutex<Option<(u16, &'static str)>>,
+}
+
+/// What a broker might echo in an error: none of it may be kept or shown.
+const BROKER_TEXT: &str = "PRIVATE-BROKER-TEXT MockAccount loopback-only-access \
+    pasted-refresh-grant pasted-app-key pasted-app-secret";
+
+fn broker_failure(status: u16, error: &str) -> Response {
+    (
+        StatusCode::from_u16(status).unwrap(),
+        Json(json!({"error": error, "error_description": BROKER_TEXT})),
+    )
+        .into_response()
 }
 
 struct Fixture {
@@ -206,6 +223,9 @@ async fn refresh(State(mock): State<Arc<Mock>>, form: String) -> Response {
         mock.refresh_held.notify_one();
         mock.release_refresh.notified().await;
     }
+    if let Some((status, error)) = *mock.token_failure.lock().unwrap() {
+        return broker_failure(status, error);
+    }
     if mock.refuse_token.load(Ordering::SeqCst) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -282,6 +302,9 @@ async fn history(
     Query(query): Query<std::collections::BTreeMap<String, String>>,
 ) -> Response {
     mock.reads.fetch_add(1, Ordering::SeqCst);
+    if mock.fail_order_reads.load(Ordering::SeqCst) {
+        return broker_failure(500, "server_error");
+    }
     let end = chrono::DateTime::parse_from_rfc3339(&query["toEnteredTime"]).unwrap();
     if mock.reject_future_history.load(Ordering::SeqCst) && end > Utc::now() {
         return StatusCode::BAD_REQUEST.into_response();
@@ -304,8 +327,11 @@ async fn history(
     Json(json!(orders)).into_response()
 }
 
-async fn read_order(State(mock): State<Arc<Mock>>) -> Json<Value> {
+async fn read_order(State(mock): State<Arc<Mock>>) -> Response {
     mock.order_reads.fetch_add(1, Ordering::SeqCst);
+    if mock.fail_order_reads.load(Ordering::SeqCst) {
+        return broker_failure(500, "server_error");
+    }
     let mut order = mock.submitted.lock().unwrap().as_ref().unwrap().clone();
     if mock.canceled.load(Ordering::SeqCst) {
         order["status"] = json!("CANCELED");
@@ -314,7 +340,7 @@ async fn read_order(State(mock): State<Arc<Mock>>) -> Json<Value> {
         mock.order_read_held.notify_one();
         mock.release_order_read.notified().await;
     }
-    Json(order)
+    Json(order).into_response()
 }
 
 async fn cancel(State(mock): State<Arc<Mock>>) -> StatusCode {

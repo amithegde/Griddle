@@ -2,6 +2,7 @@ mod access;
 mod analysis;
 mod assets;
 mod credentials;
+mod job_control;
 mod jobs;
 mod market;
 mod orders;
@@ -179,6 +180,7 @@ struct Inner {
     session: RwLock<Arc<Session>>,
     sign_ins: sign_in::SignIns,
     tracking: tokio::sync::Mutex<orders::Tracking>,
+    jobs: [Arc<jobs::Slot>; job_control::JOBS.len()],
 }
 
 impl Host {
@@ -209,6 +211,7 @@ impl Host {
             session: RwLock::new(session),
             sign_ins: Default::default(),
             tracking: Default::default(),
+            jobs: Default::default(),
         })))
     }
 
@@ -244,6 +247,10 @@ impl Host {
             )
             .route(routes::TOKEN_APP, post(session::add_app))
             .route(routes::TOKEN_AUTO_REFRESH, post(session::set_auto_refresh))
+            .route(routes::JOBS, get(job_control::list))
+            .route(routes::JOB_HISTORY, get(job_control::runs))
+            .route(routes::JOB_SCHEDULE, post(job_control::change_schedule))
+            .route(routes::RUN_JOB, post(job_control::run))
             .route(routes::SIGN_IN, post(sign_in::start))
             .route(routes::SIGN_IN_REDIRECT, post(sign_in::redirect))
             .route(

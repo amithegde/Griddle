@@ -102,7 +102,7 @@ async fn a_version_1_database_gains_the_setting_and_keeps_its_rows() {
     assert_eq!(version(), 1);
 
     let app = fixture.router(&fixture.open(false, fixture.config.clone()));
-    assert_eq!(version(), 2);
+    assert_eq!(version(), 3);
     assert_eq!(status(&app, &fixture).await["autoRefresh"], false);
     assert_eq!(ok(&app, switch(&fixture, true)).await["autoRefresh"], true);
     let kept = db.query_row("SELECT id FROM previews", [], |row| row.get::<_, String>(0));
@@ -110,7 +110,7 @@ async fn a_version_1_database_gains_the_setting_and_keeps_its_rows() {
 
     // A database from a later version is left alone.
     drop(app);
-    db.pragma_update(None, "user_version", 3).unwrap();
+    db.pragma_update(None, "user_version", 4).unwrap();
     let later = Host::open(
         fixture.directory.path(),
         fixture.config.clone(),
@@ -137,8 +137,9 @@ async fn the_job_refreshes_only_when_turned_on_and_near_expiry() {
     run_jobs().await;
     assert_eq!(refreshes(), 0, "off");
 
-    ok(&app, switch(&fixture, true)).await;
+    // Turning it on wakes the job, so the token it finds is in place first.
     ok(&app, paste(&fixture, expiring_in(10))).await;
+    ok(&app, switch(&fixture, true)).await;
     run_jobs().await;
     assert_eq!(refreshes(), 0, "not yet due");
 

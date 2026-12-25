@@ -100,6 +100,21 @@ export function time(ms: number | null | undefined): string {
   return `${part.weekday} ${part.month} ${part.day} ${part.hour}:${part.minute} ET`;
 }
 
+const easternSeconds = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
+/** A time of day to the second: `21:00:05 ET`. */
+export const clockTime = (ms: number): string => `${easternSeconds.format(ms)} ET`;
+
+/** How long something took: `12 ms`, `1.2 s`. */
+export const elapsed = (ms: number): string =>
+  ms < 1_000 ? `${ms} ms` : `${(ms / 1_000).toFixed(1)} s`;
+
 const easternDay = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York",
   year: "numeric",

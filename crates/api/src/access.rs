@@ -156,6 +156,8 @@ pub struct TokenStatus {
     /// The host refreshes the access token before it expires, when it can.
     /// The user's setting, whatever token is connected.
     pub auto_refresh: bool,
+    /// How long before the access token's expiry that refresh happens.
+    pub auto_refresh_lead_minutes: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -3,6 +3,7 @@
 //! Authorization bearer: the per-install API token or a browser session token.
 //! `LOGIN_CODE` accepts only the API token.
 mod access;
+mod jobs;
 mod market;
 mod orders;
 mod payoff;
@@ -10,7 +11,7 @@ mod payoff;
 mod typescript;
 
 pub use access::*;
-
+pub use jobs::*;
 pub use market::*;
 pub use orders::*;
 pub use payoff::*;
@@ -46,6 +47,10 @@ pub mod routes {
     pub const SIGN_IN: &str = "/v1/schwab/sign-in"; // POST
     pub const SIGN_IN_REDIRECT: &str = "/v1/schwab/sign-in/redirect"; // POST
     pub const SCHWAB_CREDENTIALS: &str = "/v1/schwab/credentials"; // DELETE
+    pub const JOBS: &str = "/v1/jobs"; // GET
+    pub const JOB_HISTORY: &str = "/v1/jobs/history"; // GET
+    pub const JOB_SCHEDULE: &str = "/v1/jobs/schedule"; // POST
+    pub const RUN_JOB: &str = "/v1/jobs/run"; // POST
     pub const SESSION: &str = "/v1/session"; // POST
     pub const LOGIN_CODE: &str = "/v1/login-code"; // POST
 }

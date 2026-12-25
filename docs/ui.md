@@ -8,7 +8,7 @@ Designed for 1440×900; the builder needs no page or column scrolling there or a
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────┐
-│ Griddle  Positions  Builder  Analytics                      [DRY RUN] [◔ Token 24:10]│ 44  nav
+│ Griddle  Positions  Builder  Analytics  Jobs                [DRY RUN] [◔ Token 24:10]│ 44  nav
 │ [SPX ▾] [Load]  6,012.30  +8.10 (0.13%)  ● Delayed  [+ Add strategy]                 │ 36  symbol (Builder)
 │ ┌──────────────────────────────────────────────────────────┐ ┌─────────────────────┐ │
 │ │ EXPIRATIONS: 7d, 14d                    [Builder|Chain]  │ │ LEGS (4)    [Clear] │ │
@@ -34,8 +34,8 @@ Every page has the navigation; the rest of the diagram is the Builder page. Vert
 ## 2. Components
 
 ### Navigation
-- `Griddle`, the pages `Positions`, `Builder` and `Analytics`, the environment badge and the user icon. The current page is marked.
-- The URL fragment (`#/positions`, `#/builder`, `#/analytics`) names the page, so reload and Back work. Any other fragment opens `Builder`.
+- `Griddle`, the pages `Positions`, `Builder`, `Analytics` and `Jobs`, the environment badge and the user icon. The current page is marked.
+- The URL fragment (`#/positions`, `#/builder`, `#/analytics`, `#/jobs`) names the page, so reload and Back work. Any other fragment opens `Builder`.
 - `Positions` and `Analytics` are not built yet and say so: they will list and analyze held positions.
 - Switching pages keeps the builder's state, strike scroll and ticket. The strategy dialog closes on leaving `Builder`. The not-connected banner, notices and confirmations show on every page.
 
@@ -67,7 +67,7 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 - Paste box for the token JSON with `Connect token`.
 - When the access token is down and the sign-in is not over: what happened, how long the sign-in remains, and `Renew` with the app key and secret.
 - Secret fields are masked, have no autocomplete, and are cleared on submit. No secret is kept in the page or browser storage.
-- Status: access token issued and expiry, refresh grant issued and expiry (7 days), automatic refresh (`5 minutes before expiry` when the setting is on, `Only when a request needs it` when off; without app credentials, "Validity ends at access expiry"), last refresh result. Expiries, automatic refresh and the last result are `pos` when they work and `neg` when they do not. App credentials held only for this run are noted as reusable.
+- Status: access token issued and expiry, refresh grant issued and expiry (7 days), automatic refresh (the lead time set on [Jobs](#jobs), e.g. `5 minutes before expiry`, when the setting is on, `Only when a request needs it` when off; without app credentials, "Validity ends at access expiry"), last refresh result. Expiries, automatic refresh and the last result are `pos` when they work and `neg` when they do not. App credentials held only for this run are noted as reusable.
 - `Invalidate token` asks first and says Schwab accepts the token until it expires.
 - While disconnected, a banner tells the user to sign in or paste a token with the user icon.
 
@@ -156,6 +156,13 @@ Rules:
 - One idempotency key per reviewed preview. A submission is marked in `localStorage` before it is sent; after a reload an unresolved one opens in Unknown.
 - `Submit order` sits away from where `Review order` was (no double-click-through), is not focused by default, and has no single-key shortcut.
 - Primary button: accent. Do not color it by buy/sell for multi-leg orders.
+
+### Jobs
+- Left, 460 wide: a card per job with what it does, `Active`, `Paused` or `Running`, its schedule, last result, next run (ET), and `Run now`, `Pause`/`Resume`, `Edit schedule`, `History`. `Token refresh` is paused and resumed by the same setting as the connection dialog's checkbox.
+- `Edit schedule` opens in the card: interval in seconds and, for `Token refresh`, minutes before expiry, each with the host's range. A refusal shows the host's message and keeps what was typed.
+- Pausing `Order tracking` asks first: order status and fills, and reconciliation of sends with unknown outcome, then update only when something lists orders.
+- Right: the selected job's history, newest first, scrolling in its own panel. An entry shows `Succeeded`, `Failed` or `Skipped` in words, start time, count and latest time when runs were collapsed, summary, trigger (`Scheduled`, `Manual` or `On demand`, the last being an order read made outside the job that failed or was the first to succeed after a failure) and duration. It expands to timestamped steps; errors start `Error:`.
+- Read again every 3 s while the page is open. A failed read says that what is shown may be old.
 
 ### Feedback
 - Toast bottom-right for cancel results and refused actions, until dismissed.

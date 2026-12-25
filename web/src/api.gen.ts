@@ -26,6 +26,10 @@ export const routes = {
   SIGN_IN: "/v1/schwab/sign-in",
   SIGN_IN_REDIRECT: "/v1/schwab/sign-in/redirect",
   SCHWAB_CREDENTIALS: "/v1/schwab/credentials",
+  JOBS: "/v1/jobs",
+  JOB_HISTORY: "/v1/jobs/history",
+  JOB_SCHEDULE: "/v1/jobs/schedule",
+  RUN_JOB: "/v1/jobs/run",
   SESSION: "/v1/session",
   LOGIN_CODE: "/v1/login-code",
 } as const;
@@ -134,6 +138,56 @@ export type FeedStatus = "live" | "delayed" | "stale" | "offline" | "unknown";
 export type HealthResponse = { liveOrders: boolean, auth: AuthStatus, stream: StreamStatus, };
 
 export type Instruction = "buyToOpen" | "sellToOpen" | "buyToClose" | "sellToClose";
+
+export type Job = { id: JobId, 
+/**
+ * Runs on its schedule. For `tokenRefresh` this is the `autoRefresh` setting.
+ */
+enabled: boolean, running: boolean, intervalSeconds: JobSetting, 
+/**
+ * How long before expiry `tokenRefresh` renews; null for other jobs.
+ */
+leadMinutes: JobSetting | null, 
+/**
+ * Null while paused, or before the first scheduled run.
+ */
+nextRunAt: number | null, lastRun: JobRun | null, };
+
+export type JobHistoryRequest = { job: JobId, };
+
+export type JobHistoryResponse = { runs: Array<JobRun>, };
+
+export type JobId = "orderTracking" | "tokenRefresh";
+
+export type JobOutcome = "succeeded" | "failed" | "skipped";
+
+export type JobRun = { id: number, trigger: JobTrigger, outcome: JobOutcome, summary: string, 
+/**
+ * When the first run of this entry started.
+ */
+startedAt: number, 
+/**
+ * When the latest one started.
+ */
+lastStartedAt: number, 
+/**
+ * How many runs this entry stands for.
+ */
+runs: number, 
+/**
+ * Of the latest run, as are `steps`.
+ */
+durationMs: number, steps: Array<JobStep>, };
+
+export type JobScheduleRequest = { job: JobId, enabled: boolean | null, intervalSeconds: number | null, leadMinutes: number | null, };
+
+export type JobSetting = { value: number, min: number, max: number, };
+
+export type JobStep = { at: number, error: boolean, message: string, };
+
+export type JobTrigger = "scheduled" | "manual" | "onDemand";
+
+export type JobsResponse = { jobs: Array<Job>, };
 
 export type LoginCodeResponse = { code: SecretText, expiresAt: number, };
 
@@ -341,6 +395,8 @@ export type RefreshOutcome = "succeeded" | "rejected" | "authorizationRequired" 
 
 export type RenameStrategyGroupRequest = { groupId: string, name: string, };
 
+export type RunJobRequest = { job: JobId, };
+
 export type SecretText = string;
 
 export type SessionRequest = { 
@@ -452,6 +508,10 @@ signInError: string | null,
  * The host refreshes the access token before it expires, when it can.
  * The user's setting, whatever token is connected.
  */
-autoRefresh: boolean, };
+autoRefresh: boolean, 
+/**
+ * How long before the access token's expiry that refresh happens.
+ */
+autoRefreshLeadMinutes: number, };
 
 export type UngroupStrategyRequest = { groupId: string, };

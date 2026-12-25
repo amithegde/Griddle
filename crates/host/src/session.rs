@@ -14,16 +14,17 @@ use griddle_schwab::{
 };
 use uuid::Uuid;
 
-use crate::{Body, Failure, Host, Result, market, sign_in, strip, valid_account};
+use crate::{
+    Body, Failure, Host, Result,
+    jobs::{self, Log, Report, eastern},
+    market, sign_in, strip, valid_account,
+};
 
 const ACCESS_WARNING_MS: i64 = 5 * 60 * 1_000;
 const REFRESH_WARNING_MS: i64 = 24 * 60 * 60 * 1_000;
 const STREAM_SHUTDOWN: Duration = Duration::from_secs(5);
 /// The stored setting for refreshing the access token before it is needed.
-const AUTO_REFRESH: &str = "autoRefresh";
-/// How long before its expiry that refresh happens.
-const AUTO_REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
-pub(crate) const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const AUTO_REFRESH: &str = "autoRefresh";
 
 pub(crate) type PollingCache<T> = tokio::sync::Mutex<Option<(tokio::time::Instant, T)>>;
 
@@ -138,6 +139,7 @@ impl Session {
             sign_in_expires_at: None,
             sign_in_error: None,
             auto_refresh: false,
+            auto_refresh_lead_minutes: 0,
         })
     }
 
@@ -210,18 +212,109 @@ impl Host {
         )
     }
 
-    /// One run of the token refresh job.
-    pub(crate) async fn refresh_if_due(&self) {
-        if !self.0.db.flag(AUTO_REFRESH).unwrap_or(false) {
-            return;
+    /// One run of the token refresh job. A manual run does not wait for the
+    /// lead time; it is otherwise bound by the same rules.
+    pub(crate) async fn refresh_token(&self, trigger: api::JobTrigger, log: &Log) -> Report {
+        const UNREADABLE: &str = "The token status could not be read";
+        let scheduled = trigger == api::JobTrigger::Scheduled;
+        if scheduled && !self.0.db.flag(AUTO_REFRESH).unwrap_or(false) {
+            return Report::skipped("Automatic refresh is off");
         }
-        // Without app credentials and a live refresh grant this asks Schwab
-        // nothing. What it did ask shows as the last refresh in the status.
-        let _ = self
-            .session()
-            .broker
-            .refresh_ahead(AUTO_REFRESH_MARGIN)
-            .await;
+        let session = self.session();
+        let Ok(before) = session.broker.auth_status().await else {
+            log.error(UNREADABLE);
+            return Report::failed(UNREADABLE);
+        };
+        if !before.connected {
+            return Report::skipped("Not connected to Schwab");
+        }
+        if !before.app_credentials_present {
+            return Report::skipped("No app key and secret to renew with");
+        }
+        let Ok(minutes) = self.lead_minutes() else {
+            const SETTINGS: &str = "The lead time could not be read";
+            log.error(SETTINGS);
+            return Report::failed(SETTINGS);
+        };
+        let lead = chrono::TimeDelta::minutes(minutes.into());
+        let margin = if scheduled {
+            Duration::from_secs(u64::from(minutes) * 60)
+        } else {
+            Duration::MAX
+        };
+        let asked_at = chrono::Utc::now();
+        // Asks Schwab only when due, and not while a refusal is throttled.
+        let result = session.broker.refresh_ahead(margin).await;
+        if self.session().id != session.id {
+            return Report::skipped("The Schwab token was replaced or removed during the run");
+        }
+        let Ok(after) = session.broker.auth_status().await else {
+            log.error(UNREADABLE);
+            return Report::failed(UNREADABLE);
+        };
+        let expiry = after.access_expires_at;
+        if let Some(expiry) = expiry {
+            log.note(format!("The access token expires {}", eastern(expiry)));
+        }
+        let asked = after.last_refresh.filter(|last| {
+            before
+                .last_refresh
+                .is_none_or(|before| before.at != last.at)
+        });
+        let failed = |summary: &str, step: String| {
+            log.error(step);
+            Report::failed(summary)
+        };
+        match (asked.map(|last| last.outcome), result) {
+            (Some(RefreshOutcome::Succeeded), _) if expiry > before.access_expires_at => {
+                log.note("Schwab renewed the access token");
+                Report::succeeded(format!(
+                    "Renewed; expires {}",
+                    expiry.map_or_else(String::new, eastern)
+                ))
+            }
+            (Some(RefreshOutcome::Succeeded), _) => failed(
+                "No later expiry from Schwab",
+                "Schwab answered without a later expiry; the token was kept".into(),
+            ),
+            (Some(RefreshOutcome::Rejected), _) => failed(
+                "Schwab refused the refresh",
+                "Schwab refused the refresh and is not asked again for a few minutes".into(),
+            ),
+            (Some(RefreshOutcome::AuthorizationRequired), _) => failed(
+                "Sign-in needed",
+                "Schwab ended the sign-in; connect with Schwab again".into(),
+            ),
+            (Some(RefreshOutcome::Failed), result) => failed(
+                "No usable answer from Schwab",
+                format!(
+                    "No usable answer from Schwab: {}",
+                    result.err().map_or_else(
+                        || "the reply was incomplete".into(),
+                        |error| jobs::reason(&error)
+                    )
+                ),
+            ),
+            (None, Err(Error::AuthorizationRequired)) => failed(
+                "Sign-in needed",
+                "The access token cannot be renewed; connect with Schwab again".into(),
+            ),
+            (None, Err(error)) => failed(
+                "The token was not renewed",
+                format!("Not renewed: {}", jobs::reason(&error)),
+            ),
+            (None, Ok(())) if !after.refresh_available => {
+                Report::skipped("The connected token cannot be refreshed")
+            }
+            (None, Ok(())) => match expiry {
+                Some(expiry) if scheduled && after.access_usable && expiry - asked_at >= lead => {
+                    Report::skipped(format!("Not due until {}", eastern(expiry - lead)))
+                }
+                _ => Report::skipped(
+                    "Waiting after a refresh that was refused or brought no later expiry",
+                ),
+            },
+        }
     }
 
     fn save_app(&self, app: &AppCredentials) -> Result<()> {
@@ -247,6 +340,7 @@ pub(crate) async fn status(State(host): State<Host>) -> Result<Json<api::TokenSt
     status.sign_in_expires_at = expires_at;
     status.sign_in_error = error.map(str::to_owned);
     status.auto_refresh = host.0.db.flag(AUTO_REFRESH)?;
+    status.auto_refresh_lead_minutes = host.lead_minutes()?;
     Ok(Json(status))
 }
 
@@ -254,7 +348,10 @@ pub(crate) async fn set_auto_refresh(
     State(host): State<Host>,
     Body(request): Body<api::AutoRefreshRequest>,
 ) -> Result<Json<api::TokenStatus>> {
-    host.0.db.set_flag(AUTO_REFRESH, request.enabled)?;
+    host.0
+        .db
+        .save_settings(&[(AUTO_REFRESH, request.enabled.into())])?;
+    host.reschedule(api::JobId::TokenRefresh);
     status(State(host)).await
 }
 

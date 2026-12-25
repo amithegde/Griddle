@@ -1623,6 +1623,122 @@ h1 {
   text-align: right;
 }
 
+.jobs {
+  display: flex;
+  flex: 1;
+  gap: var(--gap);
+  min-height: 0;
+  padding: 0 var(--gap) var(--gap);
+}
+.header + .jobs,
+.first-run + .jobs {
+  margin-top: var(--gap);
+}
+.job-list {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: var(--gap);
+  width: 460px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.job {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 10px 12px;
+}
+.job-facts > div {
+  display: flex;
+  gap: 12px;
+}
+.job-facts dt {
+  flex-shrink: 0;
+  width: 76px;
+  color: var(--secondary);
+}
+.job-facts dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.job-schedule {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.job-schedule label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.job-schedule .input {
+  width: 110px;
+}
+.job-schedule .actions {
+  align-self: center;
+}
+.job-history {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.runs {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.run {
+  display: grid;
+  grid-template-columns: 72px 1fr auto;
+  gap: 2px 12px;
+  width: 100%;
+  padding: 6px 12px;
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--border);
+  text-align: left;
+  cursor: pointer;
+}
+.run:hover,
+.run[aria-expanded="true"] {
+  background: var(--bg-raised);
+}
+.run > :first-child {
+  font-weight: 600;
+}
+/* Below the time, under the outcome's right. */
+.run-summary {
+  grid-column: 2;
+  grid-row: 2;
+  overflow-wrap: anywhere;
+}
+.run > :last-child {
+  grid-column: 3;
+  grid-row: 1;
+  text-align: right;
+}
+.run-steps {
+  padding: 4px 12px 8px 96px;
+  background: var(--bg-raised);
+  list-style: none;
+}
+.run-steps li {
+  display: flex;
+  gap: 12px;
+}
+.run-steps li > :first-child {
+  flex-shrink: 0;
+}
+
 .signed-out {
   display: flex;
   flex-direction: column;

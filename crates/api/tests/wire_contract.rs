@@ -215,7 +215,8 @@ fn token_messages_redact_secrets_and_never_report_them() {
         "refreshAvailable": false, "appCredentials": "none",
         "savedCredentials": true,
         "lastRefresh": {"at": 1500, "outcome": "authorizationRequired"},
-        "signInExpiresAt": 3000, "signInError": null, "autoRefresh": true
+        "signInExpiresAt": 3000, "signInError": null, "autoRefresh": true,
+        "autoRefreshLeadMinutes": 5
     }));
     round_trip::<AutoRefreshRequest>(json!({"enabled": false}));
     for debug in [
@@ -247,4 +248,25 @@ fn token_messages_redact_secrets_and_never_report_them() {
     ] {
         assert!(!debug.contains("fake-"), "{debug}");
     }
+}
+
+#[test]
+fn jobs_name_themselves_and_an_absent_schedule_field_changes_nothing() {
+    let run = json!({
+        "id": 7, "trigger": "scheduled", "outcome": "skipped", "summary": "Nothing to do",
+        "startedAt": 1000, "lastStartedAt": 2000, "runs": 3, "durationMs": 4,
+        "steps": [{"at": 2000, "error": false, "message": "Looked"}]
+    });
+    round_trip::<JobsResponse>(json!({"jobs": [{
+        "id": "tokenRefresh", "enabled": true, "running": false,
+        "intervalSeconds": {"value": 30, "min": 15, "max": 120},
+        "leadMinutes": {"value": 5, "min": 3, "max": 25},
+        "nextRunAt": null, "lastRun": run
+    }]}));
+    round_trip::<JobHistoryResponse>(json!({"runs": [run]}));
+    round_trip::<JobHistoryRequest>(json!({"job": "orderTracking"}));
+    round_trip::<RunJobRequest>(json!({"job": "orderTracking"}));
+    let change: JobScheduleRequest =
+        serde_json::from_value(json!({"job": "orderTracking", "enabled": false})).unwrap();
+    assert_eq!((change.interval_seconds, change.lead_minutes), (None, None));
 }

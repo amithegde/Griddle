@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Body, Failure, Host, Params, Result, analysis, market, now,
+    Body, Failure, Host, Params, Result, analysis,
+    jobs::{self, Attempt, Log, Report},
+    market, now,
     session::Session,
     storage::{decode, json},
 };
@@ -25,6 +27,34 @@ const SCAN_CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1_000;
 const ADOPTION_LOOKBACK_MS: i64 = 2 * 60 * 1_000;
 pub(crate) const TRACKING_INTERVAL: Duration = Duration::from_secs(15);
 const LINKED_READS_PER_REFRESH: usize = 8;
+const SIGN_IN_NEEDED: &str = "Sign-in needed";
+
+/// The broker reads of one refresh that failed, by why. `log` hears of them
+/// when the refresh ends, even one that is cut off.
+struct Failures {
+    log: Log,
+    reasons: BTreeMap<String, usize>,
+    sign_in: bool,
+}
+
+impl Drop for Failures {
+    fn drop(&mut self) {
+        for (reason, count) in &self.reasons {
+            self.log.error(format!("Failed reads: {count}, {reason}"));
+        }
+    }
+}
+
+impl Failures {
+    fn add(&mut self, error: &broker::Error) {
+        self.sign_in |= matches!(error, broker::Error::AuthorizationRequired);
+        *self.reasons.entry(jobs::reason(error)).or_default() += 1;
+    }
+
+    fn count(&self) -> usize {
+        self.reasons.values().sum()
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Tracking {
@@ -531,23 +561,50 @@ impl Host {
         })
     }
 
-    pub(crate) async fn refresh_orders(&self) -> Result<()> {
+    /// One run of the order tracking job.
+    pub(crate) async fn track_orders(&self, log: &Log) -> Report {
+        self.refresh_orders(log).await.unwrap_or_else(|failure| {
+            log.error(failure.2);
+            Report::failed(failure.2)
+        })
+    }
+
+    /// Reconciles unknown sends and reads open orders, unless that was just
+    /// done. `log` hears what it did.
+    pub(crate) async fn refresh_orders(&self, log: &Log) -> Result<Report> {
         let Ok(mut tracking) = self.0.tracking.try_lock() else {
-            return Ok(());
+            return Ok(Report::done_elsewhere("Another order read is in progress"));
         };
         if tracking
             .last_refresh
             .is_some_and(|time| time.elapsed() < TRACKING_INTERVAL)
         {
-            return Ok(());
+            return Ok(Report::done_elsewhere(
+                "Orders were read less than 15 s ago",
+            ));
         }
         let session = self.session();
         let unknown = self.0.db.read(read_unknown)?;
         if !unknown.is_empty() {
             tracking.last_refresh = Some(tokio::time::Instant::now());
         }
+        let sends: usize = unknown.values().map(Vec::len).sum();
+        if sends > 0 {
+            log.note(format!("Reconciling sends with unknown outcome: {sends}"));
+        }
+        let mut failures = Failures {
+            log: log.clone(),
+            reasons: BTreeMap::new(),
+            sign_in: false,
+        };
+        let mut reconciled = 0;
         for (account, intents) in unknown {
-            self.reconcile_account(&session, &account, &intents).await?;
+            reconciled += self
+                .reconcile_account(&session, &account, &intents, log, &mut failures)
+                .await?;
+        }
+        if sends > 0 {
+            log.note(format!("Reconciled {reconciled} of {sends} unknown sends"));
         }
         let linked = self.0.db.read(|db| {
             let mut query = db.prepare(
@@ -571,6 +628,7 @@ impl Host {
         let start = tracking.last_link.as_ref().map_or(0, |last| {
             linked.partition_point(|(local, _, _)| local <= last)
         });
+        let mut read = 0;
         for (local, account, broker_id) in linked[start..]
             .iter()
             .chain(&linked[..start])
@@ -578,20 +636,45 @@ impl Host {
         {
             tracking.last_link = Some(local.clone());
             match session.broker.get_order(account, *broker_id).await {
-                Ok(order) => self.0.db.write(|tx| observe(tx, local, &order))?,
-                Err(broker::Error::AuthorizationRequired) => break,
-                Err(_) => {}
+                Ok(order) => {
+                    self.0.db.write(|tx| observe(tx, local, &order))?;
+                    read += 1;
+                }
+                Err(error @ broker::Error::AuthorizationRequired) => {
+                    failures.add(&error);
+                    break;
+                }
+                Err(error) => failures.add(&error),
             }
         }
-        Ok(())
+        let open = linked.len();
+        if open > 0 {
+            log.note(format!("Checked {read} of {open} open orders"));
+        }
+        Ok(if failures.sign_in {
+            Report::failed(SIGN_IN_NEEDED)
+        } else if failures.count() > 0 {
+            Report::failed(format!("Failed order reads: {}", failures.count()))
+        } else if sends > 0 {
+            Report::succeeded(format!(
+                "Reconciled {reconciled} of {sends} unknown sends, checked {read} open orders"
+            ))
+        } else if open > 0 {
+            Report::succeeded(format!("Checked {read} of {open} open orders"))
+        } else {
+            Report::skipped("No unknown sends or open orders")
+        })
     }
 
+    /// Returns how many of `intents` have a known outcome now.
     async fn reconcile_account(
         &self,
         session: &Session,
         account: &str,
         intents: &[Unknown],
-    ) -> Result<()> {
+        log: &Log,
+        failures: &mut Failures,
+    ) -> Result<usize> {
         let earliest = intents
             .iter()
             .map(|intent| intent.attempted_at)
@@ -617,9 +700,16 @@ impl Host {
                     to_entered_time: Utc::now(),
                     ..query
                 };
-                (session.broker.list_orders(account, retry).await.ok(), false)
+                let retried = session.broker.list_orders(account, retry).await;
+                if let Err(error) = &retried {
+                    failures.add(error);
+                }
+                (retried.ok(), false)
             }
-            Err(_) => (None, false),
+            Err(error) => {
+                failures.add(&error);
+                (None, false)
+            }
         };
         let mut flat = Vec::new();
         if let Some(orders) = &orders {
@@ -638,6 +728,9 @@ impl Host {
             && flat.len() < HISTORY_CAP as usize
             && ids.len() == flat.len()
             && ids.iter().all(|id| *id > 0);
+        if orders.is_some() && !complete {
+            log.error("Schwab's order list was incomplete, so no send was ruled out");
+        }
         self.0.db.write(|tx| {
             let active: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM order_intents WHERE account=?1 AND phase='sending')",
@@ -650,7 +743,8 @@ impl Host {
                 |row| row.get(0),
             )?;
             if active || current_count != intents.len() {
-                return Ok(());
+                log.note("Reconciliation waits while orders are being sent");
+                return Ok(0);
             }
             let mut linked = tx.prepare("SELECT broker_id FROM broker_links WHERE account=?1")?;
             let linked = linked
@@ -667,6 +761,7 @@ impl Host {
                         .collect()
                 })
                 .collect();
+            let mut reconciled = 0;
             for (intent, matches) in intents.iter().zip(&candidates) {
                 let state = intent_state(tx, &intent.id)?;
                 let Persisted::Unknown {
@@ -712,12 +807,15 @@ impl Host {
                     core::Reconciliation::Inconclusive
                 };
                 let next = core::reconcile(state.into(), evidence).map_err(lifecycle_error)?;
+                if !matches!(next, core::Submission::Unknown { .. }) {
+                    reconciled += 1;
+                }
                 save_state(tx, &mut summary, next.into())?;
                 if let Some(order) = matched {
                     observe(tx, &intent.id, order)?;
                 }
             }
-            Ok(())
+            Ok(reconciled)
         })
     }
 }
@@ -1079,15 +1177,42 @@ fn matched_price_fills(summary: &api::OrderSummary) -> Option<(Vec<core::PriceFi
     Some((fills, units))
 }
 
-async fn refresh_for_poll(host: &Host) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(2), host.refresh_orders())
-        .await
-        .unwrap_or(Ok(()))
+/// Reads orders for a request, waiting 2 s at most. A read that was not left to
+/// another also comes back as an entry for order tracking's history.
+async fn refresh_for_poll(host: &Host) -> (Option<api::JobRun>, Result<()>) {
+    const CUT_OFF: &str = "The order read took over 2 s and was cut off";
+    let attempt = Attempt::start();
+    let done =
+        tokio::time::timeout(Duration::from_secs(2), host.refresh_orders(&attempt.log)).await;
+    let (report, read) = match done {
+        Ok(Ok(report)) => (report, Ok(())),
+        Ok(Err(failure)) => {
+            attempt.log.error(failure.2);
+            (Report::failed(failure.2), Err(failure))
+        }
+        Err(_) => {
+            attempt.log.error(CUT_OFF);
+            (Report::failed(CUT_OFF), Ok(()))
+        }
+    };
+    let run =
+        (!report.was_done_elsewhere()).then(|| attempt.entry(api::JobTrigger::OnDemand, report));
+    (run, read)
+}
+
+/// Answers with what `list` finds after an order read.
+async fn after_refresh<T>(host: &Host, list: impl FnOnce() -> Result<T>) -> Result<T> {
+    let (run, read) = refresh_for_poll(host).await;
+    let listed = read.and_then(|()| list());
+    // Recorded last, so that the write cannot get ahead of the listing.
+    if let Some(run) = run {
+        host.record_on_demand(run);
+    }
+    listed
 }
 
 pub(crate) async fn open(State(host): State<Host>) -> Result<Json<api::OpenOrdersResponse>> {
-    refresh_for_poll(&host).await?;
-    let orders = list(&host, true, None, None, HISTORY_CAP)?;
+    let orders = after_refresh(&host, || list(&host, true, None, None, HISTORY_CAP)).await?;
     Ok(Json(api::OpenOrdersResponse { orders }))
 }
 
@@ -1104,14 +1229,16 @@ pub(crate) async fn history(
     {
         return Err(Failure::invalid("Invalid history range or limit"));
     }
-    refresh_for_poll(&host).await?;
-    let orders = list(
-        &host,
-        false,
-        query.from_entered_at,
-        query.to_entered_at,
-        limit,
-    )?;
+    let orders = after_refresh(&host, || {
+        list(
+            &host,
+            false,
+            query.from_entered_at,
+            query.to_entered_at,
+            limit,
+        )
+    })
+    .await?;
     Ok(Json(api::OrderHistoryResponse { orders }))
 }
 

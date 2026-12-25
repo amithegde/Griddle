@@ -3,7 +3,7 @@ use std::{fs, io, path::Path, sync::Mutex};
 
 use super::*;
 
-const REFRESH: &str = "pasted-refresh-grant";
+pub(super) const REFRESH: &str = "pasted-refresh-grant";
 const APP_KEY: &str = "pasted-app-key";
 const APP_SECRET: &str = "pasted-app-secret";
 /// Everything that must never appear outside host memory.
@@ -27,7 +27,7 @@ pub(super) fn paste(fixture: &Fixture, body: Value) -> Request<Body> {
     fixture.request(api::routes::TOKEN, Some(body))
 }
 
-fn refreshable(access: &str, issued: DateTime<Utc>) -> Value {
+pub(super) fn refreshable(access: &str, issued: DateTime<Utc>) -> Value {
     json!({"token": pasted(access, Some(REFRESH), issued), "appKey": APP_KEY, "appSecret": APP_SECRET})
 }
 
@@ -43,7 +43,7 @@ async fn text(app: &Router, req: Request<Body>) -> (StatusCode, header::HeaderMa
     )
 }
 
-fn assert_no_secret(text: &str, context: &str) {
+pub(super) fn assert_no_secret(text: &str, context: &str) {
     for secret in SECRETS {
         assert!(!text.contains(secret), "{context} holds {secret}: {text}");
     }

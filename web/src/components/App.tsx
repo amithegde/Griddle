@@ -6,6 +6,7 @@ import { Expirations } from "./Expirations";
 import { Chain } from "./Chain";
 import { Dialog } from "./Dialog";
 import { Header, SymbolBar } from "./Header";
+import { Jobs } from "./Jobs";
 import { Payoff } from "./Payoff";
 import { Strikes } from "./Strikes";
 import { SidePanel } from "./SidePanel";
@@ -90,6 +91,8 @@ export function App({ desk }: { desk: Desk }) {
           </main>
           <SidePanel desk={desk} />
         </div>
+      ) : page === "jobs" ? (
+        <Jobs desk={desk} />
       ) : (
         <main className="placeholder panel empty" aria-label={PAGES[page]}>
           Not built yet: this page will {page === "positions" ? "list" : "analyze"} held positions.

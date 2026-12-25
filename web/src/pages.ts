@@ -3,7 +3,12 @@
 import { useSyncExternalStore } from "react";
 
 /** In the order the navigation lists them. */
-export const PAGES = { positions: "Positions", builder: "Builder", analytics: "Analytics" } as const;
+export const PAGES = {
+  positions: "Positions",
+  builder: "Builder",
+  analytics: "Analytics",
+  jobs: "Jobs",
+} as const;
 export type Page = keyof typeof PAGES;
 
 export const pageHref = (page: Page): string => `#/${page}`;

@@ -15,6 +15,8 @@ function heading(confirmation: Confirmation): string {
       return `Order ${confirmation.orderId} is still open. After this, only Schwab or the griddle CLI can cancel it. Start a new order?`;
     case "reconciled":
       return "Have you verified the order status at Schwab?";
+    case "pauseTracking":
+      return "Pause order tracking? Order status and fills, and reconciliation of sends with unknown outcome, then update only when something lists orders.";
   }
 }
 

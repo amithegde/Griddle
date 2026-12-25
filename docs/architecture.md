@@ -52,8 +52,8 @@ is stale.
   dates on the ET calendar. Storage, the HTTP contract, and CLI JSON use UTC
   epoch milliseconds.
 - Keep SQLite under `%LOCALAPPDATA%\Griddle\`. Persist previews, order intents,
-  broker links, fills, order history, strategy groups, and the user's settings
-  locally. `user_version` numbers the schema; the host migrates an earlier one
+  broker links, fills, order history, strategy groups, the user's settings, and
+  [job history](#background-jobs) locally. `user_version` numbers the schema; the host migrates an earlier one
   at startup and refuses a later one.
 - Keep stored app credentials under `%LOCALAPPDATA%\Griddle\secrets\` encrypted
   with `CryptProtectData` in current-user scope with no optional entropy. Keep
@@ -81,8 +81,9 @@ is stale.
 - Removing the token only makes Griddle forget it. Griddle calls no Schwab
   revocation endpoint.
 - A request refreshes an access token about to expire. With the stored setting
-  `autoRefresh`, set through `POST /v1/token/auto-refresh` and off by default,
-  a job also refreshes it from five minutes before expiry.
+  `autoRefresh`, set through `POST /v1/token/auto-refresh` or the job's
+  schedule and off by default, a [job](#background-jobs) also refreshes it from
+  its lead time before expiry, five minutes by default.
 - While the access token works, a refresh ahead that fails or is refused
   records its outcome and keeps it, and requests and status do not wait for
   Schwab's answer. `invalid_grant` ends the sign-in either way.
@@ -114,14 +115,36 @@ is stale.
 
 ## Background jobs
 
-The host runs scheduled work at fixed intervals, each job on its own task and
-first at startup. A job's runs never overlap, a late run delays the next, a
-panicking run does not end the schedule, and jobs stop when the host does.
+The host runs scheduled work, each job on its own task and first at startup. A
+job's runs never overlap, a late run delays the next, a panicking run does not
+end the schedule, and jobs stop when the host does.
 
-| Job | Every | Work |
+| Job | Every (allowed) | Work |
 | --- | --- | --- |
-| Order tracking | 15 s | Reconcile unknown sends and read open orders. |
-| Token refresh | 30 s | [Refresh ahead](#schwab-token) when turned on. |
+| Order tracking | 15 s (15 to 900) | Reconcile unknown sends and read open orders. |
+| Token refresh | 30 s (15 to 120) | [Refresh ahead](#schwab-token), from 5 (3 to 25) minutes before expiry. |
+
+- `/v1/jobs` lists the jobs, reads a job's history, changes its schedule and
+  runs it now. Changes apply at once and are stored.
+- Pausing stops a job's schedule, never a run in progress. Order endpoints read
+  orders on demand whether or not tracking is paused. Token refresh is enabled
+  exactly when `autoRefresh` is on.
+- A manual token refresh renews without waiting for the lead time, under the
+  same rules as a scheduled one. The shortest lead exceeds the longest interval
+  by a minute.
+- Each run records its trigger, start, duration, outcome (succeeded, failed, or
+  skipped for nothing to do), summary and steps. A panicked run is recorded as
+  failed. A scheduled run that finds orders just read on demand leaves no
+  entry.
+- An order read made for a request is recorded under order tracking, as on
+  demand, only when it fails, its 2 s limit cuts it off, or it is the first to
+  succeed after a failure. It is written after the answer is ready, and the
+  request does not wait for the write.
+- Consecutive runs with the same trigger, outcome and steps share one entry,
+  unless run by hand. Each job keeps 200 entries, and a failure to write one
+  does not affect the job or request.
+- Summaries and steps are built from fixed text, counts, times and error kinds:
+  never token, credential, account, address or broker text.
 
 ## Order submission
 

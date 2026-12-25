@@ -363,7 +363,7 @@ function Status({ token, now }: { token: TokenStatus | null; now: number }) {
       !connected
         ? UNKNOWN
         : token.refreshAvailable
-          ? `${token.autoRefresh ? "5 minutes before expiry" : "Only when a request needs it"}, with ${sources[token.appCredentials]}`
+          ? `${token.autoRefresh ? `${token.autoRefreshLeadMinutes} minutes before expiry` : "Only when a request needs it"}, with ${sources[token.appCredentials]}`
           : "No. Validity ends at access expiry.",
       !connected ? "" : !token.refreshAvailable || down ? "neg" : failed ? "warn" : "pos",
     ],
