@@ -4,10 +4,16 @@ use std::{
     sync::Mutex,
 };
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{Failure, Result};
+
+/// Version 2 added the settings the user chose. They are not secrets.
+const VERSION_2: &str = "
+    CREATE TABLE settings (name TEXT PRIMARY KEY NOT NULL, value INTEGER NOT NULL);
+    PRAGMA user_version = 2;
+";
 
 pub(crate) struct Store {
     conn: Mutex<Connection>,
@@ -30,15 +36,43 @@ impl Store {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match tx.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))? {
-            0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1 => {}
-            _ => return Err("Unsupported Griddle database version".into()),
+        let version = tx.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))?;
+        if !(0..=2).contains(&version) {
+            return Err("Unsupported Griddle database version".into());
+        }
+        if version == 0 {
+            tx.execute_batch(include_str!("schema.sql"))?;
+        }
+        if version < 2 {
+            tx.execute_batch(VERSION_2)?;
         }
         tx.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
             _instance_lock: lock,
+        })
+    }
+
+    /// A setting that is off until the user turns it on.
+    pub fn flag(&self, name: &str) -> Result<bool> {
+        self.read(|db| {
+            Ok(db
+                .query_row("SELECT value FROM settings WHERE name=?1", [name], |row| {
+                    row.get(0)
+                })
+                .optional()?
+                .unwrap_or(false))
+        })
+    }
+
+    pub fn set_flag(&self, name: &str, value: bool) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO settings (name, value) VALUES (?1, ?2)
+                 ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                params![name, value],
+            )?;
+            Ok(())
         })
     }
 

@@ -47,7 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let token = load_token(&directory)?;
     let address = listener.local_addr()?;
     let access = Access::new(address, &token);
-    host.start_tracking();
+    host.start_jobs();
     println!("Griddle listening on {address}");
     println!(
         "{}",

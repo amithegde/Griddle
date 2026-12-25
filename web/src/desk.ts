@@ -6,6 +6,7 @@ import {
   type AddAppRequest,
   type AnalyzeRequest,
   type AnalyzeResponse,
+  type AutoRefreshRequest,
   type CancelOrderResponse,
   type Expiration,
   type ExpirationKey,
@@ -343,6 +344,12 @@ export class Desk {
 
   forgetCredentials(): Promise<string | null> {
     return this.changeToken(this.api.delete<TokenStatus>(routes.SCHWAB_CREDENTIALS));
+  }
+
+  /** The host stores this setting and acts on it. */
+  setAutoRefresh(enabled: boolean): Promise<string | null> {
+    const request: AutoRefreshRequest = { enabled };
+    return this.changeToken(this.api.post<TokenStatus>(routes.TOKEN_AUTO_REFRESH, request));
   }
 
   private async changeToken(change: Promise<TokenStatus>): Promise<string | null> {

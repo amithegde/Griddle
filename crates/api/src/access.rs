@@ -118,6 +118,14 @@ pub struct AddAppRequest {
     pub remember: bool,
 }
 
+/// Whether the host refreshes the access token ahead of its expiry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct AutoRefreshRequest {
+    pub enabled: bool,
+}
+
 /// The connected Schwab token. Carries no token material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -145,6 +153,9 @@ pub struct TokenStatus {
     pub sign_in_expires_at: Option<UnixMillis>,
     /// Why the last sign-in did not connect.
     pub sign_in_error: Option<String>,
+    /// The host refreshes the access token before it expires, when it can.
+    /// The user's setting, whatever token is connected.
+    pub auto_refresh: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

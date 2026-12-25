@@ -8,7 +8,8 @@ Designed for 1440×900; the builder needs no page or column scrolling there or a
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────┐
-│ Griddle  [SPX ▾]  6,012.30  +8.10 (0.13%)  ● Delayed         [DRY RUN] [◔ Token 24:10]│ 44  header
+│ Griddle  Positions  Builder  Analytics                      [DRY RUN] [◔ Token 24:10]│ 44  nav
+│ [SPX ▾] [Load]  6,012.30  +8.10 (0.13%)  ● Delayed  [+ Add strategy]                 │ 36  symbol (Builder)
 │ ┌──────────────────────────────────────────────────────────┐ ┌─────────────────────┐ │
 │ │ EXPIRATIONS: 7d, 14d                    [Builder|Chain]  │ │ LEGS (4)    [Clear] │ │
 │ │ ◂ ███ Mar ███ ████████ Apr ████████ ▸                   │ │ +1 4/21 5950P 12.40 │ │
@@ -28,11 +29,17 @@ Designed for 1440×900; the builder needs no page or column scrolling there or a
 └──────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Vertical budget, center column: expirations 62, strikes 96, stats 50, payoff flex (date 36, sliders 46, mode bar 36). Legs panel: rows of 30, scrolling past four and a half; the ticket fills the rest and scrolls if needed, with its primary button pinned at the bottom.
+Every page has the navigation; the rest of the diagram is the Builder page. Vertical budget: navigation 44 and symbol row 36 over the columns. Center column: expirations 62, strikes 96, stats 50, payoff flex (date 36, sliders 46, mode bar 36). Legs panel: rows of 30, scrolling past four and a half; the ticket fills the rest and scrolls if needed, with its primary button pinned at the bottom.
 
 ## 2. Components
 
-### Header
+### Navigation
+- `Griddle`, the pages `Positions`, `Builder` and `Analytics`, the environment badge and the user icon. The current page is marked.
+- The URL fragment (`#/positions`, `#/builder`, `#/analytics`) names the page, so reload and Back work. Any other fragment opens `Builder`.
+- `Positions` and `Analytics` are not built yet and say so: they will list and analyze held positions.
+- Switching pages keeps the builder's state, strike scroll and ticket. The strategy dialog closes on leaving `Builder`. The not-connected banner, notices and confirmations show on every page.
+
+### Symbol row (Builder)
 - Symbol input. Enter or `Load` loads the chain. If unsent legs exist, confirm before switching symbol; legs never carry across symbols.
 - An index has one name everywhere, e.g. `SPX` for `$SPX` and `SPXW`; requests and orders keep the exact symbols. The review shows a leg's exact symbol as its tooltip. AM settlement is marked `AM`.
 - Spot, change abs + %, feed badge: `Live` / `Delayed` / `Stale` / `Offline`. Its tooltip has the last quote time (ET), or why the host is offline.
@@ -49,16 +56,18 @@ Vertical budget, center column: expirations 62, strikes 96, stats 50, payoff fle
 | Over | `Sign-in expired` or `Access token expired` |
 | Other | `Not connected`, or `Token –` while the status is unknown |
 
-A working token is `pos`; `Not connected` and every failed state are `neg`. It is `warn` near expiry and after a renewal that got no answer.
+A working token is `pos`; `Not connected` and every failed state are `neg`. It is `warn` near expiry and after a renewal that got no answer or was refused while access still works.
 
 ### Schwab connection
+- 940 wide, never wider than the window, in three columns: status with `Invalidate token` │ sign-in │ token JSON. Warnings and errors span them above. It fits a 720px window without scrolling.
 - App key and App secret, `Remember on this computer (encrypted)` (off by default), and `Forget saved credentials` when some are saved.
+- `Refresh the access token automatically` (off by default) is the host's setting and applies on change. When on and the connected token cannot be refreshed, it says what is missing.
 - Callback URL, default `https://127.0.0.1:8182`, with a note to register it exactly and to expect a certificate warning. The browser remembers an edited one.
 - `Connect with Schwab` opens Schwab's page in a small popup window centred on the monitor, which the callback page closes once connected. While pending: a waiting note, a link to Schwab's page in case no window opened, and a field for the redirected address with `Finish sign-in`. The dialog and header update by themselves.
 - Paste box for the token JSON with `Connect token`.
 - When the access token is down and the sign-in is not over: what happened, how long the sign-in remains, and `Renew` with the app key and secret.
 - Secret fields are masked, have no autocomplete, and are cleared on submit. No secret is kept in the page or browser storage.
-- Status: access token issued and expiry, refresh grant issued and expiry (7 days), whether automatic refresh is possible (without app credentials, "Validity ends at access expiry"), last refresh result. Expiries, automatic refresh and the last result are `pos` when they work and `neg` when they do not. App credentials held only for this run are noted as reusable.
+- Status: access token issued and expiry, refresh grant issued and expiry (7 days), automatic refresh (`5 minutes before expiry` when the setting is on, `Only when a request needs it` when off; without app credentials, "Validity ends at access expiry"), last refresh result. Expiries, automatic refresh and the last result are `pos` when they work and `neg` when they do not. App credentials held only for this run are noted as reusable.
 - `Invalidate token` asks first and says Schwab accepts the token until it expires.
 - While disconnected, a banner tells the user to sign in or paste a token with the user icon.
 
@@ -154,7 +163,7 @@ Rules:
 - Loading: a short text per panel.
 
 ### Keyboard
-`/` symbol search · `[` `]` previous/next expiry · `C` builder/chain · `←` `→` pan the focused strike line · `Delete` remove the selected leg · `Esc` close a menu or dialog, cancel picking a date, leave Review, or deselect the leg.
+`/` symbol search · `[` `]` previous/next expiry · `C` builder/chain · `←` `→` pan the focused strike line · `Delete` remove the selected leg · `Esc` close a menu or dialog, cancel picking a date, leave Review, or deselect the leg. Off `Builder` only closing a menu or dialog works.
 
 ## 3. Theme tokens
 
@@ -212,6 +221,6 @@ Prices 2 dp; strikes without trailing zeros; money `$2,850` (cents only under $1
 - Fill and reject toasts; loading skeletons.
 
 ## 6. Not in v1
-Positions, strategy groups, open orders and order history, which the CLI lists · Light theme, theming settings · candlestick/price chart, indicators, order book, trades tape · expected move, greeks chart · optimizer, historical charts, flow · saved/shared trades · market, stop, bracket, conditional orders · modify-in-place (cancel and re-enter) · >4 legs, stock legs · multi-window, detachable or rearrangeable panels · multiple accounts · watchlists, alerts, social, deposits/transfers · mobile/compact layout · tips and promo popups.
+Listing or analyzing positions in the web app · strategy groups, open orders and order history, which the CLI lists with positions · Light theme, theming settings · candlestick/price chart, indicators, order book, trades tape · expected move, greeks chart · optimizer, historical charts, flow · saved/shared trades · market, stop, bracket, conditional orders · modify-in-place (cancel and re-enter) · >4 legs, stock legs · multi-window, detachable or rearrangeable panels · multiple accounts · watchlists, alerts, social, deposits/transfers · mobile/compact layout · tips and promo popups.
 
 Broker: Schwab. `LIVE` only when `griddle-host` runs with `--live-orders`. Pricing inputs: docs/payoff.md.

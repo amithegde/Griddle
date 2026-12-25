@@ -3,6 +3,7 @@ import type { RefObject } from "react";
 import type { FeedStatus, TokenStatus } from "../api.gen";
 import type { Desk } from "../desk";
 import { duration, known, price, signed, time } from "../format";
+import { pageHref, PAGES, type Page } from "../pages";
 import { Icon } from "./Icons";
 import { ModeBadge } from "./ModeBadge";
 
@@ -14,7 +15,7 @@ const feeds: Record<FeedStatus, [string, string]> = {
   unknown: ["Quote feed –", "muted"],
 };
 
-const hasApp = (token: TokenStatus) =>
+export const hasApp = (token: TokenStatus) =>
   token.appCredentials === "entered" || token.appCredentials === "saved";
 
 /**
@@ -29,11 +30,12 @@ export function renewable(token: TokenStatus, now: number): number | null {
 }
 
 /**
- * The last renewal got no usable answer, so the sign-in may be fine while no
- * access token works.
+ * The last renewal got no usable answer or was refused, so access may not
+ * outlast the current token although the sign-in is not over.
  */
-export const renewalUnanswered = (token: TokenStatus) =>
-  token.refreshAvailable && token.lastRefresh?.outcome === "failed";
+export const renewalFailed = (token: TokenStatus) =>
+  token.refreshAvailable &&
+  (token.lastRefresh?.outcome === "failed" || token.lastRefresh?.outcome === "rejected");
 
 const accessOver = (token: TokenStatus, now: number) =>
   token.accessExpiresAt === null || token.accessExpiresAt <= now;
@@ -48,7 +50,7 @@ export function tokenSummary(token: TokenStatus | null, now: number): [string, s
   if (token.validUntil !== null && token.validUntil > now) {
     const soon = token.warnAt !== null && now >= token.warnAt;
     const what = token.refreshAvailable ? "Sign-in" : "Token";
-    return [`${what} ${duration(token.validUntil - now)}`, soon || renewalUnanswered(token) ? "warn" : "pos"];
+    return [`${what} ${duration(token.validUntil - now)}`, soon || renewalFailed(token) ? "warn" : "pos"];
   }
   const signIn = renewable(token, now);
   const access = accessOver(token, now) ? "Access token expired" : "Access token rejected";
@@ -67,23 +69,54 @@ function feedDetail(desk: Desk): string {
   return `Quotes ${time(at)}`;
 }
 
+/** The navigation, order mode and Schwab connection, on every page. */
 export function Header({
   desk,
-  symbolInput,
+  page,
   openAccount,
+}: {
+  desk: Desk;
+  page: Page;
+  openAccount: () => void;
+}) {
+  const [token, tokenTone] = tokenSummary(desk.tokenUnknown ? null : desk.token, desk.now());
+  return (
+    <header className="header">
+      <h1>Griddle</h1>
+      <nav>
+        {(Object.keys(PAGES) as Page[]).map((each) => (
+          <a key={each} href={pageHref(each)} aria-current={each === page ? "page" : undefined}>
+            {PAGES[each]}
+          </a>
+        ))}
+      </nav>
+      <span className="spacer" />
+      <ModeBadge live={desk.health?.liveOrders ?? null} />
+      <button className="button account" aria-label="Schwab connection" onClick={openAccount}>
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+          <circle cx="8" cy="5" r="3" />
+          <path d="M2 15c0-3.3 2.7-5 6-5s6 1.7 6 5z" />
+        </svg>
+        <span className={tokenTone}>{token}</span>
+      </button>
+    </header>
+  );
+}
+
+/** The builder's symbol and its underlying. */
+export function SymbolBar({
+  desk,
+  symbolInput,
   openStrategies,
 }: {
   desk: Desk;
   symbolInput: RefObject<HTMLInputElement | null>;
-  openAccount: () => void;
   openStrategies: () => void;
 }) {
   const [feed, feedTone] = feeds[desk.feed];
-  const [token, tokenTone] = tokenSummary(desk.tokenUnknown ? null : desk.token, desk.now());
   const quote = desk.underlying;
   return (
-    <header className="header">
-      <h1>Griddle</h1>
+    <div className="symbol-bar">
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -120,15 +153,6 @@ export function Header({
       >
         <Icon name="plus" /> Add strategy
       </button>
-      <span className="spacer" />
-      <ModeBadge live={desk.health?.liveOrders ?? null} />
-      <button className="button account" aria-label="Schwab connection" onClick={openAccount}>
-        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
-          <circle cx="8" cy="5" r="3" />
-          <path d="M2 15c0-3.3 2.7-5 6-5s6 1.7 6 5z" />
-        </svg>
-        <span className={tokenTone}>{token}</span>
-      </button>
-    </header>
+    </div>
   );
 }

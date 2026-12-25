@@ -266,19 +266,56 @@ h1 {
   min-width: 1180px;
   min-height: 720px;
 }
-.header {
+.header,
+.symbol-bar {
   display: flex;
   flex-shrink: 0;
   align-items: center;
   gap: 12px;
-  height: 44px;
   margin-bottom: calc(-1 * var(--gap));
   padding: 0 12px;
 }
-.header form {
+.header {
+  height: 44px;
+  border-bottom: 1px solid var(--border);
+}
+.header nav {
+  display: flex;
+  align-self: stretch;
+  gap: 4px;
+}
+.header nav a {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 10px;
+  /* The underline's height above, so the text stays centred. */
+  border-top: 2px solid transparent;
+  border-bottom: 2px solid transparent;
+  color: var(--secondary);
+  font-weight: 500;
+  text-decoration: none;
+}
+.header nav a:hover {
+  color: var(--text);
+}
+.header nav a[aria-current="page"] {
+  border-bottom-color: var(--accent);
+  color: var(--accent);
+}
+.symbol-bar {
+  height: 36px;
+}
+.symbol-bar form {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+.placeholder {
+  margin: 0 var(--gap) var(--gap);
+}
+.header + .first-run,
+.header + .placeholder {
+  margin-top: var(--gap);
 }
 .symbol {
   width: 115px;
@@ -1519,14 +1556,49 @@ h1 {
 .add-strategy {
   color: var(--accent);
 }
+/* Tight, so that its tallest state still fits a 720px window. */
+.account-dialog {
+  gap: 10px;
+  width: 940px;
+  max-width: calc(100vw - 32px);
+  padding-block: 12px;
+}
+.account-columns {
+  display: grid;
+  /* The status is widest, so that its dates stay on one line. */
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1.05fr) minmax(0, 0.8fr);
+}
+.account-columns > section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.account-columns > section + section {
+  padding-left: 16px;
+  border-left: 1px solid var(--border-strong);
+}
+.account-columns > section:not(:last-child) {
+  padding-right: 16px;
+}
 .account-dialog form,
 .account-dialog label {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 .account-dialog label {
   gap: 4px;
+}
+.account-row > .button {
+  flex: 1 0 auto;
+}
+.account-row > .input {
+  flex: 1;
+  min-width: 0;
+}
+.account-row > .input + .button {
+  flex-grow: 0;
 }
 .account-dialog label.check {
   flex-direction: row;
@@ -1544,6 +1616,7 @@ h1 {
   gap: 12px;
 }
 .token-status dt {
+  flex-shrink: 0;
   color: var(--secondary);
 }
 .token-status dd {

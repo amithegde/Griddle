@@ -22,6 +22,7 @@ export const routes = {
   UNGROUP_STRATEGY: "/v1/strategy-groups/ungroup",
   TOKEN: "/v1/token",
   TOKEN_APP: "/v1/token/app",
+  TOKEN_AUTO_REFRESH: "/v1/token/auto-refresh",
   SIGN_IN: "/v1/schwab/sign-in",
   SIGN_IN_REDIRECT: "/v1/schwab/sign-in/redirect",
   SCHWAB_CREDENTIALS: "/v1/schwab/credentials",
@@ -91,6 +92,8 @@ export type AppCredentialsSource = "none" | "entered" | "saved" | "unreadable";
 export type AuthState = "authorized" | "authorizationRequired" | "unavailable";
 
 export type AuthStatus = { state: AuthState, accessTokenExpiresAt: number | null, refreshTokenExpiresAt: number | null, };
+
+export type AutoRefreshRequest = { enabled: boolean, };
 
 export type Breakeven = { "kind": "point", spot: number, } | { "kind": "interval", low: number, high: number | null, };
 
@@ -444,6 +447,11 @@ signInExpiresAt: number | null,
 /**
  * Why the last sign-in did not connect.
  */
-signInError: string | null, };
+signInError: string | null, 
+/**
+ * The host refreshes the access token before it expires, when it can.
+ * The user's setting, whatever token is connected.
+ */
+autoRefresh: boolean, };
 
 export type UngroupStrategyRequest = { groupId: string, };

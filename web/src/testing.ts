@@ -138,6 +138,7 @@ export const tokenStatus = (over: Partial<TokenStatus> = {}): TokenStatus => ({
   lastRefresh: null,
   signInExpiresAt: null,
   signInError: null,
+  autoRefresh: false,
   ...over,
 });
 

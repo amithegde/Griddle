@@ -23,7 +23,7 @@ const REVIEW_MS: i64 = 30_000;
 const HISTORY_CAP: u32 = 1_000;
 const SCAN_CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1_000;
 const ADOPTION_LOOKBACK_MS: i64 = 2 * 60 * 1_000;
-const TRACKING_INTERVAL: Duration = Duration::from_secs(15);
+pub(crate) const TRACKING_INTERVAL: Duration = Duration::from_secs(15);
 const LINKED_READS_PER_REFRESH: usize = 8;
 
 #[derive(Default)]
@@ -531,21 +531,7 @@ impl Host {
         })
     }
 
-    pub fn start_tracking(&self) {
-        let weak = std::sync::Arc::downgrade(&self.0);
-        tokio::spawn(async move {
-            let mut timer = tokio::time::interval(TRACKING_INTERVAL);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                timer.tick().await;
-                let Some(inner) = weak.upgrade() else { break };
-                let host = Self(inner);
-                let _ = host.refresh_orders().await;
-            }
-        });
-    }
-
-    async fn refresh_orders(&self) -> Result<()> {
+    pub(crate) async fn refresh_orders(&self) -> Result<()> {
         let Ok(mut tracking) = self.0.tracking.try_lock() else {
             return Ok(());
         };

@@ -19,6 +19,11 @@ use crate::{Body, Failure, Host, Result, market, sign_in, strip, valid_account};
 const ACCESS_WARNING_MS: i64 = 5 * 60 * 1_000;
 const REFRESH_WARNING_MS: i64 = 24 * 60 * 60 * 1_000;
 const STREAM_SHUTDOWN: Duration = Duration::from_secs(5);
+/// The stored setting for refreshing the access token before it is needed.
+const AUTO_REFRESH: &str = "autoRefresh";
+/// How long before its expiry that refresh happens.
+const AUTO_REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
+pub(crate) const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) type PollingCache<T> = tokio::sync::Mutex<Option<(tokio::time::Instant, T)>>;
 
@@ -132,6 +137,7 @@ impl Session {
             last_refresh,
             sign_in_expires_at: None,
             sign_in_error: None,
+            auto_refresh: false,
         })
     }
 
@@ -204,6 +210,20 @@ impl Host {
         )
     }
 
+    /// One run of the token refresh job.
+    pub(crate) async fn refresh_if_due(&self) {
+        if !self.0.db.flag(AUTO_REFRESH).unwrap_or(false) {
+            return;
+        }
+        // Without app credentials and a live refresh grant this asks Schwab
+        // nothing. What it did ask shows as the last refresh in the status.
+        let _ = self
+            .session()
+            .broker
+            .refresh_ahead(AUTO_REFRESH_MARGIN)
+            .await;
+    }
+
     fn save_app(&self, app: &AppCredentials) -> Result<()> {
         let saved = self
             .0
@@ -226,7 +246,16 @@ pub(crate) async fn status(State(host): State<Host>) -> Result<Json<api::TokenSt
     let (expires_at, error) = host.sign_in_status();
     status.sign_in_expires_at = expires_at;
     status.sign_in_error = error.map(str::to_owned);
+    status.auto_refresh = host.0.db.flag(AUTO_REFRESH)?;
     Ok(Json(status))
+}
+
+pub(crate) async fn set_auto_refresh(
+    State(host): State<Host>,
+    Body(request): Body<api::AutoRefreshRequest>,
+) -> Result<Json<api::TokenStatus>> {
+    host.0.db.set_flag(AUTO_REFRESH, request.enabled)?;
+    status(State(host)).await
 }
 
 /// `Body` answers a malformed request without repeating any of it.

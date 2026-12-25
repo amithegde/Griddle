@@ -215,8 +215,9 @@ fn token_messages_redact_secrets_and_never_report_them() {
         "refreshAvailable": false, "appCredentials": "none",
         "savedCredentials": true,
         "lastRefresh": {"at": 1500, "outcome": "authorizationRequired"},
-        "signInExpiresAt": 3000, "signInError": null
+        "signInExpiresAt": 3000, "signInError": null, "autoRefresh": true
     }));
+    round_trip::<AutoRefreshRequest>(json!({"enabled": false}));
     for debug in [
         format!(
             "{:?}",

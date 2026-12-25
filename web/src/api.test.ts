@@ -25,6 +25,22 @@ describe("sign in", () => {
     expect(storage.dump()).not.toContain("abc");
   });
 
+  it("leaves a page's fragment in the address", async () => {
+    const storage = new MemoryStorage();
+    storage.setItem("griddle.session", "stored");
+    const replaceState = vi.fn();
+    const send = vi.fn();
+    const session = await signIn(
+      { hash: "#/positions", pathname: "/" },
+      { replaceState },
+      storage,
+      send,
+    );
+    expect(session).toBe("stored");
+    expect(replaceState).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("has no session when the code is refused and none is stored", async () => {
     const session = await signIn(
       { hash: "#code=used", pathname: "/" },

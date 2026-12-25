@@ -47,6 +47,7 @@ fn grant(issued: DateTime<Utc>) -> TokenGrant {
     TokenGrant::parse(&pasted(ACCESS, None, issued)).unwrap()
 }
 
+mod auto_refresh;
 mod security;
 #[cfg(windows)]
 mod sign_in;
@@ -1510,7 +1511,7 @@ async fn startup_recovers_interrupted_send_without_resending() {
         .unwrap()
     };
     assert_eq!(phase(), "unknown");
-    restarted.start_tracking();
+    restarted.start_jobs();
     tokio::time::timeout(Duration::from_secs(5), async {
         while phase() != "accepted" {
             tokio::time::sleep(Duration::from_millis(20)).await;

@@ -361,6 +361,225 @@ async fn keeps_issuance_when_refresh_returns_the_same_expired_token() {
     assert_eq!(persisted.refresh_token_issued, old.refresh_token_issued);
 }
 
+const MARGIN: Duration = Duration::from_secs(300);
+type Reply = fn() -> MockReply;
+
+/// A token endpoint answering `reply`, and an API accepting only `bearer`.
+async fn refreshing(
+    store: Arc<TestStore>,
+    bearer: &'static str,
+    reply: impl Fn() -> MockReply + Send + Sync + 'static,
+) -> (SchwabClient, Arc<AtomicUsize>) {
+    let probes = Arc::new(AtomicUsize::new(0));
+    let observed = probes.clone();
+    let (client, _) = mock(store, move |request| {
+        if request.path() == "/v1/oauth/token" {
+            observed.fetch_add(1, Ordering::Relaxed);
+            return reply();
+        }
+        assert_eq!(request.headers["authorization"], format!("Bearer {bearer}"));
+        MockReply::json(200, json!([]))
+    })
+    .await;
+    (client, probes)
+}
+
+fn renewed() -> MockReply {
+    MockReply::json(
+        200,
+        json!({"access_token":"fresh-access","expires_in":1800}),
+    )
+}
+
+#[tokio::test]
+async fn refreshes_ahead_only_within_the_margin_and_with_credentials() {
+    // Ten minutes left, then four without app credentials.
+    for (with_app, access_age) in [(true, 1_200), (false, 1_560)] {
+        let (client, probes) = refreshing(store(with_app, access_age), ACCESS, renewed).await;
+        client.refresh_ahead(MARGIN).await.unwrap();
+        client.account_numbers().await.unwrap();
+        assert_eq!(probes.load(Ordering::Relaxed), 0);
+    }
+    let (client, probes) = refreshing(store(true, 1_560), "fresh-access", renewed).await;
+    for _ in 0..2 {
+        client.refresh_ahead(MARGIN).await.unwrap();
+    }
+    client.account_numbers().await.unwrap();
+    assert_eq!(probes.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_failed_refresh_ahead_keeps_access_that_works() {
+    let failures: [(fn() -> MockReply, RefreshOutcome); 6] = [
+        (|| MockReply::json(503, json!({})), RefreshOutcome::Failed),
+        (|| MockReply::json(200, json!({})), RefreshOutcome::Rejected),
+        (
+            || MockReply::json(200, json!({"access_token":" "})),
+            RefreshOutcome::Rejected,
+        ),
+        (
+            || MockReply::json(200, json!("not a token")),
+            RefreshOutcome::Rejected,
+        ),
+        (
+            || MockReply::json(400, json!({"error":"invalid_client"})),
+            RefreshOutcome::Rejected,
+        ),
+        (
+            || MockReply::json(200, json!({"access_token":"dead-access","expires_in":0})),
+            RefreshOutcome::Rejected,
+        ),
+    ];
+    for (reply, outcome) in failures {
+        // Four minutes left, then fifty seconds: too few to use without a try.
+        for access_age in [1_560, 1_750] {
+            if access_age == 1_750 && outcome == RefreshOutcome::Failed {
+                continue;
+            }
+            let store = store(true, access_age);
+            let (client, probes) = refreshing(store.clone(), ACCESS, reply).await;
+            assert!(client.refresh_ahead(MARGIN).await.is_err());
+            let status = client.auth_status().await.unwrap();
+            assert!(status.access_usable, "{outcome:?}");
+            assert_eq!(status.last_refresh.unwrap().outcome, outcome);
+            let asked = probes.load(Ordering::Relaxed);
+            client.account_numbers().await.unwrap();
+            assert_eq!(probes.load(Ordering::Relaxed), asked, "{outcome:?}");
+            let kept = store.load_grant().unwrap().unwrap().token_dictionary;
+            assert_eq!(kept.access_token.expose(), ACCESS);
+            assert_eq!(kept.refresh_token.unwrap().expose(), REFRESH);
+            // A refusal waits five minutes; no answer is tried again.
+            let _ = client.refresh_ahead(MARGIN).await;
+            assert_eq!(
+                probes.load(Ordering::Relaxed) > asked,
+                outcome == RefreshOutcome::Failed
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unusable_refresh_ahead_keeps_a_rotated_refresh_token() {
+    let replies: [fn() -> MockReply; 4] = [
+        || MockReply::json(200, json!({"refresh_token":"rotated-refresh"})),
+        || {
+            MockReply::json(
+                200,
+                json!({"access_token":null,"refresh_token":"rotated-refresh"}),
+            )
+        },
+        || {
+            MockReply::json(
+                200,
+                json!({"access_token":" ","refresh_token":"rotated-refresh"}),
+            )
+        },
+        || {
+            MockReply::json(
+                200,
+                json!({"access_token":"dead-access","expires_in":0,"refresh_token":"rotated-refresh"}),
+            )
+        },
+    ];
+    for reply in replies {
+        let store = store(true, 1_560);
+        let old = store.load_grant().unwrap().unwrap();
+        let (client, probes) = refreshing(store.clone(), ACCESS, reply).await;
+        assert!(client.refresh_ahead(MARGIN).await.is_err());
+        client.refresh_ahead(MARGIN).await.unwrap();
+        client.account_numbers().await.unwrap();
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        let kept = store.load_grant().unwrap().unwrap();
+        assert!(kept.refresh_token_issued > old.refresh_token_issued);
+        let kept = kept.token_dictionary;
+        assert_eq!(kept.access_token.expose(), ACCESS);
+        assert_eq!(kept.refresh_token.unwrap().expose(), "rotated-refresh");
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_ahead_that_buys_no_time_waits_without_holding_a_request() {
+    // The same token again, and another one that expires sooner, each with
+    // the token a request ends up sending once it has refreshed for itself.
+    let replies: [(Reply, &str); 2] = [
+        (
+            || {
+                MockReply::json(
+                    200,
+                    json!({"access_token":ACCESS,"expires_in":1800,"refresh_token":"rotated-refresh"}),
+                )
+            },
+            ACCESS,
+        ),
+        (
+            || {
+                MockReply::json(
+                    200,
+                    json!({"access_token":"short-access","expires_in":30,"refresh_token":"rotated-refresh"}),
+                )
+            },
+            "short-access",
+        ),
+    ];
+    for (reply, taken) in replies {
+        // Four minutes left, then fifty seconds: within a request's own margin.
+        for (access_age, bearer, requests) in [(1_560, ACCESS, 1), (1_750, taken, 2)] {
+            let store = store(true, access_age);
+            let old = store.load_grant().unwrap().unwrap();
+            let (client, probes) = refreshing(store.clone(), bearer, reply).await;
+            for _ in 0..2 {
+                client.refresh_ahead(MARGIN).await.unwrap();
+            }
+            assert_eq!(probes.load(Ordering::Relaxed), 1);
+            let kept = store.load_grant().unwrap().unwrap();
+            assert_eq!(kept.access_token_issued, old.access_token_issued);
+            assert!(kept.refresh_token_issued > old.refresh_token_issued);
+            assert_eq!(kept.refresh_probe_after, None);
+            let kept = kept.token_dictionary;
+            assert_eq!(kept.access_token.expose(), ACCESS);
+            assert_eq!(kept.refresh_token.unwrap().expose(), "rotated-refresh");
+            client.account_numbers().await.unwrap();
+            assert_eq!(probes.load(Ordering::Relaxed), requests);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_still_fails_on_a_reply_without_an_access_token() {
+    let store = store(true, 1_800);
+    let (client, _) = refreshing(store.clone(), ACCESS, || {
+        MockReply::json(200, json!({"refresh_token":"rotated-refresh"}))
+    })
+    .await;
+    assert!(matches!(
+        client.account_numbers().await,
+        Err(Error::Malformed(_))
+    ));
+    let status = client.auth_status().await.unwrap();
+    assert_eq!(status.last_refresh.unwrap().outcome, RefreshOutcome::Failed);
+    let grant = store.load_grant().unwrap().unwrap().token_dictionary;
+    assert_eq!(grant.refresh_token.unwrap().expose(), REFRESH);
+}
+
+#[tokio::test]
+async fn invalid_grant_ahead_of_need_ends_the_sign_in() {
+    let store = store(true, 1_560);
+    let (client, _) = refreshing(store.clone(), ACCESS, || {
+        MockReply::json(400, json!({"error":"invalid_grant"}))
+    })
+    .await;
+    assert!(matches!(
+        client.refresh_ahead(MARGIN).await,
+        Err(Error::AuthorizationRequired)
+    ));
+    assert!(matches!(
+        client.account_numbers().await,
+        Err(Error::AuthorizationRequired)
+    ));
+    let grant = store.load_grant().unwrap().unwrap().token_dictionary;
+    assert!(grant.access_token.is_blank() && grant.refresh_token.is_none());
+}
+
 #[tokio::test]
 async fn chain_retry_after_and_mutation_budget_are_independent() {
     let calls = Arc::new(AtomicUsize::new(0));

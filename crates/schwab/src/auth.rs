@@ -1,8 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, PoisonError},
+    time::Duration,
+};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::{Response, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use tokio::{
     sync::Mutex,
     time::{Instant, sleep, timeout},
@@ -14,6 +17,11 @@ use crate::{AppCredentials, Error, GrantLock, Secret, TokenDictionary, TokenGran
 
 pub(crate) const ERROR_LIMIT: usize = 16 * 1024;
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const NO_ACCESS: Error = Error::Malformed("missing access token");
+/// An access token this close to expiry is refreshed before it is used.
+const ON_DEMAND_MARGIN: TimeDelta = TimeDelta::seconds(61);
+/// How long to leave Schwab alone after a refresh that gained nothing.
+const THROTTLE: TimeDelta = TimeDelta::minutes(5);
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +124,23 @@ pub(crate) struct Auth {
     base: Url,
     http: reqwest::Client,
     state: Mutex<State>,
+    /// Set while a refresh ahead of need holds `state`, so that callers with a
+    /// working token need not wait for Schwab.
+    early: std::sync::Mutex<Option<Early>>,
+}
+
+/// What `state` said when the refresh ahead began.
+#[derive(Clone, Copy)]
+struct Early {
+    last_refresh: Option<LastRefresh>,
+}
+
+struct EarlyGuard<'a>(&'a std::sync::Mutex<Option<Early>>);
+
+impl Drop for EarlyGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 #[derive(Default)]
@@ -124,6 +149,9 @@ struct State {
     failed_access: Option<Secret>,
     pending_save: Option<PendingSave>,
     last_refresh: Option<LastRefresh>,
+    /// No refresh ahead before this, after one that bought no time. Requests
+    /// refresh as usual.
+    ahead_not_before: Option<DateTime<Utc>>,
 }
 
 struct PendingSave {
@@ -133,12 +161,18 @@ struct PendingSave {
 
 #[derive(Deserialize)]
 struct TokenResponse {
+    /// Blank when the reply has none, so that the rest of it is still read.
+    #[serde(default, deserialize_with = "blank_if_null")]
     access_token: Secret,
     refresh_token: Option<Secret>,
     id_token: Option<Secret>,
     token_type: Option<String>,
     expires_in: Option<i64>,
     scope: Option<String>,
+}
+
+fn blank_if_null<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Secret, D::Error> {
+    Ok(Option::<Secret>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl Auth {
@@ -148,20 +182,38 @@ impl Auth {
             base,
             http,
             state: Mutex::new(State::default()),
+            early: Default::default(),
         }
     }
 
+    fn early(&self) -> Option<Early> {
+        *self.early.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn announce(&self, last_refresh: Option<LastRefresh>) -> EarlyGuard<'_> {
+        *self.early.lock().unwrap_or_else(PoisonError::into_inner) = Some(Early { last_refresh });
+        EarlyGuard(&self.early)
+    }
+
     pub(crate) async fn status(&self) -> Result<AuthStatus, Error> {
-        let state = self.state.lock().await;
+        let state = match self.early() {
+            Some(early) => Err(early),
+            None => Ok(self.state.lock().await),
+        };
+        // A refresh ahead only begins with access that nothing has rejected.
+        let (failed_access, last_refresh) = match &state {
+            Ok(state) => (state.failed_access.as_ref(), state.last_refresh),
+            Err(early) => (None, early.last_refresh),
+        };
         let grant = self.store.load_grant()?;
         let app_credentials_present = self.store.load_app()?.is_some();
         let now = Utc::now();
         let access_expires_at = grant.as_ref().and_then(access_expiry);
         let refresh_expires_at = grant.as_ref().and_then(refresh_expiry);
         let access_usable = access_expires_at.is_some_and(|expiry| expiry > now)
-            && grant.as_ref().is_some_and(|grant| {
-                state.failed_access.as_ref() != Some(&grant.token_dictionary.access_token)
-            });
+            && grant
+                .as_ref()
+                .is_some_and(|grant| failed_access != Some(&grant.token_dictionary.access_token));
         let refresh_available =
             app_credentials_present && refresh_expires_at.is_some_and(|expiry| expiry > now);
         Ok(AuthStatus {
@@ -174,7 +226,7 @@ impl Auth {
             refresh_available,
             app_credentials_present,
             authorization_required: !access_usable && !refresh_available,
-            last_refresh: state.last_refresh,
+            last_refresh,
         })
     }
 
@@ -232,28 +284,50 @@ impl Auth {
                 ],
             )
             .await?;
+        if response.access_token.is_blank() {
+            return Err(NO_ACCESS);
+        }
         let grant = make_grant(response, None);
         self.persist(&mut state, grant, previous)?;
         Ok(())
     }
 
     pub(crate) async fn access(&self, rejected: Option<&str>) -> Result<Secret, Error> {
-        self.token(rejected, None).await
+        self.token(rejected, None, None).await
+    }
+
+    /// Refreshes once the access token is within `margin` of expiry. Unless
+    /// Schwab revokes the grant, failing to costs nothing while that token works.
+    pub(crate) async fn refresh_ahead(&self, margin: Duration) -> Result<(), Error> {
+        let margin = TimeDelta::from_std(margin).unwrap_or(TimeDelta::MAX);
+        self.token(None, None, Some(margin)).await.map(drop)
     }
 
     /// Refreshes with `app` now, however fresh the access token is, to learn
     /// whether Schwab accepts these credentials.
     pub(crate) async fn renew(&self, app: &AppCredentials) -> Result<(), Error> {
-        self.token(None, Some(app)).await.map(drop)
+        self.token(None, Some(app), None).await.map(drop)
     }
 
-    /// An access token, refreshed when it must be, or when `trial` credentials
-    /// are to be proven.
+    /// An access token, refreshed when it must be, when `trial` credentials
+    /// are to be proven, or when it expires within `ahead`.
     async fn token(
         &self,
         rejected: Option<&str>,
         trial: Option<&AppCredentials>,
+        ahead: Option<TimeDelta>,
     ) -> Result<Secret, Error> {
+        if rejected.is_none()
+            && trial.is_none()
+            && ahead.is_none()
+            && self.early().is_some()
+            && !self.store.revoked()
+            && let Some(grant) = self.store.load_grant()?
+            && usable(&grant, &State::default(), None, ON_DEMAND_MARGIN)
+        {
+            return Ok(grant.token_dictionary.access_token);
+        }
+        let margin = ahead.unwrap_or(ON_DEMAND_MARGIN);
         let mut state = self.state.lock().await;
         if self.store.revoked() {
             *state = State::default();
@@ -270,7 +344,7 @@ impl Auth {
         if trial.is_none()
             && state.pending_save.is_none()
             && let Some(grant) = &state.cached
-            && usable(grant, &state, rejected, 61)
+            && usable(grant, &state, rejected, margin)
         {
             return Ok(grant.token_dictionary.access_token.clone());
         }
@@ -287,7 +361,7 @@ impl Auth {
             state.cached = stored;
         }
         let grant = state.cached.clone().ok_or(Error::AuthorizationRequired)?;
-        if trial.is_none() && usable(&grant, &state, rejected, 61) {
+        if trial.is_none() && usable(&grant, &state, rejected, margin) {
             return Ok(grant.token_dictionary.access_token);
         }
         let app = match trial {
@@ -298,7 +372,7 @@ impl Auth {
         let refresh =
             refresh.filter(|_| refresh_expiry(&grant).is_some_and(|expiry| expiry > Utc::now()));
         let (Some(app), Some(refresh)) = (app, refresh) else {
-            if trial.is_none() && usable(&grant, &state, rejected, 0) {
+            if trial.is_none() && usable(&grant, &state, rejected, TimeDelta::zero()) {
                 return Ok(grant.token_dictionary.access_token);
             }
             return Err(Error::AuthorizationRequired);
@@ -308,30 +382,70 @@ impl Auth {
                 .refresh_probe_after
                 .is_some_and(|until| until > Utc::now())
         {
+            // A refused refresh ahead is throttled while its access still works.
+            if usable(&grant, &state, rejected, TimeDelta::zero()) {
+                return Ok(grant.token_dictionary.access_token);
+            }
             return Err(Error::RefreshRejected);
         }
-        let response = match self.refresh(&app, refresh.expose()).await {
+        if ahead.is_some()
+            && state
+                .ahead_not_before
+                .is_some_and(|until| until > Utc::now())
+            && usable(&grant, &state, rejected, TimeDelta::zero())
+        {
+            return Ok(grant.token_dictionary.access_token);
+        }
+        // A refresh ahead of need must not cost access that still works.
+        let keeps = ahead.is_some() && usable(&grant, &state, rejected, TimeDelta::zero());
+        let _early = keeps.then(|| self.announce(state.last_refresh));
+        // On demand, a reply without an access token is no answer. Ahead of need
+        // it is a refusal, and the refresh token it may carry is kept.
+        let response = self
+            .refresh(&app, refresh.expose())
+            .await
+            .and_then(|response| {
+                if ahead.is_none() && response.access_token.is_blank() {
+                    return Err(NO_ACCESS);
+                }
+                Ok(response)
+            });
+        let response = match response {
             // Refused trial credentials must not cost access that still works.
-            Err(error) if trial.is_some() && usable(&grant, &state, rejected, 0) => {
+            Err(error)
+                if trial.is_some() && usable(&grant, &state, rejected, TimeDelta::zero()) =>
+            {
                 return Err(error);
             }
             response => response,
         };
-        match response {
-            Ok(response) => {
-                let mut renewed = make_grant(response, Some(&grant));
-                if access_expiry(&renewed).is_none_or(|expiry| expiry <= Utc::now())
-                    || rejected == Some(renewed.token_dictionary.access_token.expose())
-                {
-                    record(&mut state, RefreshOutcome::Rejected);
-                    renewed.refresh_probe_after = Some(Utc::now() + TimeDelta::minutes(5));
-                    self.persist(&mut state, renewed.clone(), Some(grant))?;
-                    state.failed_access = Some(renewed.token_dictionary.access_token);
-                    return Err(Error::RefreshRejected);
-                }
+        let blank = |renewed: &TokenGrant| renewed.token_dictionary.access_token.is_blank();
+        let works = |renewed: &TokenGrant| {
+            !blank(renewed)
+                && access_expiry(renewed).is_some_and(|expiry| expiry > Utc::now())
+                && rejected != Some(renewed.token_dictionary.access_token.expose())
+        };
+        match response.map(|response| make_grant(response, Some(&grant))) {
+            Ok(renewed) if works(&renewed) => {
                 record(&mut state, RefreshOutcome::Succeeded);
+                // Ahead of need, a reply that buys no time replaces no access.
+                let unmoved = keeps && access_expiry(&renewed) <= access_expiry(&grant);
+                let saved = if unmoved {
+                    with_refresh_of(&grant, &renewed)
+                } else {
+                    renewed
+                };
+                let access = saved.token_dictionary.access_token.clone();
+                self.persist(&mut state, saved, Some(grant))?;
+                state.ahead_not_before = unmoved.then(|| Utc::now() + THROTTLE);
+                Ok(access)
+            }
+            Ok(mut renewed) if !keeps && !blank(&renewed) => {
+                record(&mut state, RefreshOutcome::Rejected);
+                renewed.refresh_probe_after = Some(Utc::now() + THROTTLE);
                 self.persist(&mut state, renewed.clone(), Some(grant))?;
-                Ok(renewed.token_dictionary.access_token)
+                state.failed_access = Some(renewed.token_dictionary.access_token);
+                Err(Error::RefreshRejected)
             }
             Err(Error::AuthorizationRequired) => {
                 record(&mut state, RefreshOutcome::AuthorizationRequired);
@@ -341,19 +455,33 @@ impl Auth {
                 self.persist(&mut state, invalid, Some(grant))?;
                 Err(Error::AuthorizationRequired)
             }
-            Err(Error::RefreshRejected) => {
-                record(&mut state, RefreshOutcome::Rejected);
-                let mut throttled = grant.clone();
-                throttled.refresh_probe_after = Some(Utc::now() + TimeDelta::minutes(5));
-                self.persist(&mut state, throttled, Some(grant.clone()))?;
-                state.failed_access = Some(grant.token_dictionary.access_token);
-                Err(Error::RefreshRejected)
-            }
-            Err(error) => {
+            // No usable answer. Ahead of need, one that could not be read is a
+            // refusal instead.
+            Err(error)
+                if !matches!(error, Error::RefreshRejected)
+                    && !(ahead.is_some() && matches!(error, Error::Malformed(_))) =>
+            {
                 record(&mut state, RefreshOutcome::Failed);
-                state.failed_access = Some(grant.token_dictionary.access_token);
-                state.cached = None;
+                if !keeps {
+                    state.failed_access = Some(grant.token_dictionary.access_token);
+                    state.cached = None;
+                }
                 Err(error)
+            }
+            // A refusal, or ahead of need an answer without a working token.
+            answer => {
+                record(&mut state, RefreshOutcome::Rejected);
+                // Schwab may have rotated the refresh token all the same.
+                let mut throttled = match answer {
+                    Ok(renewed) => with_refresh_of(&grant, &renewed),
+                    Err(_) => grant.clone(),
+                };
+                throttled.refresh_probe_after = Some(Utc::now() + THROTTLE);
+                self.persist(&mut state, throttled, Some(grant.clone()))?;
+                if !keeps {
+                    state.failed_access = Some(grant.token_dictionary.access_token);
+                }
+                Err(Error::RefreshRejected)
             }
         }
     }
@@ -447,12 +575,8 @@ impl Auth {
             let status = response.status();
             if status.is_success() {
                 let body = Zeroizing::new(bounded_body(&mut response, 1024 * 1024).await?);
-                let token: TokenResponse = serde_json::from_slice(&body)
-                    .map_err(|_| Error::Malformed("token response"))?;
-                if token.access_token.is_blank() {
-                    return Err(Error::Malformed("missing access token"));
-                }
-                return Ok(token);
+                return serde_json::from_slice(&body)
+                    .map_err(|_| Error::Malformed("token response"));
             }
             let retry_after = retry_after(&response);
             if status.is_client_error()
@@ -502,13 +626,12 @@ fn record(state: &mut State, outcome: RefreshOutcome) {
     });
 }
 
-fn usable(grant: &TokenGrant, state: &State, rejected: Option<&str>, margin: i64) -> bool {
+fn usable(grant: &TokenGrant, state: &State, rejected: Option<&str>, margin: TimeDelta) -> bool {
     let access = &grant.token_dictionary.access_token;
     !access.expose().is_empty()
         && Some(access.expose()) != rejected
         && Some(access) != state.failed_access.as_ref()
-        && access_expiry(grant)
-            .is_some_and(|expiry| expiry >= Utc::now() + TimeDelta::seconds(margin))
+        && access_expiry(grant).is_some_and(|expiry| expiry - Utc::now() >= margin)
 }
 
 fn same_grant(left: Option<&TokenGrant>, right: Option<&TokenGrant>) -> bool {
@@ -522,6 +645,14 @@ fn same_grant(left: Option<&TokenGrant>, right: Option<&TokenGrant>) -> bool {
         (None, None) => true,
         _ => false,
     }
+}
+
+/// `grant` with the refresh token that `renewed` carries.
+fn with_refresh_of(grant: &TokenGrant, renewed: &TokenGrant) -> TokenGrant {
+    let mut kept = grant.clone();
+    kept.token_dictionary.refresh_token = renewed.token_dictionary.refresh_token.clone();
+    kept.refresh_token_issued = renewed.refresh_token_issued;
+    kept
 }
 
 fn access_expiry(grant: &TokenGrant) -> Option<DateTime<Utc>> {

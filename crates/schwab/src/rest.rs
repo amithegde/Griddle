@@ -141,6 +141,12 @@ impl SchwabClient {
         self.0.auth.renew(app).await
     }
 
+    /// Refreshes once the access token is within `margin` of expiry, so that no
+    /// request has to wait for it. Success and doing nothing are both `Ok`.
+    pub async fn refresh_ahead(&self, margin: Duration) -> Result<(), Error> {
+        self.0.auth.refresh_ahead(margin).await
+    }
+
     pub fn begin_authorization(&self, registered_callback: &str) -> Result<Authorization, Error> {
         self.0.auth.begin(registered_callback)
     }

@@ -52,7 +52,9 @@ is stale.
   dates on the ET calendar. Storage, the HTTP contract, and CLI JSON use UTC
   epoch milliseconds.
 - Keep SQLite under `%LOCALAPPDATA%\Griddle\`. Persist previews, order intents,
-  broker links, fills, order history, and strategy groups locally.
+  broker links, fills, order history, strategy groups, and the user's settings
+  locally. `user_version` numbers the schema; the host migrates an earlier one
+  at startup and refuses a later one.
 - Keep stored app credentials under `%LOCALAPPDATA%\Griddle\secrets\` encrypted
   with `CryptProtectData` in current-user scope with no optional entropy. Keep
   plaintext secrets and authorization headers out of repository files and
@@ -78,6 +80,14 @@ is stale.
   accepts them.
 - Removing the token only makes Griddle forget it. Griddle calls no Schwab
   revocation endpoint.
+- A request refreshes an access token about to expire. With the stored setting
+  `autoRefresh`, set through `POST /v1/token/auto-refresh` and off by default,
+  a job also refreshes it from five minutes before expiry.
+- While the access token works, a refresh ahead that fails or is refused
+  records its outcome and keeps it, and requests and status do not wait for
+  Schwab's answer. `invalid_grant` ends the sign-in either way.
+- A refresh ahead that brings no later expiry keeps the access token it had and
+  is not tried again for five minutes; requests refresh as usual.
 
 ### Sign-in
 
@@ -101,6 +111,17 @@ is stale.
   saving what it was given.
 - A new token, a removed token, or a newer attempt cancels the pending one. An
   exchange already in flight installs nothing.
+
+## Background jobs
+
+The host runs scheduled work at fixed intervals, each job on its own task and
+first at startup. A job's runs never overlap, a late run delays the next, a
+panicking run does not end the schedule, and jobs stop when the host does.
+
+| Job | Every | Work |
+| --- | --- | --- |
+| Order tracking | 15 s | Reconcile unknown sends and read open orders. |
+| Token refresh | 30 s | [Refresh ahead](#schwab-token) when turned on. |
 
 ## Order submission
 

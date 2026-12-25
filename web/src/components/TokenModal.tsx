@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { DEFAULT_CALLBACK_URL, type AppCredentialsSource, type TokenStatus } from "../api.gen";
 import type { Desk } from "../desk";
 import { duration, time, title, UNKNOWN } from "../format";
-import { renewable, renewalUnanswered, tokenSummary } from "./Header";
+import { hasApp, renewable, renewalFailed, tokenSummary } from "./Header";
 
 /** Fields are masked by style; a browser without it gets password inputs. */
 const masks =
@@ -137,7 +137,6 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
             Close
           </button>
         </div>
-        <Status token={status} now={now} />
         {status && signInLeft !== null && (
           <p className="warnings">
             {status.accessExpiresAt !== null && status.accessExpiresAt > now
@@ -145,7 +144,7 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
               : "The access token expired."}{" "}
             The sign-in lasts {duration(signInLeft)} more, until{" "}
             {time(status.refreshExpiresAt)}.{" "}
-            {status.appCredentials === "entered" || status.appCredentials === "saved"
+            {hasApp(status)
               ? "Schwab refused to renew it: check the app key and secret, then Renew."
               : "Add the app key and secret below and Renew."}
           </p>
@@ -160,138 +159,172 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
             {desk.token.signInError}
           </p>
         )}
-        <form onSubmit={signIn} autoComplete="off">
-          <label>
-            App key
-            <input ref={appKey} {...hidden} />
-          </label>
-          <label>
-            App secret
-            <input ref={appSecret} {...hidden} />
-          </label>
-          <label className="check">
-            <input ref={remember} type="checkbox" />
-            Remember on this computer (encrypted)
-          </label>
-          {desk.token?.appCredentials === "unreadable" && (
-            <p className="warn small">
-              The saved app credentials cannot be read. Enter them again, or forget them.
-            </p>
-          )}
-          {status?.appCredentials === "entered" && signInLeft === null ? (
-            <p className="pos small">
-              The app key and secret are held in the host's memory. Connect with Schwab reuses them
-              when these are empty.
-            </p>
-          ) : (
-            status?.appCredentials === "saved" &&
-            signInLeft === null && (
-              <p className="muted small">Saved credentials are used when these are empty.</p>
-            )
-          )}
-          {saved && (
-            <>
-              <button
-                type="button"
-                className="button"
-                disabled={busy}
-                onClick={() => void run(() => desk.forgetCredentials())}
-              >
-                Forget saved credentials
-              </button>
-            </>
-          )}
-          {signInLeft !== null && (
-            <button type="button" className="button" disabled={busy} onClick={renew}>
-              Renew
-            </button>
-          )}
-          <label>
-            Callback URL
-            <input
-              ref={callback}
-              className="input"
-              autoComplete="off"
-              spellCheck={false}
-              defaultValue={window.localStorage.getItem(CALLBACK_KEY) ?? DEFAULT_CALLBACK_URL}
-            />
-          </label>
-          <p className="muted small">
-            Register exactly this on your Schwab app. Your browser will warn about the certificate
-            of the page Schwab returns to, which Griddle made itself: continue to it.
-          </p>
-          <button className="button primary" disabled={busy} autoFocus>
-            Connect with Schwab
-          </button>
-        </form>
-        {pending && (
-          <form onSubmit={finish} autoComplete="off">
-            <p role="status">Waiting for Schwab. Finish signing in on its page.</p>
-            {desk.signInPage && (
-              <p className="small">
-                No sign-in window?{" "}
-                <a href={desk.signInPage} target="_blank" rel="noopener noreferrer">
-                  Open Schwab's sign-in page
-                </a>
-              </p>
-            )}
-            <label>
-              If that page cannot connect, paste its address
-              <input ref={redirect} {...hidden} />
-            </label>
-            <button className="button" disabled={busy}>
-              Finish sign-in
-            </button>
-          </form>
-        )}
-        <form onSubmit={connect} autoComplete="off">
-          <label>
-            Or paste token JSON
-            <textarea
-              ref={token}
-              className="input secret"
-              rows={3}
-              autoComplete="off"
-              autoCorrect="off"
-              spellCheck={false}
-            />
-          </label>
-          {!masks && <p className="warn small">This browser shows the pasted token as text.</p>}
-          <p className="muted small">
-            The token stays in the host's memory and is lost when the host stops. Without an app key
-            and secret it cannot be refreshed.
-          </p>
-          <button className="button" disabled={busy}>
-            Connect token
-          </button>
-        </form>
-        {desk.token?.connected &&
-          (confirming ? (
-            <div className="warnings">
-              <p>
-                Griddle will forget the token. Schwab is not told and accepts it until it expires.
-              </p>
-              <div className="actions">
-                <button className="button" autoFocus onClick={() => setConfirming(false)}>
-                  Back
+        <div className="account-columns">
+          <section>
+            <Status token={status} now={now} />
+            {desk.token?.connected &&
+              (confirming ? (
+                <div className="warnings">
+                  <p>
+                    Griddle will forget the token. Schwab is not told and accepts it until it expires.
+                  </p>
+                  <div className="actions">
+                    <button className="button" autoFocus onClick={() => setConfirming(false)}>
+                      Back
+                    </button>
+                    <button
+                      className="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setConfirming(false);
+                        void run(() => desk.invalidateToken());
+                      }}
+                    >
+                      Forget token
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button className="button" disabled={busy} onClick={() => setConfirming(true)}>
+                  Invalidate token…
                 </button>
-                <button
-                  className="button"
-                  disabled={busy}
-                  onClick={() => {
-                    setConfirming(false);
-                    void run(() => desk.invalidateToken());
+              ))}
+          </section>
+          <section>
+            <form onSubmit={signIn} autoComplete="off">
+              <label>
+                App key
+                <input ref={appKey} {...hidden} />
+              </label>
+              <label>
+                App secret
+                <input ref={appSecret} {...hidden} />
+              </label>
+              <label className="check">
+                <input ref={remember} type="checkbox" />
+                Remember on this computer (encrypted)
+              </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={desk.token?.autoRefresh === true}
+                  disabled={busy || !status}
+                  onChange={(event) => {
+                    const enabled = event.target.checked;
+                    void run(() => desk.setAutoRefresh(enabled));
                   }}
-                >
-                  Forget token
-                </button>
-              </div>
-            </div>
-          ) : (
-            <button className="button" disabled={busy} onClick={() => setConfirming(true)}>
-              Invalidate token…
-            </button>
-          ))}
+                />
+                Refresh the access token automatically
+              </label>
+              {/* Unreadable credentials have their own warning, with the same remedy. */}
+              {status?.autoRefresh &&
+                status.connected &&
+                !status.refreshAvailable &&
+                status.appCredentials !== "unreadable" && (
+                  <p className="warn small">
+                    {hasApp(status)
+                      ? "Automatic refresh needs a sign-in that has not ended: connect with Schwab again."
+                      : "Automatic refresh needs the app key and secret: connect again with them."}
+                  </p>
+                )}
+              {desk.token?.appCredentials === "unreadable" && (
+                <p className="warn small">
+                  The saved app credentials cannot be read. Enter them again, or forget them.
+                </p>
+              )}
+              {status?.appCredentials === "entered" && signInLeft === null ? (
+                <p className="pos small">
+                  The app key and secret are held in the host's memory. Connect with Schwab reuses them
+                  when these are empty.
+                </p>
+              ) : (
+                status?.appCredentials === "saved" &&
+                signInLeft === null && (
+                  <p className="muted small">Saved credentials are used when these are empty.</p>
+                )
+              )}
+              {(saved || signInLeft !== null) && (
+                <div className="actions account-row">
+                  {saved && (
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={busy}
+                      onClick={() => void run(() => desk.forgetCredentials())}
+                    >
+                      Forget saved credentials
+                    </button>
+                  )}
+                  {signInLeft !== null && (
+                    <button type="button" className="button" disabled={busy} onClick={renew}>
+                      Renew
+                    </button>
+                  )}
+                </div>
+              )}
+              <label>
+                Callback URL
+                <input
+                  ref={callback}
+                  className="input"
+                  autoComplete="off"
+                  spellCheck={false}
+                  defaultValue={window.localStorage.getItem(CALLBACK_KEY) ?? DEFAULT_CALLBACK_URL}
+                />
+              </label>
+              <p className="muted small">
+                Register exactly this on your Schwab app. Your browser will warn about the certificate
+                of the page Schwab returns to, which Griddle made itself: continue to it.
+              </p>
+              <button className="button primary" disabled={busy} autoFocus>
+                Connect with Schwab
+              </button>
+            </form>
+            {pending && (
+              <form onSubmit={finish} autoComplete="off">
+                <p role="status">Waiting for Schwab. Finish signing in on its page.</p>
+                {desk.signInPage && (
+                  <p className="small">
+                    No sign-in window?{" "}
+                    <a href={desk.signInPage} target="_blank" rel="noopener noreferrer">
+                      Open Schwab's sign-in page
+                    </a>
+                  </p>
+                )}
+                <label htmlFor="redirect-address">If that page cannot connect, paste its address</label>
+                <div className="actions account-row">
+                  <input id="redirect-address" ref={redirect} {...hidden} />
+                  <button className="button" disabled={busy}>
+                    Finish sign-in
+                  </button>
+                </div>
+              </form>
+            )}
+          </section>
+          <section>
+            <form onSubmit={connect} autoComplete="off">
+              <label>
+                Or paste token JSON
+                <textarea
+                  ref={token}
+                  className="input secret"
+                  rows={3}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                />
+              </label>
+              {!masks && <p className="warn small">This browser shows the pasted token as text.</p>}
+              <p className="muted small">
+                The token stays in the host's memory and is lost when the host stops. Without an app key
+                and secret it cannot be refreshed.
+              </p>
+              <button className="button" disabled={busy}>
+                Connect token
+              </button>
+            </form>
+          </section>
+        </div>
       </div>
     </div>
   );
@@ -304,12 +337,12 @@ function Status({ token, now }: { token: TokenStatus | null; now: number }) {
   // Green while it works, red when it does not, yellow while that is unknown. An
   // access token past its expiry is neither while the host can still renew it.
   const down = !token?.validUntil || token.validUntil <= now;
-  const unanswered = connected && renewalUnanswered(token);
+  const failed = connected && renewalFailed(token);
   const access = !connected
     ? ""
     : down
       ? "neg"
-      : unanswered
+      : failed
         ? "warn"
         : (token.accessExpiresAt ?? 0) > now
           ? "pos"
@@ -330,9 +363,9 @@ function Status({ token, now }: { token: TokenStatus | null; now: number }) {
       !connected
         ? UNKNOWN
         : token.refreshAvailable
-          ? `Yes, with ${sources[token.appCredentials]}`
+          ? `${token.autoRefresh ? "5 minutes before expiry" : "Only when a request needs it"}, with ${sources[token.appCredentials]}`
           : "No. Validity ends at access expiry.",
-      !connected ? "" : !token.refreshAvailable || down ? "neg" : unanswered ? "warn" : "pos",
+      !connected ? "" : !token.refreshAvailable || down ? "neg" : failed ? "warn" : "pos",
     ],
     [
       "Last refresh",

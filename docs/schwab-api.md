@@ -31,7 +31,8 @@ untrusted input and keep authentication material and account data out of logs.
   `idToken` and `expiresIn`. Keep it in
   [host memory](architecture.md#schwab-token), including refreshed tokens.
 - Default access lifetime is 1,800 seconds. Refresh with less than 61 seconds
-  left. A refresh grant lasts seven days and a new authorization renews it.
+  left, or [ahead](architecture.md#schwab-token) when the user turns that on. A
+  refresh grant lasts seven days and a new authorization renews it.
   Do not advance issuance on a refresh that returns the same token. Treat an
   invalid issuance time as expired and distinguish store failure from absence.
 - Refresh needs the app key and secret: those entered by the user, else the
@@ -46,7 +47,9 @@ untrusted input and keep authentication material and account data out of logs.
   for 429 or 5xx. For other 4xx, match `invalid_grant` case-insensitively in
   the whole bounded response, including nested descriptions. Require new
   authorization on that match and stop using that grant. Other 4xx preserve
-  the grant and throttle subsequent probes to one per five minutes.
+  the grant and throttle subsequent probes to one per five minutes. A refresh
+  ahead keeps a working access token through any failure but `invalid_grant`,
+  counts an unusable 2xx as such a refusal, and keeps a rotated refresh token.
 
 ## REST
 

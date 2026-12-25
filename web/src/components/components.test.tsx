@@ -32,6 +32,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   window.localStorage.clear();
+  window.history.replaceState(null, "", "/");
 });
 
 function render(node: ReactNode): HTMLElement {
@@ -62,7 +63,7 @@ const TOKEN = '{"tokenDictionary":{"accessToken":"fake-access-value"}}';
 
 function field(host: HTMLElement, label: string): HTMLInputElement {
   const found = [...host.querySelectorAll("label")].find((l) => l.textContent?.startsWith(label));
-  const input = found?.querySelector<HTMLInputElement>("input, textarea");
+  const input = found?.control as HTMLInputElement | null | undefined;
   if (!input) throw new Error(`No field ${label}`);
   return input;
 }
@@ -236,6 +237,23 @@ describe("sign in with Schwab", () => {
     const tones = [...host.querySelectorAll(".token-status dd")].map((dd) => dd.className);
     expect(tones).toEqual(["warn", "", "warn", "", "pos", "warn", "neg"]);
     expect(tokenSummary(unanswered, NOW)[1]).toBe("warn");
+  });
+
+  it("warns once a refresh ahead is refused while access still works", () => {
+    const { desk } = workspace();
+    const refused = tokenStatus({
+      validUntil: NOW + 604_800_000,
+      warnAt: NOW + 518_400_000,
+      refreshAvailable: true,
+      appCredentials: "entered",
+      autoRefresh: true,
+      lastRefresh: { at: NOW, outcome: "rejected" },
+    });
+    desk.applyToken(refused);
+    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const tones = [...host.querySelectorAll(".token-status dd")].map((dd) => dd.className);
+    expect(tones).toEqual(["warn", "", "warn", "", "pos", "warn", "neg"]);
+    expect(tokenSummary(refused, NOW)).toEqual(["Sign-in 7d 0h", "warn"]);
   });
 
   it("forgets saved credentials", async () => {
@@ -582,7 +600,7 @@ describe("the feed badge", () => {
   it("tells the quote time, or why there are no quotes, in its tooltip", async () => {
     const { api, desk } = await ready();
     const host = render(<App desk={desk} />);
-    const badge = () => host.querySelector<HTMLElement>(".header .badge")!;
+    const badge = () => host.querySelector<HTMLElement>(".symbol-bar .badge")!;
     expect(badge().title).toBe("Quotes Wed Jul 01 11:00 ET");
     api.on("GET", routes.HEALTH, () => {
       throw new HostError("The host stopped.", 0, null);
@@ -611,6 +629,212 @@ describe("the sent order", () => {
     await click(host, "Confirm");
     expect(api.sent("POST", routes.CANCEL_ORDER)).toEqual([{ orderId: "order-1" }]);
     expect(button(host, "Cancel requested").disabled).toBe(true);
+  });
+});
+
+const key = (name: string) =>
+  act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: name, cancelable: true })));
+
+async function visit(hash: string) {
+  await act(async () => {
+    window.location.hash = hash;
+    await flush();
+  });
+}
+
+describe("pages", () => {
+  const nav = (host: HTMLElement) => [...host.querySelectorAll<HTMLAnchorElement>(".header nav a")];
+  const current = (host: HTMLElement) =>
+    nav(host).find((link) => link.getAttribute("aria-current") === "page")?.textContent;
+
+  it("opens the builder by default and the page the fragment names", async () => {
+    window.history.replaceState(null, "", "/#/analytics");
+    const { desk } = await ready();
+    const host = render(<App desk={desk} />);
+    expect(nav(host).map((link) => [link.textContent, link.getAttribute("href")])).toEqual([
+      ["Positions", "#/positions"],
+      ["Builder", "#/builder"],
+      ["Analytics", "#/analytics"],
+    ]);
+    expect(current(host)).toBe("Analytics");
+    expect(host.querySelector(".placeholder")?.textContent).toBe(
+      "Not built yet: this page will analyze held positions.",
+    );
+    await visit("#/unknown");
+    expect(current(host)).toBe("Builder");
+    expect(host.querySelector(".symbol-bar")).not.toBeNull();
+    expect(host.querySelector(".placeholder")).toBeNull();
+  });
+
+  it("keeps the legs, the strike scroll and the ticket across a switch", async () => {
+    const { api, desk } = await ready();
+    const host = render(<App desk={desk} />);
+    const ticks = () => [...host.querySelectorAll<HTMLElement>(".tick")].map((t) => t.style.left);
+    act(() => {
+      host
+        .querySelector(".strike-line")!
+        .dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    const scrolled = ticks();
+    await click(host, "Review order");
+    const calls = api.calls.length;
+
+    await act(async () => {
+      nav(host)[0]!.click();
+      await flush();
+    });
+    expect(current(host)).toBe("Positions");
+    expect(host.querySelector(".placeholder")?.textContent).toBe(
+      "Not built yet: this page will list held positions.",
+    );
+    expect(host.querySelector(".builder, .symbol-bar, .side")).toBeNull();
+    expect(host.querySelector(".header .account")).not.toBeNull();
+    expect(api.calls).toHaveLength(calls);
+
+    await visit("#/builder");
+    expect(desk.legs).toHaveLength(1);
+    expect(ticks()).toEqual(scrolled);
+    expect(button(host, "Submit order")).toBeDefined();
+  });
+
+  it("leaves the builder's keys alone on another page", async () => {
+    const { desk } = await ready();
+    const host = render(<App desk={desk} />);
+    act(() => desk.selectLeg(0));
+    await click(host, "Review order");
+    await visit("#/analytics");
+    const expiry = desk.activeExpiry;
+    const stepped = vi.spyOn(desk, "stepExpiry");
+    for (const name of ["c", "Delete", "[", "]", "/", "Escape"]) key(name);
+    expect(desk.view).toBe("builder");
+    expect(desk.legs).toHaveLength(1);
+    expect(desk.selectedLeg).toBe(0);
+    expect(desk.activeExpiry).toBe(expiry);
+    expect(stepped).not.toHaveBeenCalled();
+    expect(desk.ticket.kind).toBe("review");
+
+    // Dialogs still close.
+    act(() => host.querySelector<HTMLButtonElement>(".account")!.click());
+    key("Escape");
+    expect(host.querySelector(".account-dialog")).toBeNull();
+    act(() => desk.ask({ kind: "reconciled" }));
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    key("Escape");
+    expect(desk.confirmation).toBeNull();
+
+    // And they work again on the builder.
+    await visit("#/builder");
+    key("c");
+    expect(desk.view).toBe("chain");
+  });
+
+  it("drops the strategy dialog with the builder and keeps the banner and notices", async () => {
+    const { desk } = await ready();
+    const host = render(<App desk={desk} />);
+    await click(host, " Add strategy");
+    expect(host.querySelector(".strategy-dialog")).not.toBeNull();
+    await visit("#/positions");
+    expect(host.querySelector(".strategy-dialog")).toBeNull();
+    act(() => {
+      desk.notice = "A refused action.";
+      desk.applyToken(tokenStatus({ connectionId: "none", connected: false }));
+    });
+    expect(host.querySelector(".first-run")?.textContent).toContain("Not connected to Schwab.");
+    expect(host.querySelector(".notice")?.textContent).toContain("A refused action.");
+    await visit("#/builder");
+    expect(host.querySelector(".strategy-dialog")).toBeNull();
+  });
+});
+
+describe("automatic refresh", () => {
+  const box = (host: HTMLElement) => field(host, "Refresh the access token automatically");
+  const row = (host: HTMLElement) =>
+    [...host.querySelectorAll(".token-status > div")].find(
+      (each) => each.querySelector("dt")?.textContent === "Automatic refresh",
+    )!.querySelector("dd")!.textContent;
+  const refreshable = { refreshAvailable: true, appCredentials: "saved" as const };
+
+  it("applies on the change itself and shows what the host then does", async () => {
+    const { api, desk, state } = workspace();
+    desk.applyToken(tokenStatus(refreshable));
+    api.on<{ enabled: boolean }>("POST", routes.TOKEN_AUTO_REFRESH, ({ enabled }) => {
+      return (state.token = tokenStatus({ ...refreshable, autoRefresh: enabled }));
+    });
+    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    expect(box(host).checked).toBe(false);
+    expect(row(host)).toBe("Only when a request needs it, with saved app credentials");
+    const change = () =>
+      act(async () => {
+        box(host).click();
+        await flush();
+      });
+    await change();
+    expect(api.sent("POST", routes.TOKEN_AUTO_REFRESH)).toEqual([{ enabled: true }]);
+    expect(box(host).checked).toBe(true);
+    expect(row(host)).toBe("5 minutes before expiry, with saved app credentials");
+    expect(api.sent("POST", routes.SIGN_IN)).toEqual([]);
+    await change();
+    expect(api.sent("POST", routes.TOKEN_AUTO_REFRESH)).toEqual([
+      { enabled: true },
+      { enabled: false },
+    ]);
+    expect(box(host).checked).toBe(false);
+  });
+
+  it("stays as the host has it when the change is refused", async () => {
+    const { api, desk } = workspace();
+    desk.applyToken(tokenStatus());
+    api.on("POST", routes.TOKEN_AUTO_REFRESH, () => {
+      throw new HostError("Host storage or processing failed", 500, "internal");
+    });
+    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    await act(async () => {
+      box(host).click();
+      await flush();
+    });
+    expect(box(host).checked).toBe(false);
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(
+      "Host storage or processing failed",
+    );
+  });
+
+  it("says what is missing when it is on and the token cannot be refreshed", () => {
+    const shown = (over: Parameters<typeof tokenStatus>[0]) => {
+      const { desk } = workspace();
+      desk.applyToken(tokenStatus(over));
+      return render(<TokenModal desk={desk} close={() => {}} />);
+    };
+    const unkeyed = shown({ autoRefresh: true });
+    expect(unkeyed.textContent).toContain("Automatic refresh needs the app key and secret");
+    expect(row(unkeyed)).toBe("No. Validity ends at access expiry.");
+    const over = shown({ autoRefresh: true, appCredentials: "saved" });
+    expect(over.textContent).toContain("needs a sign-in that has not ended");
+    const unread = shown({ autoRefresh: true, appCredentials: "unreadable" });
+    expect(unread.textContent).toContain("The saved app credentials cannot be read");
+    expect(unread.textContent).not.toContain("Automatic refresh needs");
+    for (const quiet of [
+      { autoRefresh: false },
+      { autoRefresh: true, ...refreshable },
+      { autoRefresh: true, connected: false, validUntil: null },
+    ]) {
+      expect(shown(quiet).textContent).not.toContain("Automatic refresh needs");
+    }
+  });
+
+  it("lays the dialog out in three columns under the warnings", () => {
+    const { desk } = workspace();
+    desk.applyToken({ ...EXPIRED, signInError: "It expired." });
+    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const columns = [...host.querySelectorAll(".account-columns > section")];
+    expect(columns).toHaveLength(3);
+    expect(columns[0]!.querySelector(".token-status")).not.toBeNull();
+    expect(columns[0]!.textContent).toContain("Invalidate token");
+    expect(columns[1]!.textContent).toContain("Refresh the access token automatically");
+    expect(columns[1]!.textContent).toContain("Connect with Schwab");
+    expect(columns[2]!.textContent).toContain("Or paste token JSON");
+    const above = [...host.querySelectorAll('.account-dialog > .warnings, [role="alert"]')];
+    expect(above).toHaveLength(2);
+    expect(above.every((each) => each.closest(".account-columns") === null)).toBe(true);
   });
 });
 

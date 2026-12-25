@@ -2,6 +2,7 @@ mod access;
 mod analysis;
 mod assets;
 mod credentials;
+mod jobs;
 mod market;
 mod orders;
 mod positions;
@@ -242,6 +243,7 @@ impl Host {
                     .delete(session::delete),
             )
             .route(routes::TOKEN_APP, post(session::add_app))
+            .route(routes::TOKEN_AUTO_REFRESH, post(session::set_auto_refresh))
             .route(routes::SIGN_IN, post(sign_in::start))
             .route(routes::SIGN_IN_REDIRECT, post(sign_in::redirect))
             .route(
