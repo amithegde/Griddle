@@ -1,0 +1,563 @@
+//! The browser boundary and the pasted token.
+use std::{fs, io, path::Path, sync::Mutex};
+
+use super::*;
+
+const REFRESH: &str = "pasted-refresh-grant";
+const APP_KEY: &str = "pasted-app-key";
+const APP_SECRET: &str = "pasted-app-secret";
+/// Everything that must never appear outside host memory.
+const SECRETS: [&str; 6] = [
+    ACCESS,
+    REFRESH,
+    APP_KEY,
+    APP_SECRET,
+    "refreshed-access",
+    "refreshed-refresh",
+];
+const ORIGIN: &str = "http://127.0.0.1:17345";
+
+pub(super) fn delete(path: &str, fixture: &Fixture) -> Request<Body> {
+    let mut req = fixture.request(path, None);
+    *req.method_mut() = axum::http::Method::DELETE;
+    req
+}
+
+pub(super) fn paste(fixture: &Fixture, body: Value) -> Request<Body> {
+    fixture.request(api::routes::TOKEN, Some(body))
+}
+
+fn refreshable(access: &str, issued: DateTime<Utc>) -> Value {
+    json!({"token": pasted(access, Some(REFRESH), issued), "appKey": APP_KEY, "appSecret": APP_SECRET})
+}
+
+async fn text(app: &Router, req: Request<Body>) -> (StatusCode, header::HeaderMap, String) {
+    let response = app.clone().oneshot(req).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 4_000_000).await.unwrap();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+fn assert_no_secret(text: &str, context: &str) {
+    for secret in SECRETS {
+        assert!(!text.contains(secret), "{context} holds {secret}: {text}");
+    }
+}
+
+pub(super) fn assert_no_secret_on_disk(directory: &Path) {
+    for entry in fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            assert_no_secret_on_disk(&path);
+            continue;
+        }
+        match fs::read(&path) {
+            Ok(bytes) => {
+                assert_no_secret(&String::from_utf8_lossy(&bytes), &path.to_string_lossy())
+            }
+            // The instance lock cannot be read while held, and is never written.
+            Err(error) => assert_eq!(fs::metadata(&path).unwrap().len(), 0, "{error}"),
+        }
+    }
+}
+
+fn web_directory() -> TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let web = directory.path().join("web");
+    fs::create_dir_all(web.join("assets")).unwrap();
+    fs::write(web.join("index.html"), "<title>Griddle index</title>").unwrap();
+    fs::write(web.join("assets/app.js"), "export {};").unwrap();
+    fs::write(directory.path().join("outside.txt"), "outside-the-web-root").unwrap();
+    directory
+}
+
+fn login(code: &api::SecretText) -> Request<Body> {
+    make_request(
+        api::routes::SESSION,
+        Some(HOST),
+        None,
+        Some(json!({"code": code.expose()})),
+    )
+}
+
+async fn session_token(app: &Router, access: &Access) -> String {
+    let (status, body) = request(app, login(&access.login_code().code)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["sessionToken"].as_str().unwrap().to_owned()
+}
+
+async fn status_with(app: &Router, path: &str, token: &str) -> StatusCode {
+    request(app, make_request(path, Some(HOST), Some(token), None))
+        .await
+        .0
+}
+
+#[tokio::test]
+async fn login_codes_are_single_use_and_expire() {
+    let fixture = Fixture::new().await;
+    let access = fixture.access();
+    let app = fixture
+        .open(false, fixture.config.clone())
+        .router(access.clone(), Assets::default());
+    let code = access.login_code().code;
+    assert_eq!(code.expose().len(), 64);
+    assert_eq!(request(&app, login(&code)).await.0, StatusCode::OK);
+    let (status, body) = request(&app, login(&code)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let unknown = api::SecretText::from("0".repeat(64));
+    assert_eq!(
+        request(&app, login(&unknown)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let early = access.login_code().code;
+    let late = access.login_code().code;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(119)).await;
+    assert_eq!(request(&app, login(&early)).await.0, StatusCode::OK);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(
+        request(&app, login(&late)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn sessions_reach_the_api_but_cannot_mint_login_codes() {
+    let fixture = Fixture::new().await;
+    let host = fixture.open(false, fixture.config.clone());
+    let access = fixture.access();
+    let app = host.router(access.clone(), Assets::default());
+    let session = session_token(&app, &access).await;
+    assert_ne!(session, fixture.token);
+    assert_eq!(
+        status_with(&app, api::routes::HEALTH, &session).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_with(&app, api::routes::TOKEN, &session).await,
+        StatusCode::OK
+    );
+
+    let mint = |token: &str| {
+        make_request(
+            api::routes::LOGIN_CODE,
+            Some(HOST),
+            Some(token),
+            Some(json!({})),
+        )
+    };
+    assert_eq!(
+        request(&app, mint(&session)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, minted) = request(&app, mint(&fixture.token)).await;
+    assert_eq!(status, StatusCode::OK, "{minted}");
+    let code = api::SecretText::from(minted["code"].as_str().unwrap().to_owned());
+    assert_eq!(request(&app, login(&code)).await.0, StatusCode::OK);
+
+    // Sessions belong to one host run.
+    let restarted = fixture.router(&host);
+    assert_eq!(
+        status_with(&restarted, api::routes::HEALTH, &session).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Only the newest sessions are kept.
+    for _ in 0..16 {
+        session_token(&app, &access).await;
+    }
+    assert_eq!(
+        status_with(&app, api::routes::HEALTH, &session).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn foreign_hosts_and_origins_are_refused_everywhere() {
+    let fixture = Fixture::new().await;
+    let web = web_directory();
+    let app = fixture.open(false, fixture.config.clone()).router(
+        fixture.access(),
+        Assets::load(&web.path().join("web")).unwrap(),
+    );
+    let paths = [
+        api::routes::HEALTH,
+        api::routes::SESSION,
+        "/",
+        "/assets/app.js",
+    ];
+    let with_origin = |path: &str, origins: &[&str]| {
+        let mut req = fixture.request(path, None);
+        for origin in origins {
+            req.headers_mut()
+                .append(header::ORIGIN, origin.parse().unwrap());
+        }
+        req
+    };
+    for path in paths {
+        for origins in [
+            &["http://example.invalid"][..],
+            &["null"],
+            &["http://localhost:17345"],
+            &["https://127.0.0.1:17345"],
+            &[ORIGIN, ORIGIN],
+        ] {
+            let (status, body) = request(&app, with_origin(path, origins)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path} {origins:?} {body}");
+        }
+        let (status, _, _) = text(
+            &app,
+            make_request(path, Some("localhost:17345"), None, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let (status, _, _) = text(&app, with_origin("/", &[ORIGIN])).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_web_app_is_served_with_strict_headers_and_no_escape() {
+    let fixture = Fixture::new().await;
+    let web = web_directory();
+    let app = fixture.open(false, fixture.config.clone()).router(
+        fixture.access(),
+        Assets::load(&web.path().join("web")).unwrap(),
+    );
+    let get = |path: &str| make_request(path, Some(HOST), None, None);
+
+    for (path, content_type, expected) in [
+        ("/", "text/html; charset=utf-8", "Griddle index"),
+        ("/some/view", "text/html; charset=utf-8", "Griddle index"),
+        ("/assets/app.js", "text/javascript; charset=utf-8", "export"),
+    ] {
+        let (status, headers, body) = text(&app, get(path)).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(headers[header::CONTENT_TYPE], content_type);
+        assert!(body.contains(expected), "{path}: {body}");
+        let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        for directive in [
+            "default-src 'self'",
+            "script-src 'self'",
+            "frame-ancestors 'none'",
+        ] {
+            assert!(policy.contains(directive), "{policy}");
+        }
+        assert!(!policy.contains("unsafe"), "{policy}");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+
+    for path in [
+        "/missing.js",
+        "/../outside.txt",
+        "/%2e%2e/outside.txt",
+        "/assets/..%2f..%2foutside.txt",
+        "/assets/..%5c..%5coutside.txt",
+        "//outside.txt",
+    ] {
+        let (status, _, body) = text(&app, get(path)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert!(!body.contains("outside-the-web-root"), "{path}");
+    }
+
+    // Unknown API routes never fall back to the app.
+    for path in ["/v1", "/v1/unknown"] {
+        assert_eq!(text(&app, get(path)).await.0, StatusCode::UNAUTHORIZED);
+        let (status, body) = request(&app, fixture.request(path, None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["code"], "notFound");
+    }
+    let (status, _, _) = text(&app, fixture.request("/", Some(json!({})))).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn the_api_token_never_reaches_the_browser() {
+    let fixture = Fixture::new().await;
+    let web = web_directory();
+    let access = fixture.access();
+    let app = fixture.open(false, fixture.config.clone()).router(
+        access.clone(),
+        Assets::load(&web.path().join("web")).unwrap(),
+    );
+    let session = session_token(&app, &access).await;
+    let mut seen = session.clone();
+    for path in [
+        "/",
+        "/api-token",
+        "/assets/app.js",
+        "/v1/health",
+        "/v1/token",
+        "/v1/unknown",
+    ] {
+        let (_, headers, body) =
+            text(&app, make_request(path, Some(HOST), Some(&session), None)).await;
+        seen.push_str(&body);
+        seen.push_str(&format!("{headers:?}"));
+    }
+    assert!(!seen.contains(&fixture.token));
+}
+
+#[tokio::test]
+async fn a_pasted_token_can_be_set_inspected_and_removed() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let quotes = format!("{}?symbols=SPX", api::routes::QUOTES);
+
+    let (_, empty) = request(&app, fixture.request(api::routes::TOKEN, None)).await;
+    assert_eq!(empty["connected"], false);
+    assert_eq!(empty["validUntil"], Value::Null);
+    let (status, refused) = request(&app, fixture.request(&quotes, None)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused["code"], "brokerAuthRequired");
+    assert!(refused["message"].as_str().unwrap().contains("user icon"));
+    let (_, health) = request(&app, fixture.request(api::routes::HEALTH, None)).await;
+    assert_eq!(health["auth"]["state"], "authorizationRequired");
+    assert_eq!(health["stream"]["state"], "idle");
+    assert_eq!(fixture.mock.requests.load(Ordering::SeqCst), 0);
+
+    let issued = Utc::now();
+    let only_key = json!({"token": pasted(ACCESS, None, issued), "appKey": APP_KEY});
+    let blank_token = json!({"token": pasted("", None, issued)});
+    for body in [only_key, blank_token, json!({"token": "not json"})] {
+        let (status, refused) = request(&app, paste(&fixture, body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_no_secret(&refused.to_string(), "a refusal");
+    }
+
+    let (status, plain) = request(
+        &app,
+        paste(&fixture, json!({"token": pasted(ACCESS, None, issued)})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    assert_eq!(plain["connected"], true);
+    assert_eq!(plain["refreshAvailable"], false);
+    assert_eq!(plain["appCredentials"], "none");
+    let expiry = issued.timestamp_millis() + 1_800_000;
+    assert_eq!(plain["validUntil"], expiry);
+    assert_eq!(plain["accessExpiresAt"], expiry);
+    assert_eq!(plain["warnAt"], expiry - 300_000);
+    assert_ne!(plain["connectionId"], empty["connectionId"]);
+    assert_eq!(
+        request(&app, fixture.request(&quotes, None)).await.0,
+        StatusCode::OK
+    );
+
+    let (_, refreshing) = request(&app, paste(&fixture, refreshable(ACCESS, issued))).await;
+    assert_eq!(refreshing["refreshAvailable"], true);
+    assert_eq!(refreshing["appCredentials"], "entered");
+    let grant_end = issued.timestamp_millis() + 7 * 86_400_000;
+    assert_eq!(refreshing["validUntil"], grant_end);
+    assert_eq!(refreshing["refreshExpiresAt"], grant_end);
+    assert_eq!(refreshing["warnAt"], grant_end - 86_400_000);
+    assert_no_secret(&refreshing.to_string(), "token status");
+
+    let (status, removed) = request(&app, delete(api::routes::TOKEN, &fixture)).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed["connected"], false);
+    assert_eq!(removed["appCredentials"], "none");
+    assert_ne!(removed["connectionId"], refreshing["connectionId"]);
+    let sent = fixture.mock.requests.load(Ordering::SeqCst);
+    assert_eq!(
+        request(&app, fixture.request(&quotes, None)).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fixture.mock.requests.load(Ordering::SeqCst), sent);
+}
+
+#[tokio::test]
+async fn replacing_the_token_discards_cached_account_data() {
+    let fixture = Fixture::new().await;
+    let host = fixture.host(false).await;
+    let app = fixture.router(&host);
+    let positions = || fixture.request(api::routes::POSITIONS, None);
+    for _ in 0..2 {
+        assert_eq!(request(&app, positions()).await.0, StatusCode::OK);
+    }
+    let reads = |mock: &Mock| {
+        (
+            mock.reads.load(Ordering::SeqCst),
+            mock.position_reads.load(Ordering::SeqCst),
+            mock.quote_reads.load(Ordering::SeqCst),
+        )
+    };
+    let cached = reads(&fixture.mock);
+    host.connect(grant(Utc::now()), None).await.unwrap();
+    assert_eq!(request(&app, positions()).await.0, StatusCode::OK);
+    assert_eq!(
+        reads(&fixture.mock),
+        (cached.0 + 1, cached.1 + 1, cached.2 + 1)
+    );
+}
+
+#[tokio::test]
+async fn previews_made_before_a_token_change_cannot_be_submitted() {
+    for live in [false, true] {
+        let fixture = Fixture::new().await;
+        let host = fixture.host(live).await;
+        let app = fixture.router(&host);
+        let before = preview(&app, &fixture).await;
+        host.connect(grant(Utc::now()), None).await.unwrap();
+        // A code of its own: `conflict` leaves the browser unsure that nothing was sent.
+        let (status, body) = request(&app, submit(&fixture, &before, "replaced")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "previewStale");
+        let before = preview(&app, &fixture).await;
+        host.disconnect().await.unwrap();
+        let (status, body) = request(&app, submit(&fixture, &before, "removed")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "previewStale");
+        assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn an_in_flight_refresh_cannot_restore_a_removed_token() {
+    for replace in [false, true] {
+        let fixture = Fixture::new().await;
+        let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+        let expired = Utc::now() - chrono::Duration::hours(1);
+        let (status, _) = request(&app, paste(&fixture, refreshable(ACCESS, expired))).await;
+        assert_eq!(status, StatusCode::OK);
+        fixture.mock.hold_next_refresh.store(true, Ordering::SeqCst);
+        let chain = format!("{}?symbol=SPX", api::routes::EXPIRATIONS);
+        let waiting = tokio::spawn({
+            let (app, req) = (app.clone(), fixture.request(&chain, None));
+            async move { request(&app, req).await }
+        });
+        fixture.mock.refresh_held.notified().await;
+
+        let change = if replace {
+            paste(
+                &fixture,
+                json!({"token": pasted("second-access", None, Utc::now())}),
+            )
+        } else {
+            delete(api::routes::TOKEN, &fixture)
+        };
+        let (status, changed) = request(&app, change).await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        fixture.mock.release_refresh.notify_one();
+
+        let (status, body) = waiting.await.unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "brokerAuthRequired");
+        let (_, after) = request(&app, fixture.request(api::routes::TOKEN, None)).await;
+        assert_eq!(after["connectionId"], changed["connectionId"]);
+        assert_eq!(after["connected"], replace);
+        assert_eq!(after["refreshAvailable"], false);
+        assert_eq!(fixture.mock.refreshes.load(Ordering::SeqCst), 1);
+        let bearers = fixture.mock.bearers.lock().unwrap().clone();
+        assert!(
+            !bearers.iter().any(|value| value.contains("refreshed")),
+            "{bearers:?}"
+        );
+        assert_no_secret_on_disk(fixture.directory.path());
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Log(pub(super) Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn token_text_stays_out_of_responses_logs_errors_and_files() {
+    let log = Log::default();
+    let writer = log.clone();
+    let _capture = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let fixture = Fixture::new().await;
+    let host = fixture.open(false, fixture.config.clone());
+    let app = fixture.router(&host);
+    let issued = Utc::now();
+    let token = pasted(ACCESS, Some(REFRESH), issued);
+    let mut seen = String::new();
+
+    // Shapes that make a parser repeat its input.
+    for body in [
+        json!(token),
+        json!([token, APP_SECRET]),
+        json!({"token": {"accessToken": ACCESS}}),
+        json!({"token": token, "appKey": APP_KEY, "appSecret": [APP_SECRET]}),
+        json!({"token": format!("{{\"accessTokenIssued\":\"x\",\"tokenDictionary\":\"{ACCESS}\"}}")}),
+        json!({"token": token, "appKey": format!("{APP_KEY}:"), "appSecret": APP_SECRET}),
+    ] {
+        let (status, _, body) = text(&app, paste(&fixture, body)).await;
+        assert!(status.is_client_error(), "{status} {body}");
+        seen.push_str(&body);
+    }
+    for body in [
+        refreshable(ACCESS, issued - chrono::Duration::hours(1)),
+        refreshable(ACCESS, issued),
+    ] {
+        seen.push_str(&text(&app, paste(&fixture, body)).await.2);
+        for path in [
+            "/v1/token",
+            "/v1/health",
+            "/v1/expirations?symbol=SPX",
+            "/v1/quotes?symbols=SPX",
+            "/v1/positions",
+        ] {
+            seen.push_str(&text(&app, fixture.request(path, None)).await.2);
+        }
+    }
+    assert!(fixture.mock.refreshes.load(Ordering::SeqCst) > 0);
+    assert_no_secret(&seen, "a response");
+    assert_no_secret_on_disk(fixture.directory.path());
+
+    tracing::trace!("capture-marker");
+    let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    assert!(logged.contains("capture-marker"), "{logged}");
+    assert_no_secret(&logged, "the log");
+}
+
+#[tokio::test]
+async fn saved_credentials_that_cannot_be_read_do_not_break_the_token_routes() {
+    let fixture = Fixture::new().await;
+    let secrets = fixture.directory.path().join("secrets");
+    fs::create_dir_all(&secrets).unwrap();
+    fs::write(secrets.join("schwab-app.dpapi"), b"not encrypted").unwrap();
+    let host = Host::open(
+        fixture.directory.path(),
+        fixture.config.clone(),
+        Some(griddle_schwab::DpapiStore::at(secrets)),
+        false,
+        None,
+    )
+    .unwrap();
+    let app = fixture.router(&host);
+    for req in [
+        fixture.request(api::routes::TOKEN, None),
+        paste(&fixture, json!({"token": pasted(ACCESS, None, Utc::now())})),
+        fixture.request(api::routes::TOKEN, None),
+        delete(api::routes::TOKEN, &fixture),
+    ] {
+        let (status, body) = request(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["appCredentials"], "unreadable");
+        assert_eq!(body["refreshAvailable"], false);
+    }
+}

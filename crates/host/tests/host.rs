@@ -1,0 +1,1566 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::{Body, to_bytes},
+    extract::{Query, State},
+    http::{Request, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use chrono::{DateTime, Utc};
+use griddle_api as api;
+use griddle_host::{Access, Assets, Host, load_token, local_listener};
+use griddle_schwab::{ClientConfig, TokenGrant};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+const HOST: &str = "127.0.0.1:17345";
+const SYMBOL: &str = "SPXW  300118C05000000";
+const ORDER_PATH: &str = "/trader/v1/accounts/MockAccount/orders";
+
+const ACCESS: &str = "loopback-only-access";
+
+/// The token JSON as a user would paste it.
+fn pasted(access: &str, refresh: Option<&str>, issued: DateTime<Utc>) -> String {
+    json!({
+        "accessTokenIssued": issued.to_rfc3339(),
+        "refreshTokenIssued": issued.to_rfc3339(),
+        "tokenDictionary": {
+            "accessToken": access, "refreshToken": refresh, "expiresIn": 1800
+        }
+    })
+    .to_string()
+}
+
+fn grant(issued: DateTime<Utc>) -> TokenGrant {
+    TokenGrant::parse(&pasted(ACCESS, None, issued)).unwrap()
+}
+
+mod security;
+#[cfg(windows)]
+mod sign_in;
+
+#[derive(Default)]
+enum QuoteMode {
+    #[default]
+    Available,
+    Missing,
+    Stale,
+    Unavailable,
+}
+
+#[derive(Default)]
+struct Mock {
+    db_path: PathBuf,
+    requests: AtomicUsize,
+    sends: AtomicUsize,
+    reads: AtomicUsize,
+    position_reads: AtomicUsize,
+    quote_reads: AtomicUsize,
+    hours_reads: AtomicUsize,
+    order_reads: AtomicUsize,
+    chain_reads: AtomicUsize,
+    cancels: AtomicUsize,
+    missing_location: AtomicBool,
+    show_order: AtomicBool,
+    reject_future_history: AtomicBool,
+    canceled: AtomicBool,
+    cancel_ack_only: AtomicBool,
+    early_close: AtomicBool,
+    chain_spx_only: AtomicBool,
+    hours_unavailable: AtomicBool,
+    reject_send: AtomicBool,
+    cancel_failure: AtomicUsize,
+    hold_next_order_read: AtomicBool,
+    order_read_held: tokio::sync::Notify,
+    release_order_read: tokio::sync::Notify,
+    quote_mode: Mutex<QuoteMode>,
+    submitted: Mutex<Option<Value>>,
+    extra_history_order: Mutex<Option<Value>>,
+    captured_send: Mutex<Option<(String, String)>>,
+    bearers: Mutex<Vec<String>>,
+    refreshes: AtomicUsize,
+    hold_next_refresh: AtomicBool,
+    refresh_held: tokio::sync::Notify,
+    release_refresh: tokio::sync::Notify,
+    /// The form of the last token request.
+    token_form: Mutex<std::collections::BTreeMap<String, String>>,
+    refuse_token: AtomicBool,
+}
+
+struct Fixture {
+    directory: TempDir,
+    config: ClientConfig,
+    mock: Arc<Mock>,
+    token: String,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let mock = Arc::new(Mock {
+            db_path: directory.path().to_owned(),
+            ..Mock::default()
+        });
+        let app = Router::new()
+            .route("/trader/v1/accounts/accountNumbers", get(accounts))
+            .route("/trader/v1/accounts/MockAccount", get(positions))
+            .route(ORDER_PATH, post(send).get(history))
+            .route(
+                "/trader/v1/accounts/MockAccount/orders/71",
+                get(read_order).delete(cancel),
+            )
+            .route("/marketdata/v1/quotes", get(quotes))
+            .route("/marketdata/v1/expirationchain", get(expirations))
+            .route("/marketdata/v1/chains", get(chains))
+            .route("/marketdata/v1/markets", get(hours))
+            .route("/v1/oauth/token", post(refresh))
+            .layer(middleware::from_fn_with_state(mock.clone(), count_requests))
+            .with_state(mock.clone());
+        let listener = local_listener("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let config = ClientConfig {
+            rest_base: base.parse().unwrap(),
+            oauth_base: base.parse().unwrap(),
+            ..ClientConfig::default()
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = load_token(directory.path()).unwrap();
+        assert_eq!(load_token(directory.path()).unwrap(), token);
+        Self {
+            directory,
+            config,
+            mock,
+            token,
+            server,
+        }
+    }
+
+    /// A host with no token, as it starts.
+    fn open(&self, live: bool, config: ClientConfig) -> Host {
+        Host::open(self.directory.path(), config, None, live, None).unwrap()
+    }
+
+    /// A host holding a fresh token that cannot be refreshed.
+    async fn host(&self, live: bool) -> Host {
+        let host = self.open(live, self.config.clone());
+        host.connect(grant(Utc::now()), None).await.unwrap();
+        host
+    }
+
+    fn access(&self) -> Access {
+        Access::new(HOST.parse().unwrap(), &self.token)
+    }
+
+    fn router(&self, host: &Host) -> Router {
+        host.router(self.access(), Assets::default())
+    }
+
+    fn request(&self, path: &str, body: Option<Value>) -> Request<Body> {
+        make_request(path, Some(HOST), Some(&self.token), body)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn count_requests(
+    State(mock): State<Arc<Mock>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    mock.requests.fetch_add(1, Ordering::SeqCst);
+    if let Some(value) = request.headers().get(header::AUTHORIZATION) {
+        let value = value.to_str().unwrap().to_owned();
+        mock.bearers.lock().unwrap().push(value);
+    }
+    next.run(request).await
+}
+
+async fn refresh(State(mock): State<Arc<Mock>>, form: String) -> Response {
+    mock.refreshes.fetch_add(1, Ordering::SeqCst);
+    *mock.token_form.lock().unwrap() = url::form_urlencoded::parse(form.as_bytes())
+        .into_owned()
+        .collect();
+    if mock.hold_next_refresh.swap(false, Ordering::SeqCst) {
+        mock.refresh_held.notify_one();
+        mock.release_refresh.notified().await;
+    }
+    if mock.refuse_token.load(Ordering::SeqCst) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"invalid_client"})),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "access_token": "refreshed-access", "refresh_token": "refreshed-refresh",
+        "expires_in": 1800, "token_type": "Bearer"
+    }))
+    .into_response()
+}
+
+async fn accounts(State(mock): State<Arc<Mock>>) -> Json<Value> {
+    mock.reads.fetch_add(1, Ordering::SeqCst);
+    Json(json!([{"accountNumber":"mock", "hashValue":"MockAccount"}]))
+}
+
+async fn send(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Response {
+    let committed = database(&mock.db_path)
+        .query_row(
+            "SELECT state,body FROM order_intents JOIN order_history USING(id) WHERE phase='sending'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the send attempt and history must be committed before broker contact");
+    *mock.captured_send.lock().unwrap() = Some(committed);
+    assert_eq!(
+        body["orderLegCollection"][0]["instrument"]["symbol"],
+        SYMBOL
+    );
+    let mut order = body;
+    order["enteredTime"] = json!(Utc::now().to_rfc3339());
+    order["orderId"] = json!(71);
+    order["status"] = json!("WORKING");
+    order["filledQuantity"] = json!(1);
+    let quantity = order["orderLegCollection"][0]["quantity"].as_u64().unwrap();
+    order["remainingQuantity"] = json!(quantity - 1);
+    for (index, leg) in order["orderLegCollection"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        leg["legId"] = json!(index + 1);
+    }
+    order["orderActivityCollection"] = json!([{
+        "activityId": 314, "executionType":"FILL", "executionLegs":[
+            {"legId":1, "quantity":1, "price":9.95, "time":Utc::now().to_rfc3339()}
+        ]
+    }]);
+    *mock.submitted.lock().unwrap() = Some(order);
+    mock.sends.fetch_add(1, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    if mock.reject_send.load(Ordering::SeqCst) {
+        (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
+            "errors":[{"message":format!("Buying power too low for MockAccount. Authorization: Bearer loopback-only-access. {}", "extra ".repeat(100))}],
+            "access_token":"this-field-is-private"
+        }))).into_response()
+    } else if mock.missing_location.load(Ordering::SeqCst) {
+        StatusCode::CREATED.into_response()
+    } else {
+        (
+            StatusCode::CREATED,
+            [(header::LOCATION, format!("{ORDER_PATH}/71"))],
+        )
+            .into_response()
+    }
+}
+
+async fn history(
+    State(mock): State<Arc<Mock>>,
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
+) -> Response {
+    mock.reads.fetch_add(1, Ordering::SeqCst);
+    let end = chrono::DateTime::parse_from_rfc3339(&query["toEnteredTime"]).unwrap();
+    if mock.reject_future_history.load(Ordering::SeqCst) && end > Utc::now() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if !mock.show_order.load(Ordering::SeqCst) {
+        return Json(json!([])).into_response();
+    }
+    let range = chrono::DateTime::parse_from_rfc3339(&query["fromEnteredTime"]).unwrap()..=end;
+    let submitted = mock.submitted.lock().unwrap();
+    let extra = mock.extra_history_order.lock().unwrap();
+    let orders: Vec<_> = submitted
+        .iter()
+        .chain(extra.iter())
+        .filter(|order| {
+            order["enteredTime"].as_str().is_none_or(|time| {
+                range.contains(&chrono::DateTime::parse_from_rfc3339(time).unwrap())
+            })
+        })
+        .collect();
+    Json(json!(orders)).into_response()
+}
+
+async fn read_order(State(mock): State<Arc<Mock>>) -> Json<Value> {
+    mock.order_reads.fetch_add(1, Ordering::SeqCst);
+    let mut order = mock.submitted.lock().unwrap().as_ref().unwrap().clone();
+    if mock.canceled.load(Ordering::SeqCst) {
+        order["status"] = json!("CANCELED");
+    }
+    if mock.hold_next_order_read.swap(false, Ordering::SeqCst) {
+        mock.order_read_held.notify_one();
+        mock.release_order_read.notified().await;
+    }
+    Json(order)
+}
+
+async fn cancel(State(mock): State<Arc<Mock>>) -> StatusCode {
+    mock.cancels.fetch_add(1, Ordering::SeqCst);
+    if let Ok(status) = StatusCode::from_u16(mock.cancel_failure.swap(0, Ordering::SeqCst) as u16) {
+        return status;
+    }
+    if !mock.cancel_ack_only.load(Ordering::SeqCst) {
+        mock.canceled.store(true, Ordering::SeqCst);
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn quotes(State(mock): State<Arc<Mock>>) -> Response {
+    mock.quote_reads.fetch_add(1, Ordering::SeqCst);
+    let mut data = json!({
+        "$SPX":{"symbol":"$SPX","realtime":true,"quote":{"lastPrice":5000.0,"quoteTime":1}},
+        SYMBOL:{"symbol":SYMBOL,"realtime":false,"quote":{"bidPrice":9.0,"askPrice":11.0,"volatility":20.0,"delta":-999.0}},
+        "SPXW  300125C05000000":{"symbol":"SPXW  300125C05000000","realtime":false,"quote":{"bidPrice":11.0,"askPrice":13.0,"volatility":22.0}}
+    });
+    match *mock.quote_mode.lock().unwrap() {
+        QuoteMode::Missing => {
+            data.as_object_mut().unwrap().remove(SYMBOL);
+        }
+        QuoteMode::Stale => {
+            data[SYMBOL]["realtime"] = json!(true);
+            data[SYMBOL]["quote"]["quoteTime"] = json!(1);
+            data[SYMBOL]["quote"]["bidPrice"] = json!(19.0);
+            data[SYMBOL]["quote"]["askPrice"] = json!(21.0);
+        }
+        QuoteMode::Unavailable => return StatusCode::NOT_FOUND.into_response(),
+        QuoteMode::Available => {}
+    }
+    Json(data).into_response()
+}
+
+async fn expirations() -> Json<Value> {
+    // Schwab may still list an expiry that passed at midnight in New York.
+    let yesterday = Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive()
+        .pred_opt()
+        .unwrap()
+        .to_string();
+    Json(json!({"expirationList":[
+        {"expirationDate":yesterday,"daysToExpiration":0,"expirationType":"W","standard":true,"optionRoots":"SPXW","settlementType":"P"},
+        {"expirationDate":"2030-01-17","daysToExpiration":29,"expirationType":"W","standard":true},
+        {"expirationDate":"2030-01-18","daysToExpiration":30,"expirationType":"S","standard":true,"optionRoots":"SPX","settlementType":"A"},
+        {"expirationDate":"2030-01-18","daysToExpiration":30,"expirationType":"S","standard":true,"optionRoots":["SPX","SPXW"],"settlementType":"P"}
+    ]}))
+}
+
+async fn chains(State(mock): State<Arc<Mock>>) -> Json<Value> {
+    mock.chain_reads.fetch_add(1, Ordering::SeqCst);
+    let row = |root: &str, right: &str, side: char, settlement: &str| {
+        json!({
+            "symbol":format!("{root:6}300118{side}05000000"), "optionRoot":root,
+            "putCall":right,"strikePrice":5000.0,"expirationDate":"2030-01-18",
+            "settlementType":settlement,"multiplier":100,"mark":10.0,"volatility":18.5
+        })
+    };
+    let rows = |right, side| {
+        let mut rows = vec![row("SPX", right, side, "A")];
+        if !mock.chain_spx_only.load(Ordering::SeqCst) {
+            rows.push(row("SPXW", right, side, "P"));
+        }
+        rows
+    };
+    Json(json!({
+        "symbol":"$SPX","status":"SUCCESS","underlyingPrice":5000.0,
+        "callExpDateMap":{"2030-01-18:30":{"5000":rows("CALL", 'C')}},
+        "putExpDateMap":{"2030-01-18:30":{"5000":rows("PUT", 'P')}}
+    }))
+}
+
+async fn hours(
+    State(mock): State<Arc<Mock>>,
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
+) -> Response {
+    mock.hours_reads.fetch_add(1, Ordering::SeqCst);
+    if mock.hours_unavailable.load(Ordering::SeqCst) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let date = &query["date"];
+    if date == "2030-01-21" {
+        return Json(json!({"option":{"IND":{"isOpen":false}},"equity":{"EQ":{"isOpen":false}}}))
+            .into_response();
+    }
+    let close = if mock.early_close.load(Ordering::SeqCst) {
+        "13:15"
+    } else {
+        "16:15"
+    };
+    let session = json!({"isOpen":true,"sessionHours":{"regularMarket":[{
+        "start":format!("{date}T09:30:00-05:00"), "end":format!("{date}T{close}:00-05:00")
+    }]}});
+    Json(json!({"option":{"IND":session,"EQO":session},"equity":{"EQ":session}})).into_response()
+}
+
+async fn positions(State(mock): State<Arc<Mock>>) -> Json<Value> {
+    mock.position_reads.fetch_add(1, Ordering::SeqCst);
+    Json(
+        json!({"securitiesAccount":{"accountNumber":"mock","positions":[{
+            "instrument":{"symbol":SYMBOL,"assetType":"OPTION","underlyingSymbol":"$SPX"},
+            "longQuantity":3.0,"shortQuantity":0,"averagePrice":10.0,"marketValue":3000.0
+        }]}}),
+    )
+}
+
+fn make_request(
+    path: &str,
+    host: Option<&str>,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Request<Body> {
+    let mut req = Request::builder()
+        .uri(path)
+        .method(if body.is_some() { "POST" } else { "GET" });
+    if let Some(host) = host {
+        req = req.header(header::HOST, host);
+    }
+    if let Some(token) = token {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = if let Some(body) = body {
+        req = req.header(header::CONTENT_TYPE, "application/json");
+        Body::from(body.to_string())
+    } else {
+        Body::empty()
+    };
+    req.body(body).unwrap()
+}
+
+async fn request(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
+    let response = app.clone().oneshot(req).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 4_000_000).await.unwrap();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, body)
+}
+
+fn ticket() -> Value {
+    json!({"symbol":"SPX","legs":[{"symbol":SYMBOL,"quantity":1,"instruction":"buyToOpen"}],
+        "quantity":3,"limit":{"effect":"debit","price":100_000},"timeInForce":"day"})
+}
+
+async fn preview(app: &Router, fixture: &Fixture) -> String {
+    let (status, body) = request(
+        app,
+        fixture.request(api::routes::ORDER_PREVIEW, Some(json!({"ticket":ticket()}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["maxLoss"]["cents"], 300_000);
+    assert_eq!(body["netDebitCents"], 300_000);
+    body["previewId"].as_str().unwrap().to_owned()
+}
+
+fn submit(fixture: &Fixture, preview: &str, key: &str) -> Request<Body> {
+    fixture.request(
+        api::routes::ORDER_SUBMIT,
+        Some(json!({"previewId":preview,"idempotencyKey":key})),
+    )
+}
+
+#[tokio::test]
+async fn auth_host_and_body_limits_apply_at_ingress() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host(false).await);
+    for (authority, bearer, expected) in [
+        (None, Some(fixture.token.as_str()), "invalidHost"),
+        (
+            Some("localhost:17345"),
+            Some(fixture.token.as_str()),
+            "invalidHost",
+        ),
+        (
+            Some("127.0.0.1:8182"),
+            Some(fixture.token.as_str()),
+            "invalidHost",
+        ),
+        (Some(HOST), None, "unauthorized"),
+        (Some(HOST), Some("incorrect"), "unauthorized"),
+    ] {
+        let (_, body) = request(
+            &app,
+            make_request(api::routes::HEALTH, authority, bearer, None),
+        )
+        .await;
+        assert_eq!(body["code"], expected);
+    }
+    for name in [header::HOST, header::AUTHORIZATION] {
+        let mut req = fixture.request(api::routes::HEALTH, None);
+        let value = req.headers()[&name].clone();
+        req.headers_mut().append(name, value);
+        let (status, _) = request(&app, req).await;
+        assert!(matches!(
+            status,
+            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+        ));
+    }
+    let response = app
+        .clone()
+        .oneshot(fixture.request(api::routes::HEALTH, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    let (status, _) = request(
+        &app,
+        fixture.request(
+            api::routes::ORDER_SUBMIT,
+            Some(json!({"idempotencyKey":"a".repeat(70_000)})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        local_listener("127.0.0.2:0".parse().unwrap())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn concurrent_submits_claim_once_and_bind_the_key() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host(true).await);
+    let first = preview(&app, &fixture).await;
+    let second = preview(&app, &fixture).await;
+    let (left, right) = tokio::join!(
+        request(&app, submit(&fixture, &first, "same-key")),
+        request(&app, submit(&fixture, &first, "same-key")),
+    );
+    assert_eq!(left.0, StatusCode::OK);
+    assert_eq!(right.0, StatusCode::OK);
+    assert_eq!(left.1["order"]["orderId"], right.1["order"]["orderId"]);
+    for (preview, key) in [(&first, "different-key"), (&second, "same-key")] {
+        let (status, _) = request(&app, submit(&fixture, preview, key)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 1);
+    let sent = fixture.mock.submitted.lock().unwrap().clone().unwrap();
+    assert_eq!(sent["duration"], "DAY");
+    assert_eq!(sent["orderLegCollection"][0]["quantity"], 3);
+    assert_eq!(sent["price"], 10.0);
+}
+
+#[tokio::test]
+async fn dry_run_survives_live_restart_without_broker_requests() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host(false).await);
+    let frozen = preview(&app, &fixture).await;
+    let other = preview(&app, &fixture).await;
+    let (_, first) = request(&app, submit(&fixture, &frozen, "dry-key")).await;
+    assert_eq!(first["order"]["submissionState"], "dryRun");
+    drop(app);
+    let app = fixture.router(&fixture.host(true).await);
+    let (_, replayed) = request(&app, submit(&fixture, &frozen, "dry-key")).await;
+    assert_eq!(first, replayed);
+    // A preview from the earlier run is bound to a token that is gone.
+    let (status, _) = request(&app, submit(&fixture, &other, "another-dry-key")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, canceled) = request(
+        &app,
+        fixture.request(
+            api::routes::CANCEL_ORDER,
+            Some(json!({"orderId":first["order"]["orderId"]})),
+        ),
+    )
+    .await;
+    assert_eq!(canceled["cancellationState"], "rejected");
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.mock.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.mock.cancels.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn unknown_gtc_outcome_is_reconciled_and_never_resent() {
+    let fixture = Fixture::new().await;
+    fixture.mock.missing_location.store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host(true).await);
+    let mut gtc = ticket();
+    gtc["timeInForce"] = json!("gtc");
+    let (status, preview) = request(
+        &app,
+        fixture.request(api::routes::ORDER_PREVIEW, Some(json!({"ticket":gtc}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["ticket"]["timeInForce"], "gtc");
+    let id = preview["previewId"].as_str().unwrap();
+    let (_, unknown) = request(&app, submit(&fixture, id, "unknown-key")).await;
+    assert_eq!(unknown["order"]["submissionState"], "unknown");
+    assert_eq!(unknown["order"]["ticket"]["timeInForce"], "gtc");
+    let (_, replayed) = request(&app, submit(&fixture, id, "unknown-key")).await;
+    assert_eq!(unknown, replayed);
+    let (_, open) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
+    assert_eq!(open["orders"][0]["submissionState"], "unknown");
+    let set_duration = |duration| {
+        fixture.mock.submitted.lock().unwrap().as_mut().unwrap()["duration"] = duration;
+    };
+    assert_eq!(
+        fixture.mock.submitted.lock().unwrap().as_ref().unwrap()["duration"],
+        "GOOD_TILL_CANCEL"
+    );
+    fixture.mock.show_order.store(true, Ordering::SeqCst);
+    drop(app);
+    for duration in [Value::Null, json!("DAY")] {
+        set_duration(duration);
+        let app = fixture.router(&fixture.host(true).await);
+        let (_, open) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
+        assert_eq!(open["orders"][0]["submissionState"], "unknown");
+    }
+    set_duration(json!("GOOD_TILL_CANCEL"));
+    let app = fixture.router(&fixture.host(true).await);
+    let (_, open) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
+    let order = &open["orders"][0];
+    assert_eq!(order["brokerOrderId"], "71");
+    assert_eq!(order["submissionState"], "accepted");
+    assert_eq!(order["fills"][0]["price"], 99_500);
+    assert_eq!(order["averageFillPrice"], 99_500);
+    let (_, canceled) = request(
+        &app,
+        fixture.request(
+            api::routes::CANCEL_ORDER,
+            Some(json!({"orderId":order["orderId"]})),
+        ),
+    )
+    .await;
+    assert_eq!(canceled["cancellationState"], "confirmed");
+    assert_eq!(canceled["order"]["fills"], order["fills"]);
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.mock.cancels.load(Ordering::SeqCst), 1);
+}
+
+fn database(path: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(path.join("griddle.sqlite3")).unwrap()
+}
+
+fn set_unknown_times(fixture: &Fixture, id: &Value, attempted_at: i64, first_absence: Option<i64>) {
+    let state = json!({"Unknown":{"attempted_at":attempted_at,"first_absence":first_absence}});
+    database(fixture.directory.path())
+        .execute(
+            "UPDATE order_intents SET state=?1 WHERE id=?2 AND phase='unknown'",
+            (state.to_string(), id.as_str().unwrap()),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn clock_skew_in_the_lookback_cannot_reject_a_working_order() {
+    let fixture = Fixture::new().await;
+    fixture.mock.missing_location.store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host(true).await);
+    let preview = preview(&app, &fixture).await;
+    let (_, result) = request(&app, submit(&fixture, &preview, "clock-skew")).await;
+    let now = Utc::now().timestamp_millis();
+    let attempted_at = now - 700_000;
+    set_unknown_times(
+        &fixture,
+        &result["order"]["orderId"],
+        attempted_at,
+        Some(now - 350_000),
+    );
+    fixture.mock.submitted.lock().unwrap().as_mut().unwrap()["enteredTime"] = json!(
+        chrono::DateTime::from_timestamp_millis(attempted_at - 24 * 60 * 60 * 1_000)
+            .unwrap()
+            .to_rfc3339()
+    );
+    fixture.mock.show_order.store(true, Ordering::SeqCst);
+    let (status, result) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        result["orders"][0]["submissionState"], "unknown",
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn older_unlinked_twins_do_not_block_a_unique_adoption() {
+    for use_future_time in [false, true] {
+        let fixture = Fixture::new().await;
+        fixture.mock.missing_location.store(true, Ordering::SeqCst);
+        let app = fixture.router(&fixture.host(true).await);
+        let id = preview(&app, &fixture).await;
+        let (_, submitted) = request(&app, submit(&fixture, &id, "new-order")).await;
+        let now = Utc::now();
+        let attempted_at = now.timestamp_millis() - 60_000;
+        set_unknown_times(&fixture, &submitted["order"]["orderId"], attempted_at, None);
+
+        let mut new = fixture.mock.submitted.lock().unwrap().take().unwrap();
+        let mut older = new.clone();
+        older["orderId"] = json!(70);
+        older["enteredTime"] = json!((now - chrono::Duration::hours(4)).to_rfc3339());
+        *fixture.mock.extra_history_order.lock().unwrap() = Some(older);
+        let entered_at = if use_future_time {
+            now + chrono::Duration::minutes(30)
+        } else {
+            chrono::DateTime::from_timestamp_millis(attempted_at - 120_000).unwrap()
+        };
+        new["enteredTime"] = json!(entered_at.to_rfc3339());
+        *fixture.mock.submitted.lock().unwrap() = Some(new);
+        fixture.mock.show_order.store(true, Ordering::SeqCst);
+
+        let (status, result) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(
+            result["orders"][0]["submissionState"], "accepted",
+            "{result}"
+        );
+        assert_eq!(result["orders"][0]["brokerOrderId"], "71");
+    }
+}
+
+#[tokio::test]
+async fn history_fallback_can_adopt_but_cannot_prove_absence() {
+    let fixture = Fixture::new().await;
+    fixture.mock.missing_location.store(true, Ordering::SeqCst);
+    fixture
+        .mock
+        .reject_future_history
+        .store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host(true).await);
+    let id = preview(&app, &fixture).await;
+    let (_, submitted) = request(&app, submit(&fixture, &id, "history-fallback")).await;
+    let now = Utc::now().timestamp_millis();
+    set_unknown_times(
+        &fixture,
+        &submitted["order"]["orderId"],
+        now - 700_000,
+        Some(now - 350_000),
+    );
+
+    let (status, result) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["orders"][0]["submissionState"], "unknown",
+        "{result}"
+    );
+    drop(app);
+
+    fixture.mock.show_order.store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host(true).await);
+    let (status, result) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["orders"][0]["submissionState"], "accepted",
+        "{result}"
+    );
+    assert_eq!(result["orders"][0]["brokerOrderId"], "71");
+}
+
+/// Rewrites a stored JSON body the way an earlier version of the host saved it.
+fn strip_stored(fixture: &Fixture, table: &str, object: Option<&str>, fields: &[&str]) {
+    let db = database(fixture.directory.path());
+    let body: String = db
+        .query_row(&format!("SELECT body FROM {table}"), [], |row| row.get(0))
+        .unwrap();
+    let mut body: Value = serde_json::from_str(&body).unwrap();
+    let target = match object {
+        Some(name) => &mut body[name],
+        None => &mut body,
+    };
+    for field in fields {
+        assert!(
+            target.as_object_mut().unwrap().remove(*field).is_some(),
+            "{table} has no {field}"
+        );
+    }
+    db.execute(&format!("UPDATE {table} SET body=?1"), [body.to_string()])
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_unknown_order_saved_by_an_earlier_version_is_still_listed_and_tracked() {
+    let fixture = Fixture::new().await;
+    fixture.mock.missing_location.store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host(true).await);
+    let preview = preview(&app, &fixture).await;
+    let (_, result) = request(&app, submit(&fixture, &preview, "old-shape")).await;
+    assert_eq!(result["order"]["submissionState"], "unknown");
+    drop(app);
+    strip_stored(&fixture, "previews", Some("response"), &["reviewExpiresAt"]);
+    strip_stored(&fixture, "previews", None, &["session"]);
+    strip_stored(&fixture, "order_history", None, &["cancelable"]);
+
+    let app = fixture.router(&fixture.host(true).await);
+    for path in [api::routes::OPEN_ORDERS, api::routes::ORDER_HISTORY] {
+        let (status, body) = request(&app, fixture.request(path, None)).await;
+        assert_eq!(status, StatusCode::OK, "{path} {body}");
+        assert_eq!(body["orders"][0]["submissionState"], "unknown");
+    }
+    drop(app);
+    fixture.mock.show_order.store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host(true).await);
+    let (status, open) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
+    assert_eq!(status, StatusCode::OK, "{open}");
+    assert_eq!(open["orders"][0]["brokerOrderId"], "71");
+    assert_eq!(open["orders"][0]["submissionState"], "accepted");
+}
+
+#[tokio::test]
+async fn history_stays_available_after_the_clock_moves_back() {
+    let fixture = Fixture::new().await;
+    fixture.mock.missing_location.store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host(true).await);
+    let preview = preview(&app, &fixture).await;
+    let (_, result) = request(&app, submit(&fixture, &preview, "clock-back")).await;
+    set_unknown_times(
+        &fixture,
+        &result["order"]["orderId"],
+        Utc::now().timestamp_millis() + 60_000,
+        None,
+    );
+    let (status, result) = request(&app, fixture.request(api::routes::ORDER_HISTORY, None)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["orders"][0]["submissionState"], "unknown");
+}
+
+#[tokio::test]
+async fn later_identical_order_owned_by_another_intent_cannot_block_absence() {
+    let fixture = Fixture::new().await;
+    fixture.mock.missing_location.store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host(true).await);
+    let first = preview(&app, &fixture).await;
+    let (_, result) = request(&app, submit(&fixture, &first, "unlinked")).await;
+    let local = &result["order"]["orderId"];
+    let now = Utc::now().timestamp_millis();
+    set_unknown_times(&fixture, local, now - 700_000, Some(now - 350_000));
+    fixture.mock.missing_location.store(false, Ordering::SeqCst);
+    let second = preview(&app, &fixture).await;
+    let (_, result) = request(&app, submit(&fixture, &second, "linked")).await;
+    assert_eq!(result["order"]["brokerOrderId"], "71");
+    fixture.mock.show_order.store(true, Ordering::SeqCst);
+    let (status, result) = request(&app, fixture.request(api::routes::ORDER_HISTORY, None)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let absent = result["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|order| order["orderId"] == *local)
+        .unwrap();
+    assert_eq!(absent["submissionState"], "rejected");
+    assert!(absent["brokerOrderId"].is_null());
+}
+
+#[tokio::test]
+async fn cancel_retries_after_throttling_an_ambiguous_response_and_restart() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host(true).await);
+    let preview = preview(&app, &fixture).await;
+    let (_, submitted) = request(&app, submit(&fixture, &preview, "cancel")).await;
+    let id = &submitted["order"]["orderId"];
+    let cancel = || fixture.request(api::routes::CANCEL_ORDER, Some(json!({"orderId":id})));
+    for (code, state) in [(429, "rejected"), (408, "unknown"), (503, "unknown")] {
+        fixture.mock.cancel_failure.store(code, Ordering::SeqCst);
+        let (_, result) = request(&app, cancel()).await;
+        assert_eq!(result["cancellationState"], state);
+    }
+    drop(app);
+    database(fixture.directory.path())
+        .execute(
+            "UPDATE order_intents SET cancel_state='sending' WHERE id=?1",
+            [id.as_str().unwrap()],
+        )
+        .unwrap();
+    let app = fixture.router(&fixture.host(true).await);
+    let (_, result) = request(&app, cancel()).await;
+    assert_eq!(result["cancellationState"], "confirmed");
+    let (_, result) = request(&app, cancel()).await;
+    assert_eq!(result["cancellationState"], "confirmed");
+    assert_eq!(fixture.mock.cancels.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn a_rejected_repeat_cancel_preserves_broker_pending_cancel() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host(true).await);
+    let preview = preview(&app, &fixture).await;
+    let (_, submitted) = request(&app, submit(&fixture, &preview, "cancel-pending")).await;
+    let id = &submitted["order"]["orderId"];
+    let cancel = || fixture.request(api::routes::CANCEL_ORDER, Some(json!({"orderId":id})));
+
+    fixture.mock.cancel_ack_only.store(true, Ordering::SeqCst);
+    let (_, first) = request(&app, cancel()).await;
+    assert_eq!(first["cancellationState"], "pending");
+    assert_eq!(first["order"]["status"], "working");
+
+    fixture.mock.submitted.lock().unwrap().as_mut().unwrap()["status"] = json!("PENDING_CANCEL");
+    fixture.mock.cancel_failure.store(400, Ordering::SeqCst);
+    let (_, repeated) = request(&app, cancel()).await;
+    assert_eq!(repeated["order"]["status"], "pendingCancel", "{repeated}");
+    assert_eq!(repeated["cancellationState"], "pending");
+    assert!(repeated["order"]["statusMessage"].is_null());
+    assert_eq!(fixture.mock.cancels.load(Ordering::SeqCst), 2);
+
+    let (_, tracked) = request(&app, cancel()).await;
+    assert_eq!(tracked["cancellationState"], "pending");
+    assert_eq!(fixture.mock.cancels.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn retry_can_send_while_the_rejected_cancel_is_being_checked() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host(true).await);
+    let id = preview(&app, &fixture).await;
+    let (_, submitted) = request(&app, submit(&fixture, &id, "cancel-retry")).await;
+    let id = &submitted["order"]["orderId"];
+    let cancel = || fixture.request(api::routes::CANCEL_ORDER, Some(json!({"orderId": id})));
+
+    fixture.mock.cancel_failure.store(400, Ordering::SeqCst);
+    fixture
+        .mock
+        .hold_next_order_read
+        .store(true, Ordering::SeqCst);
+    let first = tokio::spawn({
+        let app = app.clone();
+        let req = cancel();
+        async move { request(&app, req).await }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        fixture.mock.order_read_held.notified(),
+    )
+    .await
+    .unwrap();
+    let stored: String = database(fixture.directory.path())
+        .query_row(
+            "SELECT cancel_state FROM order_intents WHERE id=?1",
+            [id.as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    fixture.mock.cancel_ack_only.store(true, Ordering::SeqCst);
+    fixture.mock.submitted.lock().unwrap().as_mut().unwrap()["status"] = json!("PENDING_CANCEL");
+    let (_, retry) = request(&app, cancel()).await;
+    fixture.mock.release_order_read.notify_one();
+    let (_, first) = first.await.unwrap();
+
+    assert_eq!(stored, "rejected");
+    assert_eq!(retry["order"]["status"], "pendingCancel", "{retry}");
+    assert_eq!(first["order"]["status"], "pendingCancel", "{first}");
+    assert_eq!(first["cancellationState"], "pending", "{first}");
+    let (_, tracked) = request(&app, cancel()).await;
+    assert_eq!(tracked["cancellationState"], "pending", "{tracked}");
+    assert_eq!(fixture.mock.cancels.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn broker_rejection_details_are_bounded_redacted_and_persisted() {
+    let fixture = Fixture::new().await;
+    fixture.mock.reject_send.store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host(true).await);
+    let preview_id = preview(&app, &fixture).await;
+    let (_, result) = request(&app, submit(&fixture, &preview_id, "rejected")).await;
+    let message = result["order"]["statusMessage"].as_str().unwrap();
+    assert!(message.starts_with("Buying power too low"));
+    assert!(message.chars().count() <= 240);
+    for private in [
+        "MockAccount",
+        "loopback-only-access",
+        "this-field-is-private",
+    ] {
+        assert!(!message.contains(private));
+    }
+    let (_, replay) = request(&app, submit(&fixture, &preview_id, "rejected")).await;
+    assert_eq!(replay, result);
+
+    fixture.mock.reject_send.store(false, Ordering::SeqCst);
+    let preview_id = preview(&app, &fixture).await;
+    request(&app, submit(&fixture, &preview_id, "status-description")).await;
+    let mut wire = fixture.mock.submitted.lock().unwrap().take().unwrap();
+    wire["status"] = json!("REJECTED");
+    wire["statusDescription"] =
+        json!("Trading disabled for accountNumber=00987654321.\nContact support.");
+    *fixture.mock.submitted.lock().unwrap() = Some(wire);
+    let (_, tracked) = request(&app, fixture.request(api::routes::ORDER_HISTORY, None)).await;
+    let message = tracked["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|order| order["brokerOrderId"] == "71")
+        .unwrap()["statusMessage"]
+        .as_str()
+        .unwrap();
+    assert!(message.contains("Trading disabled"));
+    assert!(!message.contains("00987654321"));
+    assert!(!message.contains('\n'));
+}
+
+#[tokio::test]
+async fn pre_send_failures_persist_the_reason_for_rejection() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host(true).await);
+    let auth = preview(&app, &fixture).await;
+    let invalid = preview(&app, &fixture).await;
+    let allowed = preview(&app, &fixture).await;
+    let throttled = preview(&app, &fixture).await;
+    drop(app);
+
+    database(fixture.directory.path())
+        .execute(
+            "UPDATE previews SET body=json_set(body, '$.account', 'invalid/account') WHERE id=?1",
+            [&invalid],
+        )
+        .unwrap();
+    let host = async |issued, config| {
+        let host = fixture.open(true, config);
+        host.connect(grant(issued), None).await.unwrap();
+        let app = fixture.router(&host);
+        // Carry the earlier previews into this session to reach the send itself.
+        let (_, status) = request(&app, fixture.request(api::routes::TOKEN, None)).await;
+        database(fixture.directory.path())
+            .execute(
+                "UPDATE previews SET body=json_set(body, '$.session', ?1)",
+                [status["connectionId"].as_str().unwrap()],
+            )
+            .unwrap();
+        app
+    };
+    let assert_rejected = async |app: &Router, id: &str, key: &str, reason: &str| {
+        let (_, rejected) = request(app, submit(&fixture, id, key)).await;
+        assert_eq!(
+            rejected["order"]["submissionState"], "rejected",
+            "{rejected}"
+        );
+        assert_eq!(rejected["order"]["statusMessage"], reason, "{rejected}");
+        let (_, replay) = request(app, submit(&fixture, id, key)).await;
+        assert_eq!(replay, rejected);
+    };
+    let expired = host(
+        Utc::now() - chrono::Duration::hours(1),
+        fixture.config.clone(),
+    )
+    .await;
+    assert_rejected(&expired, &auth, "expired", "Schwab authorization required").await;
+    drop(expired);
+
+    let limited = host(
+        Utc::now(),
+        ClientConfig {
+            mutations_per_account_per_minute: 1,
+            ..fixture.config.clone()
+        },
+    )
+    .await;
+    let (_, accepted) = request(&limited, submit(&fixture, &allowed, "allowed")).await;
+    assert_eq!(accepted["order"]["submissionState"], "accepted");
+    assert_rejected(
+        &limited,
+        &invalid,
+        "invalid",
+        "invalid Schwab input: invalid account hash",
+    )
+    .await;
+    assert_rejected(
+        &limited,
+        &throttled,
+        "limit",
+        "Schwab rate budget exhausted",
+    )
+    .await;
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn preview_warns_when_a_quote_cannot_supply_the_market_check() {
+    let fixture = Fixture::new().await;
+    for mode in [QuoteMode::Missing, QuoteMode::Stale, QuoteMode::Unavailable] {
+        *fixture.mock.quote_mode.lock().unwrap() = mode;
+        let app = fixture.router(&fixture.host(false).await);
+        let (status, preview) = request(
+            &app,
+            fixture.request(api::routes::ORDER_PREVIEW, Some(json!({"ticket":ticket()}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(
+            preview["warnings"],
+            json!(["Could not check against market with the available quotes"])
+        );
+    }
+}
+
+#[tokio::test]
+async fn positions_are_marked_by_schwab_when_the_quote_is_stale() {
+    let fixture = Fixture::new().await;
+    *fixture.mock.quote_mode.lock().unwrap() = QuoteMode::Stale;
+    let app = fixture.router(&fixture.host(false).await);
+    let (status, body) = request(&app, fixture.request(api::routes::POSITIONS, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The stale quote's midpoint is 20.00; Schwab values the holding at 10.00.
+    assert_eq!(body["positions"][0]["mark"], 100_000);
+}
+
+#[tokio::test]
+async fn passed_expiries_are_not_listed_even_from_a_cached_answer() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host(false).await);
+    for _ in 0..2 {
+        let (status, body) =
+            request(&app, fixture.request("/v1/expirations?symbol=SPX", None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let dates: Vec<_> = body["expirations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|expiry| expiry["key"]["date"].as_str().unwrap())
+            .collect();
+        assert!(!dates.is_empty());
+        assert!(dates.iter().all(|date| *date >= "2030-01-01"), "{dates:?}");
+    }
+}
+
+#[tokio::test]
+async fn only_fill_activities_create_or_update_fills() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host(true).await);
+    let preview_id = preview(&app, &fixture).await;
+    request(&app, submit(&fixture, &preview_id, "fills-only")).await;
+    let mut wire = fixture.mock.submitted.lock().unwrap().take().unwrap();
+    wire["orderActivityCollection"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"activityId":314,"executionType":"CANCELED","executionLegs":[
+                {"legId":1,"quantity":3,"price":99.0}
+            ]}),
+            json!({"activityId":315,"executionType":"PARTIALFILL","executionLegs":[
+                {"legId":1,"quantity":3,"price":88.0}
+            ]}),
+            json!({"activityId":316,"executionLegs":[{"legId":1,"quantity":3,"price":77.0}]}),
+        ]);
+    *fixture.mock.submitted.lock().unwrap() = Some(wire);
+
+    let (_, open) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
+    let order = &open["orders"][0];
+    assert_eq!(order["fills"].as_array().unwrap().len(), 1);
+    assert_eq!(order["fills"][0]["fillId"], "314:0");
+    assert_eq!(order["fills"][0]["price"], 99_500);
+    assert_eq!(order["averageFillPrice"], 99_500);
+}
+
+#[tokio::test]
+async fn reduced_single_and_package_units_agree_across_preview_analysis_and_fills() {
+    for (instruction, effect, leg_quantity) in
+        [("buyToOpen", "debit", 5), ("sellToOpen", "credit", 3)]
+    {
+        let fixture = Fixture::new().await;
+        let app = fixture.router(&fixture.host(true).await);
+        let mut order = ticket();
+        order["legs"][0]["instruction"] = json!(instruction);
+        order["legs"][0]["quantity"] = json!(leg_quantity);
+        order["quantity"] = json!(1);
+        order["limit"]["effect"] = json!(effect);
+        let (status, preview) = request(
+            &app,
+            fixture.request(api::routes::ORDER_PREVIEW, Some(json!({"ticket":order}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["ticket"]["quantity"], leg_quantity);
+        assert_eq!(preview["ticket"]["legs"][0]["quantity"], 1);
+        let cost = 100_000 * leg_quantity * if effect == "debit" { 1 } else { -1 };
+        assert_eq!(preview["netDebitCents"], cost);
+        let (_, result) = request(
+            &app,
+            submit(
+                &fixture,
+                preview["previewId"].as_str().unwrap(),
+                "reduced-single",
+            ),
+        )
+        .await;
+        assert_eq!(result["order"]["ticket"], preview["ticket"]);
+        let wire = fixture
+            .mock
+            .submitted
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert_eq!(wire["price"], 10.0);
+        assert_eq!(wire["orderLegCollection"][0]["quantity"], leg_quantity);
+    }
+
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host(true).await);
+    let mut order = ticket();
+    order["quantity"] = json!(2);
+    order["legs"][0]["quantity"] = json!(2);
+    order["legs"].as_array_mut().unwrap().push(json!({
+        "symbol":"SPXW  300125C05000000","quantity":2,"instruction":"sellToOpen"
+    }));
+    let (status, preview) = request(
+        &app,
+        fixture.request(api::routes::ORDER_PREVIEW, Some(json!({"ticket":order}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["ticket"]["quantity"], 4);
+    assert!(
+        preview["ticket"]["legs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|leg| leg["quantity"] == 1)
+    );
+    assert_eq!(preview["netDebitCents"], 400_000);
+    assert_eq!(preview["warnings"].as_array().unwrap().len(), 2);
+    order.as_object_mut().unwrap().remove("timeInForce");
+    let (_, analysis) = request(
+        &app,
+        fixture.request(api::routes::ANALYZE, Some(order.clone())),
+    )
+    .await;
+    assert_eq!(analysis["netDebitCents"], 400_000);
+    assert_eq!(
+        analysis["market"],
+        json!({
+            "natural":{"effect":"even","price":0}, "mid":{"effect":"credit","price":20_000},
+            "passive":{"effect":"credit","price":40_000},
+            "bid":{"effect":"even","price":0}, "ask":{"effect":"credit","price":40_000}
+        })
+    );
+    // A 10.00 debit limit against a 2.00 credit midpoint.
+    assert_eq!(analysis["limitVsMid"], 120_000);
+    order.as_object_mut().unwrap().remove("limit");
+    let (status, marked) = request(
+        &app,
+        fixture.request(api::routes::ANALYZE, Some(order.clone())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{marked}");
+    assert_eq!(marked["netDebitCents"], -80_000);
+    order["legs"][1]["symbol"] = json!("SPXW  300125C05005000");
+    let (status, unavailable) =
+        request(&app, fixture.request(api::routes::ANALYZE, Some(order))).await;
+    assert_eq!(status, StatusCode::OK, "{unavailable}");
+    assert!(unavailable["market"].is_null());
+    assert!(unavailable["netDebitCents"].is_null());
+    assert!(unavailable["maxProfit"].is_null());
+    assert!(unavailable["maxLoss"].is_null());
+
+    request(
+        &app,
+        submit(
+            &fixture,
+            preview["previewId"].as_str().unwrap(),
+            "reduced-package",
+        ),
+    )
+    .await;
+    let mut wire = fixture.mock.submitted.lock().unwrap().take().unwrap();
+    assert_eq!(wire["orderType"], "NET_DEBIT");
+    assert_eq!(wire["price"], 10.0);
+    assert!(
+        wire["orderLegCollection"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|leg| leg["quantity"] == 4)
+    );
+    wire["quantity"] = json!(8);
+    wire["filledQuantity"] = json!(2);
+    wire["remainingQuantity"] = json!(6);
+    wire["orderActivityCollection"][0]["executionLegs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"legId":2,"quantity":1,"price":12.0}));
+    *fixture.mock.submitted.lock().unwrap() = Some(wire);
+    let (_, open) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
+    let order = &open["orders"][0];
+    assert_eq!(order["filledQuantity"], 1);
+    assert_eq!(order["remainingQuantity"], 3);
+    assert_eq!(order["fills"][1]["quantity"], 1);
+    assert_eq!(order["averageFillPrice"], 20_500);
+}
+
+#[tokio::test]
+async fn pm_indexes_use_thirteen_hundred_et_on_early_close_and_holiday_is_closed() {
+    let fixture = Fixture::new().await;
+    fixture.mock.early_close.store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host(true).await);
+    let settlement = chrono::DateTime::parse_from_rfc3339("2030-01-18T13:00:00-05:00")
+        .unwrap()
+        .timestamp_millis();
+    for (underlying, root) in [
+        ("SPX", "SPXW"),
+        ("XSP", "XSP"),
+        ("NDX", "NDXP"),
+        ("RUT", "RUTW"),
+        ("OEX", "OEX"),
+        ("NANOS", "NANOS"),
+    ] {
+        let mut order = ticket();
+        order.as_object_mut().unwrap().remove("timeInForce");
+        order["symbol"] = json!(underlying);
+        order["legs"][0]["symbol"] = json!(format!("{root:6}300118C05000000"));
+        let (status, analysis) =
+            request(&app, fixture.request(api::routes::ANALYZE, Some(order))).await;
+        assert_eq!(status, StatusCode::OK, "{root}: {analysis}");
+        assert_eq!(analysis["frontExpiryAt"], settlement, "{root}");
+    }
+    let chain_path = "/v1/chain?symbol=SPX&date=2030-01-18&root=SPXW&settlement=pm";
+    let (_, chain) = request(&app, fixture.request(chain_path, None)).await;
+    assert_eq!(chain["expiration"]["settlementAt"], settlement);
+    fixture.mock.chain_spx_only.store(true, Ordering::SeqCst);
+    let (status, empty_chain) = request(&app, fixture.request(chain_path, None)).await;
+    assert_eq!(status, StatusCode::OK, "{empty_chain}");
+    assert_eq!(empty_chain["contracts"], json!([]));
+    assert_eq!(empty_chain["expiration"]["settlementAt"], settlement);
+
+    let mut holiday = ticket();
+    holiday["legs"][0]["symbol"] = json!("SPXW  300121C05000000");
+    let (status, result) = request(
+        &app,
+        fixture.request(api::routes::ORDER_PREVIEW, Some(json!({"ticket":holiday}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .contains("closed trading day")
+    );
+
+    let fixture = Fixture::new().await;
+    fixture.mock.hours_unavailable.store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host(true).await);
+    let (status, chain) = request(&app, fixture.request(chain_path, None)).await;
+    assert_eq!(status, StatusCode::OK, "{chain}");
+    assert!(chain["expiration"]["settlementAt"].is_null());
+}
+
+#[tokio::test]
+async fn chain_exposes_decimal_iv_without_a_second_percent_conversion() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host(false).await);
+    let chain_path = "/v1/chain?symbol=SPX&date=2030-01-18&root=SPXW&settlement=pm";
+    let (status, chain) = request(&app, fixture.request(chain_path, None)).await;
+    assert_eq!(status, StatusCode::OK, "{chain}");
+    let contracts = chain["contracts"].as_array().unwrap();
+    assert_eq!(contracts.len(), 2);
+    for contract in contracts {
+        assert_eq!(contract["quote"]["impliedVolatility"], json!(0.185));
+    }
+}
+
+#[tokio::test]
+async fn three_second_polling_coalesces_broker_requests() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host(true).await);
+    let preview_id = preview(&app, &fixture).await;
+    request(&app, submit(&fixture, &preview_id, "polling")).await;
+    let start_requests = fixture.mock.requests.load(Ordering::SeqCst);
+    let mut orders = ticket();
+    orders.as_object_mut().unwrap().remove("timeInForce");
+    let mut interval = tokio::time::interval(Duration::from_secs(3));
+    for _ in 0..4 {
+        interval.tick().await;
+        let (quotes, positions, analysis, open, history) = tokio::join!(
+            request(
+                &app,
+                fixture.request("/v1/quotes?symbols=SPX,SPXW300118C05000000", None)
+            ),
+            request(&app, fixture.request(api::routes::POSITIONS, None)),
+            request(
+                &app,
+                fixture.request(api::routes::ANALYZE, Some(orders.clone()))
+            ),
+            request(&app, fixture.request(api::routes::OPEN_ORDERS, None)),
+            request(&app, fixture.request(api::routes::ORDER_HISTORY, None)),
+        );
+        for (status, body) in [quotes, positions, analysis, open, history] {
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
+    assert_eq!(fixture.mock.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.mock.position_reads.load(Ordering::SeqCst), 1);
+    // Once for the ticket's date and once for today, which the streamer follows.
+    assert_eq!(fixture.mock.hours_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.mock.order_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.mock.quote_reads.load(Ordering::SeqCst), 2);
+    let polling_requests = fixture.mock.requests.load(Ordering::SeqCst) - start_requests;
+    assert!(
+        polling_requests <= 12,
+        "{polling_requests} broker calls in four polls"
+    );
+}
+
+#[tokio::test]
+async fn startup_recovers_interrupted_send_without_resending() {
+    let fixture = Fixture::new().await;
+    fixture.mock.missing_location.store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host(true).await);
+    let id = preview(&app, &fixture).await;
+    let (_, unknown) = request(&app, submit(&fixture, &id, "restart-key")).await;
+    let order = &unknown["order"];
+    let local = order["orderId"].as_str().unwrap();
+    drop(app);
+    let db = database(fixture.directory.path());
+    // Recover the exact durable snapshot that the broker saw during the send.
+    let (state, summary) = fixture.mock.captured_send.lock().unwrap().clone().unwrap();
+    db.execute(
+        "UPDATE order_intents SET phase='sending',state=?1 WHERE id=?2",
+        (state, local),
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE order_history SET body=?1 WHERE id=?2",
+        (summary, local),
+    )
+    .unwrap();
+    fixture.mock.show_order.store(true, Ordering::SeqCst);
+    let restarted = fixture.host(false).await;
+    let phase = || {
+        db.query_row(
+            "SELECT phase FROM order_intents WHERE id=?1",
+            [local],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(phase(), "unknown");
+    restarted.start_tracking();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while phase() != "accepted" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let app = fixture.router(&restarted);
+    let (_, replay) = request(&app, submit(&fixture, &id, "restart-key")).await;
+    assert_eq!(replay["order"]["orderId"], local);
+    assert_eq!(replay["order"]["brokerOrderId"], "71");
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn market_payoff_positions_and_groups_use_the_v1_contract() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host(false).await);
+    let (_, quotes) = request(
+        &app,
+        fixture.request("/v1/quotes?symbols=SPX,SPXW300118C05000000", None),
+    )
+    .await;
+    assert_eq!(quotes["quotes"][0]["feed"], "stale");
+    assert_eq!(quotes["quotes"][1]["feed"], "delayed");
+    assert!(quotes["quotes"][1]["delta"].is_null());
+    let (_, expirations) = request(&app, fixture.request("/v1/expirations?symbol=SPX", None)).await;
+    let keys: Vec<_> = expirations["expirations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["key"].clone())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            json!({"date":"2030-01-17","root":"SPXW","settlement":"pm"}),
+            json!({"date":"2030-01-18","root":"SPX","settlement":"am"}),
+            json!({"date":"2030-01-18","root":"SPXW","settlement":"pm"}),
+        ]
+    );
+    assert_eq!(fixture.mock.chain_reads.load(Ordering::SeqCst), 0);
+    let (status, chain) = request(
+        &app,
+        fixture.request(
+            "/v1/chain?symbol=SPX&date=2030-01-18&root=SPXW&settlement=pm",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chain}");
+    assert_eq!(chain["contracts"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        chain["contracts"][0]["contract"]["expiration"]["key"]["root"],
+        "SPXW"
+    );
+    let mut analysis = ticket();
+    analysis.as_object_mut().unwrap().remove("timeInForce");
+    let (_, exact) = request(
+        &app,
+        fixture.request(api::routes::ANALYZE, Some(analysis.clone())),
+    )
+    .await;
+    assert_eq!(exact["maxLoss"]["cents"], 300_000);
+    assert_eq!(exact["maxProfit"], json!({"kind":"unbounded"}));
+    assert_eq!(exact["breakevens"][0]["spot"], 50_100_000);
+    assert_eq!(exact["estimated"], false);
+    assert_eq!(exact["averageIvBps"], 2000);
+    analysis["legs"].as_array_mut().unwrap().push(json!({
+        "symbol":"SPXW  300125C05000000","quantity":1,"instruction":"sellToOpen"
+    }));
+    let (status, mixed) =
+        request(&app, fixture.request(api::routes::ANALYZE, Some(analysis))).await;
+    assert_eq!(status, StatusCode::OK, "{mixed}");
+    assert_eq!(mixed["estimated"], true);
+    assert_eq!(mixed["averageIvBps"], 2100);
+    assert!(mixed["maxProfit"].is_object());
+    let (_, positions) = request(&app, fixture.request(api::routes::POSITIONS, None)).await;
+    assert_eq!(positions["positions"][0]["profitLossCents"], 0);
+    let id = positions["positions"][0]["positionId"].as_str().unwrap();
+    let payload = json!({"name":"Long SPX","positionIds":[id]});
+    let (_, created) = request(
+        &app,
+        fixture.request(api::routes::STRATEGY_GROUPS, Some(payload.clone())),
+    )
+    .await;
+    assert_eq!(created["group"]["netCostCents"], 300_000);
+    assert_eq!(created["group"]["valueCents"], 300_000);
+    assert_eq!(created["group"]["profitLossCents"], 0);
+    let group_id = &created["group"]["groupId"];
+    let (status, _) = request(
+        &app,
+        fixture.request(api::routes::STRATEGY_GROUPS, Some(payload)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, renamed) = request(
+        &app,
+        fixture.request(
+            api::routes::RENAME_STRATEGY_GROUP,
+            Some(json!({"groupId":group_id,"name":"SPX call"})),
+        ),
+    )
+    .await;
+    assert_eq!(renamed["group"]["name"], "SPX call");
+    let (status, body) = request(
+        &app,
+        fixture.request(
+            api::routes::UNGROUP_STRATEGY,
+            Some(json!({"groupId":group_id})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(body.is_null());
+}

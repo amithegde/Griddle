@@ -1,0 +1,133 @@
+# Griddle architecture
+
+## Workspace
+
+| Member | Package | Responsibility |
+| --- | --- | --- |
+| `crates/core` | `griddle-core` | Pure Verus-verified domain. Owns fixed-point money, OSI symbols, index roots and settlement, order construction and strategy classification, order state transitions, expiry payoff, extrema, breakevens, and aggregation of quantized values. No I/O, async, or floats. |
+| `crates/pricing` | `griddle-pricing` | Unverified float kernel for Black–Scholes, implied volatility, and curve sampling. Quantizes results before core consumes them. Pin behavior with [payoff fixtures](payoff.md). |
+| `crates/schwab` | `griddle-schwab` | Schwab OAuth, token handling, DPAPI app credential and certificate storage, REST, and streamer. The `schwab-tool` binary signs in and provides broker integration diagnostics. |
+| `crates/api` | `griddle-api` | Shared serde HTTP requests, responses, and error contract. Generates the web app's types. |
+| `crates/host` | `griddle-host` | Local HTTP backend executable. Owns business rules, orchestration, SQLite, all order submission, and serves the web app. |
+| `crates/cli` | `griddle-cli` | The `griddle` CLI for coding agents. Depends only on `griddle-api` among workspace members and calls the same HTTP operations as the web app. |
+
+The host calls core, pricing, and Schwab adapters and translates their
+results to API types. Core has no dependency on pricing or adapters. The web
+app and CLI share the v1 HTTP polling contract with future clients.
+
+## Web app
+
+`web/` is a React and TypeScript app built with Vite, outside the Cargo
+workspace. It renders host results, calls the HTTP API, and enforces the
+[review and submit interaction](ui.md#order-ticket-review-to-submit). It holds
+no pricing, payoff, order, or money rules beyond formatting and chart scaling;
+add a host field or endpoint for anything else. `web/src/api.gen.ts` is
+generated from `griddle-api` and committed. A `griddle-api` test fails when it
+is stale.
+
+## Local boundaries
+
+- Bind `griddle-host` to `127.0.0.1:17345` by default. Require a `Host` equal
+  to the loopback authority, including its port, on every request, and refuse
+  any `Origin` other than the host's own. Send no CORS headers. Apply these
+  checks before processing a request.
+- Serve the built web app from the same origin as the API, with a content
+  security policy limited to that origin, no inline script, and no framing,
+  plus `nosniff`, `no-referrer`, and `no-store`. Static files are read once at
+  startup. Unknown API paths never fall back to the app.
+- Require a bearer token on every API route except the session exchange. It is
+  the per-install API token from `%LOCALAPPDATA%\Griddle\api-token`, used by
+  the CLI, or a browser session token. The API token never reaches a browser.
+- Sign a browser in with a login code: random, single use, valid for two
+  minutes, and passed in the URL fragment. The page removes the fragment,
+  exchanges the code for a session token, and keeps that in `localStorage`.
+  Minting a code requires the API token. Sessions are bounded in number and
+  end when the host stops. No cookies.
+- Keep the Schwab token in host memory only. See
+  [token handling](#schwab-token).
+- Show every time a person reads in America/New_York and label it ET: the web
+  app, CLI tables, and `schwab-tool` diagnostics. Count days and pick market
+  dates on the ET calendar. Storage, the HTTP contract, and CLI JSON use UTC
+  epoch milliseconds.
+- Keep SQLite under `%LOCALAPPDATA%\Griddle\`. Persist previews, order intents,
+  broker links, fills, order history, and strategy groups locally.
+- Keep stored app credentials under `%LOCALAPPDATA%\Griddle\secrets\` encrypted
+  with `CryptProtectData` in current-user scope with no optional entropy. Keep
+  plaintext secrets and authorization headers out of repository files and
+  logs.
+- Record verified and unverified dependencies in the
+  [trusted base](trusted-base.md).
+
+## Schwab token
+
+- The host starts disconnected. A session or API token holder signs in on
+  Schwab's page or pastes a token, reads its status, or removes it through
+  `/v1/token`. Status carries no token text.
+- Never write the token to disk, logs, error text, responses, or browser
+  storage, and write app credentials only encrypted, when the user asks to
+  remember them. Wrap both in types that redact `Debug` and zero their memory
+  on drop. Copies made by libraries and the operating system are not
+  controlled.
+- Setting or removing a token starts a new broker connection: stop the
+  streamer, drop account, position, and quote caches, and refuse previews made
+  earlier. A refresh still in flight cannot restore the earlier token.
+- Adding the app key and secret to a connected token keeps the connection and
+  renews the access token at once. They are kept or saved only if Schwab
+  accepts them.
+- Removing the token only makes Griddle forget it. Griddle calls no Schwab
+  revocation endpoint.
+
+### Sign-in
+
+- `POST /v1/schwab/sign-in` starts one pending attempt and returns Schwab's
+  authorization URL, which carries the app key. The web app opens it in a tab
+  with no opener.
+- While the attempt is pending, a TLS listener on `127.0.0.1` at the callback
+  port accepts only `GET` for the callback path with the exact `Host`, and
+  only with the attempt's `state`. Without one, its page asks the user to paste
+  the address, and the attempt stays pending. It
+  closes when the attempt succeeds, fails, is cancelled, or after five
+  minutes. Another program holding the port is reported.
+- The callback URL is a canonical `https://127.0.0.1` or `https://localhost`
+  URL without query or trailing slash. Schwab receives it exactly as entered.
+- The listener presents a self-signed certificate, saved encrypted and reused
+  until it is about to expire.
+- `POST /v1/schwab/sign-in/redirect` completes the attempt from a pasted
+  redirect address, with or without `state`.
+- Forgetting saved credentials also stops a pending attempt or renewal from
+  saving what it was given.
+- A new token, a removed token, or a newer attempt cancels the pending one. An
+  exchange already in flight installs nothing.
+
+## Order submission
+
+1. **Preview.** Validate and normalize the account and order. Persist an
+   immutable, expiring preview and return its ID. Preview has no side effect
+   at the broker that can place an order.
+   Reduce leg counts by their GCD and multiply package quantity by it. Return
+   the reduced ticket and price its cost and fills per reduced unit. Warn when
+   the limit direction opposes the market midpoint or its signed distance
+   exceeds both one point and half the midpoint magnitude.
+2. **Submit.** Accept the preview ID and an idempotency key. Bind replay to
+   the original preview and order intent, return its persisted result or
+   current state, and reject a conflicting key reuse. An atomic SQLite write
+   claims each preview once and records the intent and mode before any send.
+3. **Execute.** Without `--live-orders`, record a dry-run order without a
+   broker mutation. A dry-run intent remains dry run across restarts. In live
+   mode, persist the send attempt before calling Schwab and record the broker
+   ID or the classified outcome. Confirmation of acceptance is separate
+   from fill status.
+4. **Reconcile.** Treat a persisted send without a durable outcome as unknown
+   after restart. Reconcile [unknown outcomes](schwab-api.md#submission-outcomes)
+   before any resend. Read-only tracking refreshes status and fills without
+   placing orders.
+
+## Version 1
+
+Serve streamer-first quotes with a five-second REST fallback cache. Coalesce
+market hours, account selection, position reads, and order refreshes across
+polling requests. Load option chains on demand. Analysis reports natural,
+midpoint, and passive prices per reduced unit when every leg has a usable
+bid and ask. Provide a payoff chart with projected date and IV controls, order
+preview and submission, order tracking, leg views, order history, and strategy
+groups.

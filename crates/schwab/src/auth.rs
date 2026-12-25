@@ -1,0 +1,626 @@
+use std::{sync::Arc, time::Duration};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use reqwest::{Response, StatusCode};
+use serde::Deserialize;
+use tokio::{
+    sync::Mutex,
+    time::{Instant, sleep, timeout},
+};
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::{AppCredentials, Error, GrantLock, Secret, TokenDictionary, TokenGrant, TokenStore};
+
+pub(crate) const ERROR_LIMIT: usize = 16 * 1024;
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStatus {
+    pub connected: bool,
+    pub access_issued_at: Option<DateTime<Utc>>,
+    pub access_expires_at: Option<DateTime<Utc>>,
+    pub refresh_issued_at: Option<DateTime<Utc>>,
+    pub refresh_expires_at: Option<DateTime<Utc>>,
+    /// The access token has not expired and Schwab has not rejected it.
+    pub access_usable: bool,
+    /// App credentials and an unexpired refresh grant are both present.
+    pub refresh_available: bool,
+    pub app_credentials_present: bool,
+    pub authorization_required: bool,
+    pub last_refresh: Option<LastRefresh>,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct LastRefresh {
+    pub at: DateTime<Utc>,
+    pub outcome: RefreshOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RefreshOutcome {
+    Succeeded,
+    /// Schwab refused the request without revoking the grant.
+    Rejected,
+    /// The refresh grant is no longer valid.
+    AuthorizationRequired,
+    /// No usable answer: transport failure, timeout or server error.
+    Failed,
+}
+
+pub struct Authorization {
+    url: Url,
+    oauth_base: Url,
+    /// The callback exactly as registered; Schwab compares the whole string.
+    redirect: String,
+    state: String,
+    app: AppCredentials,
+    expires: Instant,
+}
+
+impl Authorization {
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// Whether `callback` is this attempt's redirect, without using the attempt.
+    /// `AuthorizationRequired` means it is, and Schwab refused the sign-in.
+    pub fn check_callback(&self, callback: &str) -> Result<(), Error> {
+        self.code(callback).map(drop)
+    }
+
+    /// The authorization code, decoded once. A different `state` is refused; an
+    /// absent one is accepted, as Schwab may not echo it.
+    fn code(&self, callback: &str) -> Result<Secret, Error> {
+        const MISMATCH: Error =
+            Error::InvalidInput("OAuth callback did not match the pending authorization");
+        let (address, _) = callback.split_once('?').ok_or(MISMATCH)?;
+        // A browser adds the root path to a callback registered without one.
+        let rooted = !self.redirect.ends_with('/')
+            && Url::parse(&self.redirect).is_ok_and(|url| url.path() == "/")
+            && address.strip_suffix('/') == Some(&self.redirect);
+        if address != self.redirect && !rooted {
+            return Err(MISMATCH);
+        }
+        let callback = Url::parse(callback).map_err(|_| MISMATCH)?;
+        let (mut code, mut state, mut refusal) = (None, None, None);
+        for (key, value) in callback.query_pairs() {
+            let slot = match key.as_ref() {
+                "code" => &mut code,
+                "state" => &mut state,
+                "error" => &mut refusal,
+                _ => continue,
+            };
+            if slot.replace(value.into_owned()).is_some() {
+                return Err(Error::InvalidInput("duplicate OAuth callback parameter"));
+            }
+        }
+        if callback.fragment().is_some()
+            || state.is_some_and(|state| state != self.state)
+            || Instant::now() > self.expires
+        {
+            return Err(MISMATCH);
+        }
+        match code.filter(|code| !code.is_empty()) {
+            Some(code) => Ok(code.into()),
+            None if refusal.is_some() => Err(Error::AuthorizationRequired),
+            None => Err(MISMATCH),
+        }
+    }
+}
+
+pub(crate) struct Auth {
+    store: Arc<dyn TokenStore>,
+    base: Url,
+    http: reqwest::Client,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    cached: Option<TokenGrant>,
+    failed_access: Option<Secret>,
+    pending_save: Option<PendingSave>,
+    last_refresh: Option<LastRefresh>,
+}
+
+struct PendingSave {
+    grant: TokenGrant,
+    previous: Option<TokenGrant>,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: Secret,
+    refresh_token: Option<Secret>,
+    id_token: Option<Secret>,
+    token_type: Option<String>,
+    expires_in: Option<i64>,
+    scope: Option<String>,
+}
+
+impl Auth {
+    pub(crate) fn new(store: Arc<dyn TokenStore>, base: Url, http: reqwest::Client) -> Self {
+        Self {
+            store,
+            base,
+            http,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    pub(crate) async fn status(&self) -> Result<AuthStatus, Error> {
+        let state = self.state.lock().await;
+        let grant = self.store.load_grant()?;
+        let app_credentials_present = self.store.load_app()?.is_some();
+        let now = Utc::now();
+        let access_expires_at = grant.as_ref().and_then(access_expiry);
+        let refresh_expires_at = grant.as_ref().and_then(refresh_expiry);
+        let access_usable = access_expires_at.is_some_and(|expiry| expiry > now)
+            && grant.as_ref().is_some_and(|grant| {
+                state.failed_access.as_ref() != Some(&grant.token_dictionary.access_token)
+            });
+        let refresh_available =
+            app_credentials_present && refresh_expires_at.is_some_and(|expiry| expiry > now);
+        Ok(AuthStatus {
+            connected: grant.is_some(),
+            access_issued_at: grant.as_ref().and_then(|grant| grant.access_token_issued),
+            access_expires_at,
+            refresh_issued_at: grant.as_ref().and_then(|grant| grant.refresh_token_issued),
+            refresh_expires_at,
+            access_usable,
+            refresh_available,
+            app_credentials_present,
+            authorization_required: !access_usable && !refresh_available,
+            last_refresh: state.last_refresh,
+        })
+    }
+
+    pub(crate) fn begin(&self, redirect: &str) -> Result<Authorization, Error> {
+        let parsed =
+            Url::parse(redirect).map_err(|_| Error::InvalidInput("invalid OAuth callback"))?;
+        if parsed.scheme() != "https"
+            || parsed.host().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(Error::InvalidInput("invalid OAuth callback"));
+        }
+        let app = self.store.load_app()?.ok_or(Error::AuthorizationRequired)?;
+        let state = uuid::Uuid::new_v4().to_string();
+        let mut url = self.endpoint("v1/oauth/authorize")?;
+        url.query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", app.app_key.expose())
+            .append_pair("redirect_uri", redirect)
+            .append_pair("state", &state);
+        Ok(Authorization {
+            url,
+            oauth_base: self.base.clone(),
+            redirect: redirect.to_owned(),
+            state,
+            app,
+            expires: Instant::now() + Duration::from_secs(600),
+        })
+    }
+
+    pub(crate) async fn complete(
+        &self,
+        pending: Authorization,
+        callback: &str,
+    ) -> Result<(), Error> {
+        let code = pending.code(callback)?;
+        if pending.oauth_base != self.base {
+            return Err(Error::InvalidInput(
+                "OAuth callback did not match the pending authorization",
+            ));
+        }
+        let mut state = self.state.lock().await;
+        let _guard = self.lock_store().await?;
+        let previous = self.store.load_grant()?;
+        let response = self
+            .token_request(
+                &pending.app,
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("code", code.expose()),
+                    ("redirect_uri", &pending.redirect),
+                ],
+            )
+            .await?;
+        let grant = make_grant(response, None);
+        self.persist(&mut state, grant, previous)?;
+        Ok(())
+    }
+
+    pub(crate) async fn access(&self, rejected: Option<&str>) -> Result<Secret, Error> {
+        self.token(rejected, None).await
+    }
+
+    /// Refreshes with `app` now, however fresh the access token is, to learn
+    /// whether Schwab accepts these credentials.
+    pub(crate) async fn renew(&self, app: &AppCredentials) -> Result<(), Error> {
+        self.token(None, Some(app)).await.map(drop)
+    }
+
+    /// An access token, refreshed when it must be, or when `trial` credentials
+    /// are to be proven.
+    async fn token(
+        &self,
+        rejected: Option<&str>,
+        trial: Option<&AppCredentials>,
+    ) -> Result<Secret, Error> {
+        let mut state = self.state.lock().await;
+        if self.store.revoked() {
+            *state = State::default();
+            return Err(Error::AuthorizationRequired);
+        }
+        if let Some(rejected) = rejected
+            && state
+                .cached
+                .as_ref()
+                .is_none_or(|grant| grant.token_dictionary.access_token.expose() == rejected)
+        {
+            state.failed_access = Some(rejected.into());
+        }
+        if trial.is_none()
+            && state.pending_save.is_none()
+            && let Some(grant) = &state.cached
+            && usable(grant, &state, rejected, 61)
+        {
+            return Ok(grant.token_dictionary.access_token.clone());
+        }
+
+        let _guard = self.lock_store().await?;
+        let stored = self.store.load_grant()?;
+        if let Some(pending) = state.pending_save.take() {
+            if same_grant(stored.as_ref(), pending.previous.as_ref()) {
+                self.persist(&mut state, pending.grant, stored)?;
+            } else {
+                state.cached = stored;
+            }
+        } else {
+            state.cached = stored;
+        }
+        let grant = state.cached.clone().ok_or(Error::AuthorizationRequired)?;
+        if trial.is_none() && usable(&grant, &state, rejected, 61) {
+            return Ok(grant.token_dictionary.access_token);
+        }
+        let app = match trial {
+            Some(app) => Some(app.clone()),
+            None => self.store.load_app()?,
+        };
+        let refresh = grant.token_dictionary.refresh_token.as_ref();
+        let refresh =
+            refresh.filter(|_| refresh_expiry(&grant).is_some_and(|expiry| expiry > Utc::now()));
+        let (Some(app), Some(refresh)) = (app, refresh) else {
+            if trial.is_none() && usable(&grant, &state, rejected, 0) {
+                return Ok(grant.token_dictionary.access_token);
+            }
+            return Err(Error::AuthorizationRequired);
+        };
+        if trial.is_none()
+            && grant
+                .refresh_probe_after
+                .is_some_and(|until| until > Utc::now())
+        {
+            return Err(Error::RefreshRejected);
+        }
+        let response = match self.refresh(&app, refresh.expose()).await {
+            // Refused trial credentials must not cost access that still works.
+            Err(error) if trial.is_some() && usable(&grant, &state, rejected, 0) => {
+                return Err(error);
+            }
+            response => response,
+        };
+        match response {
+            Ok(response) => {
+                let mut renewed = make_grant(response, Some(&grant));
+                if access_expiry(&renewed).is_none_or(|expiry| expiry <= Utc::now())
+                    || rejected == Some(renewed.token_dictionary.access_token.expose())
+                {
+                    record(&mut state, RefreshOutcome::Rejected);
+                    renewed.refresh_probe_after = Some(Utc::now() + TimeDelta::minutes(5));
+                    self.persist(&mut state, renewed.clone(), Some(grant))?;
+                    state.failed_access = Some(renewed.token_dictionary.access_token);
+                    return Err(Error::RefreshRejected);
+                }
+                record(&mut state, RefreshOutcome::Succeeded);
+                self.persist(&mut state, renewed.clone(), Some(grant))?;
+                Ok(renewed.token_dictionary.access_token)
+            }
+            Err(Error::AuthorizationRequired) => {
+                record(&mut state, RefreshOutcome::AuthorizationRequired);
+                let mut invalid = grant.clone();
+                invalid.token_dictionary.access_token = Secret::default();
+                invalid.token_dictionary.refresh_token = None;
+                self.persist(&mut state, invalid, Some(grant))?;
+                Err(Error::AuthorizationRequired)
+            }
+            Err(Error::RefreshRejected) => {
+                record(&mut state, RefreshOutcome::Rejected);
+                let mut throttled = grant.clone();
+                throttled.refresh_probe_after = Some(Utc::now() + TimeDelta::minutes(5));
+                self.persist(&mut state, throttled, Some(grant.clone()))?;
+                state.failed_access = Some(grant.token_dictionary.access_token);
+                Err(Error::RefreshRejected)
+            }
+            Err(error) => {
+                record(&mut state, RefreshOutcome::Failed);
+                state.failed_access = Some(grant.token_dictionary.access_token);
+                state.cached = None;
+                Err(error)
+            }
+        }
+    }
+
+    fn persist(
+        &self,
+        state: &mut State,
+        grant: TokenGrant,
+        previous: Option<TokenGrant>,
+    ) -> Result<(), Error> {
+        if let Err(error) = self.store.save_grant(&grant) {
+            state.pending_save = Some(PendingSave { grant, previous });
+            state.cached = None;
+            return Err(error);
+        }
+        state.cached = Some(grant);
+        state.failed_access = None;
+        Ok(())
+    }
+
+    async fn lock_store(&self) -> Result<Box<dyn GrantLock>, Error> {
+        timeout(Duration::from_secs(40), async {
+            loop {
+                if let Some(lock) = self.store.try_lock()? {
+                    return Ok(lock);
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| Error::Store("timed out waiting for grant lock"))?
+    }
+
+    async fn refresh(
+        &self,
+        app: &AppCredentials,
+        refresh_token: &str,
+    ) -> Result<TokenResponse, Error> {
+        for attempt in 0..2 {
+            let result = self
+                .token_request(
+                    app,
+                    &[
+                        ("grant_type", "refresh_token"),
+                        ("refresh_token", refresh_token),
+                    ],
+                )
+                .await;
+            match result {
+                Err(Error::Http {
+                    status,
+                    retry_after,
+                }) if status == 429 || status >= 500 => {
+                    let delay = Duration::from_millis(250 << attempt);
+                    sleep(
+                        retry_after
+                            .unwrap_or(delay)
+                            .max(delay)
+                            .min(Duration::from_secs(3)),
+                    )
+                    .await;
+                }
+                result => return result,
+            }
+        }
+        self.token_request(
+            app,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+            ],
+        )
+        .await
+    }
+
+    async fn token_request(
+        &self,
+        app: &AppCredentials,
+        form: &[(&str, &str)],
+    ) -> Result<TokenResponse, Error> {
+        let url = self.endpoint("v1/oauth/token")?;
+        timeout(REQUEST_TIMEOUT, async {
+            let mut response = self
+                .http
+                .post(url)
+                .basic_auth(app.app_key.expose(), Some(app.app_secret.expose()))
+                .form(form)
+                .send()
+                .await
+                .map_err(transport)?;
+            let status = response.status();
+            if status.is_success() {
+                let body = Zeroizing::new(bounded_body(&mut response, 1024 * 1024).await?);
+                let token: TokenResponse = serde_json::from_slice(&body)
+                    .map_err(|_| Error::Malformed("token response"))?;
+                if token.access_token.is_blank() {
+                    return Err(Error::Malformed("missing access token"));
+                }
+                return Ok(token);
+            }
+            let retry_after = retry_after(&response);
+            if status.is_client_error()
+                && !matches!(
+                    status,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                )
+            {
+                let body = timeout(Duration::from_secs(2), error_body(&mut response))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                let matches = |text: &str| text.to_ascii_lowercase().contains("invalid_grant");
+                if matches(&String::from_utf8_lossy(&body))
+                    || serde_json::from_slice::<serde_json::Value>(&body)
+                        .is_ok_and(|value| matches(&value.to_string()))
+                {
+                    return Err(Error::AuthorizationRequired);
+                }
+                return Err(Error::RefreshRejected);
+            }
+            Err(Error::Http {
+                status: status.as_u16(),
+                retry_after,
+            })
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    pub(crate) fn try_lock_stream(&self) -> Result<Option<Box<dyn GrantLock>>, Error> {
+        self.store.try_lock_stream()
+    }
+
+    fn endpoint(&self, path: &str) -> Result<Url, Error> {
+        self.base
+            .join(path)
+            .map_err(|_| Error::InvalidInput("invalid OAuth base URL"))
+    }
+}
+
+fn record(state: &mut State, outcome: RefreshOutcome) {
+    state.last_refresh = Some(LastRefresh {
+        at: Utc::now(),
+        outcome,
+    });
+}
+
+fn usable(grant: &TokenGrant, state: &State, rejected: Option<&str>, margin: i64) -> bool {
+    let access = &grant.token_dictionary.access_token;
+    !access.expose().is_empty()
+        && Some(access.expose()) != rejected
+        && Some(access) != state.failed_access.as_ref()
+        && access_expiry(grant)
+            .is_some_and(|expiry| expiry >= Utc::now() + TimeDelta::seconds(margin))
+}
+
+fn same_grant(left: Option<&TokenGrant>, right: Option<&TokenGrant>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            left.access_token_issued == right.access_token_issued
+                && left.refresh_probe_after == right.refresh_probe_after
+                && left.token_dictionary.access_token == right.token_dictionary.access_token
+                && left.token_dictionary.refresh_token == right.token_dictionary.refresh_token
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn access_expiry(grant: &TokenGrant) -> Option<DateTime<Utc>> {
+    if grant.token_dictionary.access_token.expose().is_empty() {
+        return None;
+    }
+    let seconds = grant.token_dictionary.expires_in.unwrap_or(1_800);
+    grant
+        .access_token_issued?
+        .checked_add_signed(TimeDelta::try_seconds(seconds)?)
+}
+
+fn refresh_expiry(grant: &TokenGrant) -> Option<DateTime<Utc>> {
+    grant
+        .token_dictionary
+        .refresh_token
+        .as_ref()
+        .filter(|token| !token.is_blank())?;
+    grant
+        .refresh_token_issued?
+        .checked_add_signed(TimeDelta::days(7))
+}
+
+fn make_grant(token: TokenResponse, previous: Option<&TokenGrant>) -> TokenGrant {
+    let now = Utc::now();
+    let refresh_token = token
+        .refresh_token
+        .filter(|token| !token.is_blank())
+        .or_else(|| previous.and_then(|grant| grant.token_dictionary.refresh_token.clone()));
+    let refresh_token_issued = match previous {
+        Some(grant) if refresh_token == grant.token_dictionary.refresh_token => {
+            grant.refresh_token_issued
+        }
+        _ => refresh_token.as_ref().map(|_| now),
+    };
+    let access_token_issued = match previous {
+        Some(grant) if token.access_token == grant.token_dictionary.access_token => {
+            grant.access_token_issued
+        }
+        _ => Some(now),
+    };
+    TokenGrant {
+        access_token_issued,
+        refresh_token_issued,
+        refresh_probe_after: None,
+        token_dictionary: TokenDictionary {
+            access_token: token.access_token,
+            refresh_token,
+            id_token: token.id_token,
+            token_type: token.token_type,
+            expires_in: token.expires_in,
+            scope: token.scope,
+        },
+    }
+}
+
+pub(crate) fn transport(error: reqwest::Error) -> Error {
+    if error.is_timeout() {
+        Error::Timeout
+    } else {
+        Error::Transport
+    }
+}
+
+pub(crate) fn retry_after(response: &Response) -> Option<Duration> {
+    let value = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?;
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    (DateTime::parse_from_rfc2822(value)
+        .ok()?
+        .with_timezone(&Utc)
+        - Utc::now())
+    .to_std()
+    .ok()
+}
+
+pub(crate) async fn error_body(response: &mut Response) -> Result<Vec<u8>, Error> {
+    let mut body = Vec::new();
+    while body.len() < ERROR_LIMIT {
+        let Some(chunk) = response.chunk().await.map_err(transport)? else {
+            break;
+        };
+        body.extend_from_slice(&chunk[..chunk.len().min(ERROR_LIMIT - body.len())]);
+    }
+    Ok(body)
+}
+
+pub(crate) async fn bounded_body(response: &mut Response, limit: usize) -> Result<Vec<u8>, Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        if chunk.len() > limit - body.len() {
+            return Err(Error::Malformed("response exceeds the body limit"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}

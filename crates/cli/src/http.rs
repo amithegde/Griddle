@@ -1,0 +1,262 @@
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
+
+use griddle_api::{
+    API_TOKEN_FILE, ApiError, CancelOrderRequest, CancelOrderResponse, CancellationState,
+    SubmissionState, SubmitOrderRequest, SubmitOrderResponse,
+};
+use reqwest::{Client, RequestBuilder, StatusCode, header::HeaderValue};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::Failure;
+
+pub struct Host {
+    client: Client,
+    base: String,
+    authorization: HeaderValue,
+}
+
+impl Host {
+    pub fn from_config(addr: &str) -> Result<Self, Failure> {
+        let addr = addr
+            .parse::<SocketAddr>()
+            .ok()
+            .filter(|addr| addr.ip().is_loopback() && addr.port() != 0)
+            .ok_or_else(|| {
+                Failure::input("--host requires a numeric loopback IP and nonzero port")
+            })?;
+        let mut path = std::env::var_os("LOCALAPPDATA")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| Failure::config("LOCALAPPDATA is not set"))?;
+        path.extend(API_TOKEN_FILE.split('\\'));
+        let token = std::fs::read_to_string(path)
+            .map_err(|_| Failure::config("could not read the Griddle API token file"))?;
+        Self::new(addr, token.trim(), Duration::from_secs(15))
+    }
+
+    fn new(addr: SocketAddr, token: &str, timeout: Duration) -> Result<Self, Failure> {
+        if token.is_empty() || token.bytes().any(|byte| !byte.is_ascii_graphic()) {
+            return Err(Failure::config("the Griddle API token is invalid"));
+        }
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| Failure::config("the Griddle API token is invalid"))?;
+        authorization.set_sensitive(true);
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(timeout)
+            .build()
+            .map_err(|_| Failure::config("could not initialize the HTTP client"))?;
+        Ok(Self {
+            client,
+            base: format!("http://{addr}"),
+            authorization,
+        })
+    }
+
+    /// The web app address with a login code in the fragment, which is never sent.
+    pub fn web_url(&self, code: &str) -> String {
+        format!("{}/#code={code}", self.base)
+    }
+
+    pub async fn get(&self, route: &str, query: &impl Serialize) -> Result<Value, Failure> {
+        let request = self
+            .client
+            .get(format!("{}{route}", self.base))
+            .query(query);
+        self.send(request, false, None).await
+    }
+
+    pub async fn post(&self, route: &str, body: &impl Serialize) -> Result<Value, Failure> {
+        let request = self.client.post(format!("{}{route}", self.base)).json(body);
+        self.send(
+            request,
+            route == griddle_api::routes::UNGROUP_STRATEGY,
+            None,
+        )
+        .await
+    }
+
+    pub async fn submit(&self, body: &SubmitOrderRequest) -> Result<Value, Failure> {
+        let request = self
+            .client
+            .post(format!(
+                "{}{}",
+                self.base,
+                griddle_api::routes::ORDER_SUBMIT
+            ))
+            .json(body);
+        let result = self
+            .send(request, false, Some(Failure::unknown))
+            .await
+            .and_then(|value| {
+                let response = serde_json::from_value::<SubmitOrderResponse>(value.clone())
+                    .map_err(|_| Failure::unknown())?;
+                match response.order.submission_state {
+                    SubmissionState::Unknown => return Err(Failure::unknown()),
+                    SubmissionState::Rejected => {
+                        return Err(Failure::new(
+                            9,
+                            "submissionRejected",
+                            response
+                                .order
+                                .status_message
+                                .unwrap_or_else(|| "The order was rejected".into()),
+                        ));
+                    }
+                    _ => {}
+                }
+                Ok(value)
+            });
+        match result {
+            Ok(mut value) => {
+                value["idempotencyKey"] = Value::String(body.idempotency_key.clone());
+                Ok(value)
+            }
+            Err(mut error) => {
+                error.idempotency_key = Some(body.idempotency_key.clone());
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn cancel(&self, body: &CancelOrderRequest) -> Result<Value, Failure> {
+        let request = self
+            .client
+            .post(format!(
+                "{}{}",
+                self.base,
+                griddle_api::routes::CANCEL_ORDER
+            ))
+            .json(body);
+        let value = self
+            .send(request, false, Some(Failure::cancellation_unknown))
+            .await?;
+        let response = serde_json::from_value::<CancelOrderResponse>(value.clone())
+            .map_err(|_| Failure::cancellation_unknown())?;
+        match response.cancellation_state {
+            CancellationState::Unknown => Err(Failure::cancellation_unknown()),
+            CancellationState::Rejected => Err(Failure::new(
+                9,
+                "cancellationRejected",
+                response
+                    .order
+                    .status_message
+                    .unwrap_or_else(|| "The cancellation was rejected".into()),
+            )),
+            CancellationState::Pending | CancellationState::Confirmed => Ok(value),
+        }
+    }
+
+    async fn send(
+        &self,
+        request: RequestBuilder,
+        allow_empty: bool,
+        unknown_outcome: Option<fn() -> Failure>,
+    ) -> Result<Value, Failure> {
+        let request = request
+            .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+            .build()
+            .map_err(|_| Failure::input("could not encode the HTTP request"))?;
+        let response = self.client.execute(request).await.map_err(|err| {
+            if let Some(unknown) = unknown_outcome
+                && (err.is_timeout() || !err.is_connect())
+            {
+                unknown()
+            } else {
+                Failure::transport("could not reach the Griddle host")
+            }
+        })?;
+        let status = response.status();
+        let body = response.bytes().await.map_err(|_| {
+            if let Some(unknown) = unknown_outcome {
+                unknown().with_status(status)
+            } else {
+                Failure::transport("could not read the Griddle host response").with_status(status)
+            }
+        })?;
+        if !status.is_success() {
+            if let Some(unknown) = unknown_outcome
+                && (status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT)
+            {
+                return Err(unknown().with_status(status));
+            }
+            return Err(match serde_json::from_slice::<ApiError>(&body) {
+                Ok(error) => Failure::rejected(error),
+                Err(_) => Failure::protocol("host returned an error outside the API contract"),
+            }
+            .with_status(status));
+        }
+        if allow_empty && body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&body).map_err(|_| {
+            if let Some(unknown) = unknown_outcome {
+                unknown()
+            } else {
+                Failure::protocol("host returned invalid JSON")
+            }
+            .with_status(status)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::Read, net::TcpListener, sync::mpsc, thread::JoinHandle};
+
+    use super::*;
+
+    fn timeout_host() -> (Host, mpsc::Sender<()>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = Host::new(
+            listener.local_addr().unwrap(),
+            "test-token",
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let (release, hold) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).unwrap() > 0);
+            let _ = hold.recv_timeout(Duration::from_secs(3));
+        });
+        (host, release, server)
+    }
+
+    #[tokio::test]
+    async fn submit_timeout_reports_unknown_with_the_original_key() {
+        let (host, release, server) = timeout_host();
+        let error = host
+            .submit(&SubmitOrderRequest {
+                preview_id: "preview".into(),
+                idempotency_key: "keep-this-key".into(),
+            })
+            .await
+            .unwrap_err();
+        release.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(error.exit, 7);
+        assert_eq!(error.idempotency_key.as_deref(), Some("keep-this-key"));
+        assert!(error.message.contains("outcome is unknown"));
+        assert!(error.message.contains("check orders"));
+    }
+
+    #[tokio::test]
+    async fn cancel_timeout_reports_an_unknown_cancellation() {
+        let (host, release, server) = timeout_host();
+        let error = host
+            .cancel(&CancelOrderRequest {
+                order_id: "o1".into(),
+            })
+            .await
+            .unwrap_err();
+        release.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(error.exit, 7);
+        assert!(error.message.contains("Cancel outcome is unknown"));
+    }
+}

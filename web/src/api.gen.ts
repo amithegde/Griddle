@@ -1,0 +1,385 @@
+// Generated from crates/api. Do not edit.
+// Regenerate: GRIDDLE_UPDATE_TYPES=1 cargo test -p griddle-api
+
+export const PRICE_SCALE = 10000;
+
+export const DEFAULT_CALLBACK_URL = "https://127.0.0.1:8182";
+
+export const routes = {
+  HEALTH: "/v1/health",
+  EXPIRATIONS: "/v1/expirations",
+  OPTION_CHAIN: "/v1/chain",
+  QUOTES: "/v1/quotes",
+  ANALYZE: "/v1/analyze",
+  ORDER_PREVIEW: "/v1/orders/preview",
+  ORDER_SUBMIT: "/v1/orders/submit",
+  OPEN_ORDERS: "/v1/orders/open",
+  ORDER_HISTORY: "/v1/orders/history",
+  CANCEL_ORDER: "/v1/orders/cancel",
+  POSITIONS: "/v1/positions",
+  STRATEGY_GROUPS: "/v1/strategy-groups",
+  RENAME_STRATEGY_GROUP: "/v1/strategy-groups/rename",
+  UNGROUP_STRATEGY: "/v1/strategy-groups/ungroup",
+  TOKEN: "/v1/token",
+  TOKEN_APP: "/v1/token/app",
+  SIGN_IN: "/v1/schwab/sign-in",
+  SIGN_IN_REDIRECT: "/v1/schwab/sign-in/redirect",
+  SCHWAB_CREDENTIALS: "/v1/schwab/credentials",
+  SESSION: "/v1/session",
+  LOGIN_CODE: "/v1/login-code",
+} as const;
+
+export type AddAppRequest = { appKey: SecretText, appSecret: SecretText, remember: boolean, };
+
+export type AnalyzeRequest = { symbol: string, legs: Array<OrderLeg>, quantity: number, limit: OrderLimit | null, valuationAt: number | null, ivMultiplier: number | null, range: SpotRange | null, 
+/**
+ * Valuation this far from now (0) to the front expiry (100).
+ * Not with `valuationAt`.
+ */
+datePercent?: number | null, 
+/**
+ * Chart this many percent either side of spot. Not with `range`.
+ */
+rangePercent?: number | null, };
+
+export type AnalyzeResponse = { asOf: number | null, frontExpiryAt: number | null, 
+/**
+ * Positive is a debit, negative is a credit.
+ */
+netDebitCents: number | null, maxProfit: PayoffBound | null, maxLoss: PayoffBound | null, 
+/**
+ * An empty list means the known curve has no breakevens.
+ */
+breakevens: Array<Breakeven> | null, curves: Array<PayoffCurve>, strategyType: StrategyType | null, 
+/**
+ * True for modeled front-expiry risk.
+ */
+estimated: boolean, 
+/**
+ * Mean leg IV after the multiplier, in basis points (1130 = 11.3%).
+ */
+averageIvBps: number | null, 
+/**
+ * Current package prices per reduced strategy unit; None if any leg quote is unusable.
+ */
+market: PackageMarket | null, 
+/**
+ * Request limit minus package mid, signed with debit positive.
+ */
+limitVsMid: number | null, };
+
+export type ApiError = { code: ErrorCode, message: string, };
+
+export type AppCredentialsSource = "none" | "entered" | "saved" | "unreadable";
+
+export type AuthState = "authorized" | "authorizationRequired" | "unavailable";
+
+export type AuthStatus = { state: AuthState, accessTokenExpiresAt: number | null, refreshTokenExpiresAt: number | null, };
+
+export type Breakeven = { "kind": "point", spot: number, } | { "kind": "interval", low: number, high: number | null, };
+
+export type CancelOrderRequest = { 
+/**
+ * Local order ID.
+ */
+orderId: string, };
+
+export type CancelOrderResponse = { cancellationState: CancellationState, order: OrderSummary, };
+
+export type CancellationState = "pending" | "confirmed" | "rejected" | "unknown";
+
+export type ChainContract = { contract: OptionContract, quote: Quote | null, };
+
+export type CreateStrategyGroupRequest = { name: string, positionIds: Array<string>, };
+
+export type CurveKind = "current" | "projected" | "frontExpiry";
+
+export type CurvePoint = { spot: number, profitLossCents: number | null, };
+
+export type ErrorCode = "invalidHost" | "unauthorized" | "invalidRequest" | "notFound" | "conflict" | "previewExpired" | "previewStale" | "brokerAuthRequired" | "brokerUnavailable" | "rateLimited" | "internal";
+
+export type Expiration = { key: ExpirationKey, settlementAt: number | null, daysToExpiration: number | null, };
+
+export type ExpirationKey = { 
+/**
+ * ET market date in YYYY-MM-DD.
+ */
+date: string, root: string, settlement: Settlement, };
+
+export type ExpirationsRequest = { symbol: string, };
+
+export type ExpirationsResponse = { symbol: string, expirations: Array<Expiration>, };
+
+export type FeedStatus = "live" | "delayed" | "stale" | "offline" | "unknown";
+
+export type HealthResponse = { liveOrders: boolean, auth: AuthStatus, stream: StreamStatus, };
+
+export type Instruction = "buyToOpen" | "sellToOpen" | "buyToClose" | "sellToClose";
+
+export type LoginCodeResponse = { code: SecretText, expiresAt: number, };
+
+export type OpenOrdersResponse = { orders: Array<OrderSummary>, };
+
+export type OptionChainRequest = { symbol: string, 
+/**
+ * ET market date in YYYY-MM-DD.
+ */
+date: string, root: string, settlement: Settlement, };
+
+export type OptionChainResponse = { symbol: string, expiration: Expiration, capturedAt: number, underlyingQuote: Quote | null, contracts: Array<ChainContract>, };
+
+export type OptionContract = { 
+/**
+ * Padded OSI symbol.
+ */
+symbol: string, expiration: Expiration, strike: number, right: OptionRight, multiplier: number | null, priceTick: number | null, };
+
+export type OptionRight = "call" | "put";
+
+export type OrderFill = { fillId: string | null, symbol: string | null, instruction: Instruction | null, 
+/**
+ * Quantity in contracts for this execution leg.
+ */
+quantity: number | null, price: number | null, filledAt: number | null, };
+
+export type OrderHistoryRequest = { fromEnteredAt: number | null, toEnteredAt: number | null, limit: number | null, };
+
+export type OrderHistoryResponse = { orders: Array<OrderSummary>, };
+
+export type OrderLeg = { 
+/**
+ * Padded OSI symbol.
+ */
+symbol: string, 
+/**
+ * Positive contracts per strategy unit.
+ */
+quantity: number, instruction: Instruction, };
+
+export type OrderLimit = { effect: PriceEffect, 
+/**
+ * Nonnegative price per strategy unit in fixed-point units.
+ */
+price: number, };
+
+export type OrderPreviewRequest = { ticket: OrderTicket, };
+
+export type OrderPreviewResponse = { previewId: string, createdAt: number, expiresAt: number, 
+/**
+ * When a review of this preview must be abandoned; at most `expires_at`.
+ * Previews saved before this field read as already expired.
+ */
+reviewExpiresAt: number, liveOrders: boolean, ticket: OrderTicket, strategyType: StrategyType, 
+/**
+ * Positive is a debit, negative is a credit.
+ */
+netDebitCents: number | null, feesCents: number | null, 
+/**
+ * Signed change in available buying power.
+ */
+buyingPowerChangeCents: number | null, maxProfit: PayoffBound | null, maxLoss: PayoffBound | null, estimated: boolean, 
+/**
+ * Human-readable cautions to show before submit, e.g. debit/credit opposite the market.
+ */
+warnings: Array<string>, };
+
+export type OrderStatus = "new" | "accepted" | "queued" | "working" | "pending" | "pendingCancel" | "partiallyFilled" | "filled" | "canceled" | "rejected" | "expired" | "replaced" | "unknown";
+
+export type OrderSummary = { 
+/**
+ * Local order ID.
+ */
+orderId: string, brokerOrderId: string | null, enteredAt: number | null, strategyType: StrategyType | null, ticket: OrderTicket, submissionState: SubmissionState, status: OrderStatus | null, rawStatus: string | null, statusMessage: string | null, 
+/**
+ * Quantities refer to strategy units.
+ */
+filledQuantity: number | null, remainingQuantity: number | null, midpoint: number | null, averageFillPrice: number | null, fills: Array<OrderFill>, 
+/**
+ * The order's status still allows a cancel request.
+ */
+cancelable: boolean, };
+
+export type OrderTicket = { symbol: string, legs: Array<OrderLeg>, 
+/**
+ * Positive number of strategy units. The host divides leg quantities by their GCD
+ * and multiplies this by it; `limit` is per reduced unit.
+ */
+quantity: number, limit: OrderLimit, timeInForce: TimeInForce, };
+
+export type PackageMarket = { 
+/**
+ * Crossing the market on every leg.
+ */
+natural: OrderLimit, mid: OrderLimit, 
+/**
+ * Joining the near side on every leg.
+ */
+passive: OrderLimit, 
+/**
+ * Lower side of the quoted package: passive for a debit, natural for a credit.
+ */
+bid: OrderLimit, 
+/**
+ * Upper side of the quoted package.
+ */
+ask: OrderLimit, };
+
+export type PayoffBound = { "kind": "finite", cents: number, } | { "kind": "unbounded" };
+
+export type PayoffCurve = { kind: CurveKind, valuationAt: number, estimated: boolean, points: Array<CurvePoint>, };
+
+export type Position = { positionId: string, underlyingSymbol: string, contract: OptionContract, 
+/**
+ * Positive for long and negative for short.
+ */
+quantity: number, averagePrice: number | null, mark: number | null, profitLossCents: number | null, profitLossPercent: number | null, delta: number | null, theta: number | null, 
+/**
+ * The leg that opens this holding in a ticket.
+ */
+openingLeg: OrderLeg | null, 
+/**
+ * The leg that closes this holding in a ticket.
+ */
+closingLeg: OrderLeg | null, };
+
+export type PositionsResponse = { positions: Array<Position>, };
+
+export type PriceEffect = "debit" | "credit" | "even";
+
+export type Quote = { symbol: string, bid: number | null, ask: number | null, last: number | null, mark: number | null, 
+/**
+ * Spot for display and strike snapping: last, else mark, else midpoint.
+ */
+price: number | null, change: number | null, 
+/**
+ * Percentage points, e.g. 0.13 represents 0.13%.
+ */
+changePercent: number | null, 
+/**
+ * Volatility as a fraction, e.g. 0.113 represents 11.3%.
+ */
+impliedVolatility: number | null, delta: number | null, theta: number | null, quoteAt: number | null, feed: FeedStatus, };
+
+export type QuotesRequest = { 
+/**
+ * Comma-separated underlying and/or option symbols in a GET query.
+ */
+symbols: string, };
+
+export type QuotesResponse = { capturedAt: number, quotes: Array<Quote>, unavailableSymbols: Array<string>, };
+
+export type RefreshAttempt = { at: number, outcome: RefreshOutcome, };
+
+export type RefreshOutcome = "succeeded" | "rejected" | "authorizationRequired" | "failed";
+
+export type RenameStrategyGroupRequest = { groupId: string, name: string, };
+
+export type SecretText = string;
+
+export type SessionRequest = { 
+/**
+ * Single-use login code from the URL fragment.
+ */
+code: SecretText, };
+
+export type SessionResponse = { sessionToken: SecretText, };
+
+export type SetTokenRequest = { 
+/**
+ * The token JSON text as pasted.
+ */
+token: SecretText, 
+/**
+ * Enables refresh. Give both or neither.
+ */
+appKey: SecretText | null, appSecret: SecretText | null, 
+/**
+ * Save the app key and secret on this computer, encrypted.
+ */
+remember: boolean, };
+
+export type Settlement = "am" | "pm";
+
+export type SignInRedirectRequest = { redirectUrl: SecretText, };
+
+export type SignInRequest = { 
+/**
+ * Give both, or neither to use the ones the host holds or has saved.
+ */
+appKey: SecretText | null, appSecret: SecretText | null, 
+/**
+ * Save them once Schwab has accepted them.
+ */
+remember: boolean, 
+/**
+ * Exactly as registered on the Schwab app: loopback https, no trailing slash.
+ */
+callbackUrl: string, };
+
+export type SignInResponse = { 
+/**
+ * Schwab's authorization page. It carries the app key.
+ */
+authorizeUrl: SecretText, expiresAt: number, };
+
+export type SpotRange = { low: number, high: number, };
+
+export type StrategyGroup = { groupId: string, name: string, symbol: string, strategyType: StrategyType | null, legs: Array<Position>, openedAt: number | null, daysToExpiration: number | null, 
+/**
+ * Positive is a debit, negative is a credit.
+ */
+netCostCents: number | null, valueCents: number | null, profitLossCents: number | null, profitLossPercent: number | null, };
+
+export type StrategyGroupResponse = { group: StrategyGroup, };
+
+export type StrategyGroupsResponse = { groups: Array<StrategyGroup>, };
+
+export type StrategyType = "single" | "vertical" | "calendar" | "diagonal" | "straddle" | "strangle" | "doubleDiagonal" | "ironCondor" | "unbalancedIronCondor" | "butterfly" | "unbalancedButterfly" | "condor" | "unbalancedCondor" | "custom";
+
+export type StreamState = "idle" | "connecting" | "connected" | "disconnected";
+
+export type StreamStatus = { state: StreamState, lastQuoteAt: number | null, };
+
+export type SubmissionState = "pending" | "dryRun" | "accepted" | "rejected" | "unknown";
+
+export type SubmitOrderRequest = { previewId: string, idempotencyKey: string, };
+
+export type SubmitOrderResponse = { order: OrderSummary, };
+
+export type TimeInForce = "day" | "gtc";
+
+export type TokenStatus = { 
+/**
+ * Changes whenever a token is set or removed.
+ */
+connectionId: string, 
+/**
+ * A pasted token is held in host memory.
+ */
+connected: boolean, accessIssuedAt: number | null, accessExpiresAt: number | null, refreshIssuedAt: number | null, refreshExpiresAt: number | null, 
+/**
+ * When broker access ends; None when there is no usable token.
+ */
+validUntil: number | null, 
+/**
+ * When to start warning about `valid_until`.
+ */
+warnAt: number | null, 
+/**
+ * The access token can be refreshed automatically.
+ */
+refreshAvailable: boolean, appCredentials: AppCredentialsSource, 
+/**
+ * App credentials are saved on this computer.
+ */
+savedCredentials: boolean, lastRefresh: RefreshAttempt | null, 
+/**
+ * A pending sign-in expires at this time.
+ */
+signInExpiresAt: number | null, 
+/**
+ * Why the last sign-in did not connect.
+ */
+signInError: string | null, };
+
+export type UngroupStrategyRequest = { groupId: string, };

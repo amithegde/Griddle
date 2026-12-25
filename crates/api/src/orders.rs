@@ -1,0 +1,311 @@
+use crate::{MoneyCents, OptionContract, PayoffBound, Price, StrategyType, UnixMillis};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OrderLeg {
+    /// Padded OSI symbol.
+    pub symbol: String,
+    /// Positive contracts per strategy unit.
+    pub quantity: u32,
+    pub instruction: Instruction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum Instruction {
+    BuyToOpen,
+    SellToOpen,
+    BuyToClose,
+    SellToClose,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OrderLimit {
+    pub effect: PriceEffect,
+    /// Nonnegative price per strategy unit in fixed-point units.
+    pub price: Price,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum PriceEffect {
+    Debit,
+    Credit,
+    Even,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum TimeInForce {
+    Day,
+    Gtc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OrderTicket {
+    pub symbol: String,
+    pub legs: Vec<OrderLeg>,
+    /// Positive number of strategy units. The host divides leg quantities by their GCD
+    /// and multiplies this by it; `limit` is per reduced unit.
+    pub quantity: u32,
+    pub limit: OrderLimit,
+    pub time_in_force: TimeInForce,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OrderPreviewRequest {
+    pub ticket: OrderTicket,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OrderPreviewResponse {
+    pub preview_id: String,
+    pub created_at: UnixMillis,
+    pub expires_at: UnixMillis,
+    /// When a review of this preview must be abandoned; at most `expires_at`.
+    /// Previews saved before this field read as already expired.
+    #[serde(default)]
+    pub review_expires_at: UnixMillis,
+    pub live_orders: bool,
+    pub ticket: OrderTicket,
+    pub strategy_type: StrategyType,
+    /// Positive is a debit, negative is a credit.
+    pub net_debit_cents: Option<MoneyCents>,
+    pub fees_cents: Option<MoneyCents>,
+    /// Signed change in available buying power.
+    pub buying_power_change_cents: Option<MoneyCents>,
+    pub max_profit: Option<PayoffBound>,
+    pub max_loss: Option<PayoffBound>,
+    pub estimated: bool,
+    /// Human-readable cautions to show before submit, e.g. debit/credit opposite the market.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitOrderRequest {
+    pub preview_id: String,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitOrderResponse {
+    pub order: OrderSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OpenOrdersResponse {
+    pub orders: Vec<OrderSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OrderHistoryRequest {
+    pub from_entered_at: Option<UnixMillis>,
+    pub to_entered_at: Option<UnixMillis>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OrderHistoryResponse {
+    pub orders: Vec<OrderSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CancelOrderRequest {
+    /// Local order ID.
+    pub order_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CancelOrderResponse {
+    pub cancellation_state: CancellationState,
+    pub order: OrderSummary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum CancellationState {
+    Pending,
+    Confirmed,
+    Rejected,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum SubmissionState {
+    Pending,
+    DryRun,
+    Accepted,
+    Rejected,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum OrderStatus {
+    New,
+    Accepted,
+    Queued,
+    Working,
+    Pending,
+    PendingCancel,
+    PartiallyFilled,
+    Filled,
+    Canceled,
+    Rejected,
+    Expired,
+    Replaced,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OrderSummary {
+    /// Local order ID.
+    pub order_id: String,
+    pub broker_order_id: Option<String>,
+    pub entered_at: Option<UnixMillis>,
+    pub strategy_type: Option<StrategyType>,
+    pub ticket: OrderTicket,
+    pub submission_state: SubmissionState,
+    pub status: Option<OrderStatus>,
+    pub raw_status: Option<String>,
+    pub status_message: Option<String>,
+    /// Quantities refer to strategy units.
+    pub filled_quantity: Option<u32>,
+    pub remaining_quantity: Option<u32>,
+    pub midpoint: Option<Price>,
+    pub average_fill_price: Option<Price>,
+    pub fills: Vec<OrderFill>,
+    /// The order's status still allows a cancel request.
+    #[serde(default)]
+    pub cancelable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OrderFill {
+    pub fill_id: Option<String>,
+    pub symbol: Option<String>,
+    pub instruction: Option<Instruction>,
+    /// Quantity in contracts for this execution leg.
+    pub quantity: Option<u32>,
+    pub price: Option<Price>,
+    pub filled_at: Option<UnixMillis>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PositionsResponse {
+    pub positions: Vec<Position>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct Position {
+    pub position_id: String,
+    pub underlying_symbol: String,
+    pub contract: OptionContract,
+    /// Positive for long and negative for short.
+    pub quantity: i64,
+    pub average_price: Option<Price>,
+    pub mark: Option<Price>,
+    pub profit_loss_cents: Option<MoneyCents>,
+    pub profit_loss_percent: Option<f64>,
+    pub delta: Option<f64>,
+    pub theta: Option<f64>,
+    /// The leg that opens this holding in a ticket.
+    pub opening_leg: Option<OrderLeg>,
+    /// The leg that closes this holding in a ticket.
+    pub closing_leg: Option<OrderLeg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyGroupsResponse {
+    pub groups: Vec<StrategyGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyGroup {
+    pub group_id: String,
+    pub name: String,
+    pub symbol: String,
+    pub strategy_type: Option<StrategyType>,
+    pub legs: Vec<Position>,
+    pub opened_at: Option<UnixMillis>,
+    pub days_to_expiration: Option<u32>,
+    /// Positive is a debit, negative is a credit.
+    pub net_cost_cents: Option<MoneyCents>,
+    pub value_cents: Option<MoneyCents>,
+    pub profit_loss_cents: Option<MoneyCents>,
+    pub profit_loss_percent: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateStrategyGroupRequest {
+    pub name: String,
+    pub position_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RenameStrategyGroupRequest {
+    pub group_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct UngroupStrategyRequest {
+    pub group_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyGroupResponse {
+    pub group: StrategyGroup,
+}

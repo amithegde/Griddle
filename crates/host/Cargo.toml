@@ -1,0 +1,40 @@
+[package]
+name = "griddle-host"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+clap.workspace = true
+griddle-api.workspace = true
+griddle-core.workspace = true
+griddle-pricing.workspace = true
+griddle-schwab.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security_Authorization", "Win32_System_Threading"] }
+
+[dev-dependencies]
+futures-util.workspace = true
+reqwest.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio-tungstenite.workspace = true

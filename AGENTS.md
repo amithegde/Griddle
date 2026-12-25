@@ -1,0 +1,35 @@
+# Griddle repository guide
+
+- The backend is a Rust-only Cargo workspace; the UI is a TypeScript web app
+  in `web/`. Follow the boundaries in
+  [architecture.md](docs/architecture.md). Business rules belong in the host.
+- Keep `griddle-core` pure and Verus-verified. Route floating-point pricing
+  through `griddle-pricing`.
+- Keep secrets out of the repository and logs, and the Schwab token in host
+  memory only. Exercise order flows in dry run unless the user authorizes live
+  execution.
+- Review the final candidate before declaring implementation complete.
+  Publish only with user authorization.
+- Use `git grep` for tracked source. Use `rg` when untracked files matter.
+  Scope reads and filter output at the source.
+
+## Skill gates
+
+Read the canonical skill before the corresponding work.
+
+| Before | Skill |
+| --- | --- |
+| Creating or editing agent guidance | [write-guidance](.claude/skills/write-guidance/SKILL.md) |
+| Using the `griddle` CLI to drive the host | [griddle-cli](.claude/skills/griddle-cli/SKILL.md) |
+| Implementing a scoped change | [implement](.claude/skills/implement/SKILL.md) |
+| Editing code or running its checks | [dev-discipline](.claude/skills/dev-discipline/SKILL.md) |
+| Reviewing or accepting implementation | [perform-code-review](.claude/skills/perform-code-review/SKILL.md) |
+| Reviewing a boundary crossing | [code-review-focus-areas](.claude/skills/code-review-focus-areas/SKILL.md) |
+| Changing verified code, specs, proofs, or trust | [verus-verification](.claude/skills/verus-verification/SKILL.md) |
+| Creating or amending a commit | [commit-style](.claude/skills/commit-style/SKILL.md) |
+
+Cargo members live in `crates/`, the web app in `web/`, and technical specs in
+`docs/`. Keep skills in `.claude/skills/` and their pointers in
+`.agents/skills/`.
+
+Use [toolchain.md](docs/toolchain.md) for setup, build, test, and verification.

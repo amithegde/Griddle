@@ -1,0 +1,54 @@
+# Rust and Verus
+/target/
+**/target/
+.verus-log/
+.verus/
+verus-output/
+*.verusdata
+*.vir
+*.rlib
+*.rmeta
+*.pdb
+*.profraw
+
+# Web
+node_modules/
+/web/dist/
+/web/coverage/
+*.tsbuildinfo
+*.log
+
+# Local data and credentials
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+.env
+.env.*
+secrets/
+*.secret
+*.dpapi
+*.pem
+*.key
+*.pfx
+*.p12
+*.token
+token.json
+tokens.json
+*-token.json
+*-tokens.json
+*_token.json
+*_tokens.json
+credentials.json
+
+# IDE and OS
+.idea/
+.vscode/
+.vs/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
