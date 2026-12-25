@@ -84,15 +84,29 @@ Choose one `(r,q)` for all legs in this order.
 
 1. Use explicit rates if provided.
 2. Use `(0.05,0)` when any leg is American.
-3. For European legs, consider front-expiry call/put midpoint pairs from legs
-   and chain quotes when the front horizon is at least one calendar day.
-   With `Fwd=K+C_mid-P_mid > 0` and `S0 > 0`, infer `r=ln(Fwd/S0)/t_front`.
-   Use the pair nearest spot whose inferred annualized rate falls within
-   `[-0.10, 0.25]`, inclusive, with `q=0`.
+3. For European legs, consider call/put midpoint pairs of the front expiry when
+   its horizon is at least one calendar day. With `D=S0-C_mid+P_mid > 0` and `S0 > 0`, infer
+   `r=ln(K/D)/t_front`, taking spot and horizon from when the pair was read.
+   From the front chain, use the median of the five pairs nearest spot. If the
+   chain is unavailable or its median is out of range, use the legs' pair
+   nearest spot that is in range. The range is `[-0.05, 0.10]` a year,
+   inclusive, with `q=0`: a spot slightly behind the options passes for a large
+   rate at a short horizon, which later expiries would then magnify.
 4. Use `(0,0)` when the horizon is shorter or no pair qualifies.
 
-Per leg, use positive quoted IV, then invert its mark, then use the mean of
-legs with quoted or solved IV as a peer fallback. Apply peer IV only to
+The host's `asOf` is the current time. When every quote is over 20 minutes old
+and the newest is within five days, `asOf` is that newest quote's time, unless
+the front expiry has passed: a closing price does not decay while the market is
+closed.
+
+Per live leg, invert its mark at `asOf`, then use positive quoted IV, then use the
+mean of legs with solved or quoted IV as a peer fallback. The provider's IV comes
+from another model, so valuing with it would not give the mark back and a
+position would open at a profit or loss. Use quoted IV before the mark when the
+leg and the underlying were quoted over 20 minutes apart (90 for European legs,
+whose index stands still after its close): the move in spot would pass for
+volatility. For American legs the solved IV also absorbs the error of the fixed
+rate and missing dividend, which grows with the horizon. Apply peer IV only to
 positive horizons. Keep provenance with each IV. Expired legs use intrinsic
 and retain quoted IV as metadata. If no positive IV is available for a live
 leg, mark the model unavailable. Hold IV constant over scenario spot and date
@@ -110,8 +124,9 @@ Calculate at `asOf`, the selected date clamped to `[asOf,frontExpiry]`
 (default midpoint), and front expiry. At first expiry, use intrinsic for
 front legs and model surviving legs at their remaining horizons. Carry
 settlement cash at face value. Date changes affect the projected curve only.
-The IV control scales live-leg IVs from 50% to 200% (default 100%) and thus
-affects modeled curves and risk. Expiry risk stays anchored at front expiry.
+The IV control scales live-leg IVs from 10% to 300% (default 100%) and thus
+affects modeled curves, risk, greeks, the chance of profit, and the table.
+Expiry risk stays anchored at front expiry.
 
 ### Exact same-expiry geometry
 
@@ -154,17 +169,78 @@ root when supported by the tail. Use linear interpolation and round and
 deduplicate modeled roots at presentation. Keep separate profit intervals
 from each positive region.
 
-### Chart sampling
+### Chart range and sampling
 
-Use 400 uniform samples over `[max(0,S0*(1-p)), S0*(1+p)]`, with `p` from
-2% to 80%, default 12%. Include in-range strikes, breakevens, spot, and model
-transition samples `K*exp(-(r-q)*t+k*sigma*sqrt(t))` for
+The range is explicit bounds, a half-width `p` of 0.5% to 20% either side of
+spot, or by default a fitted `p`:
+
+```text
+p% = clamp(150 * max(abs(x/S0 - 1)), 1, 20), rounded up to 0.1
+```
+
+over every strike and breakeven `x`, including interval ends. The response
+reports `p`, or none for explicit bounds or no spot. With no range and no spot,
+sample zero and the strikes.
+
+Use 400 uniform samples over the range. Include in-range strikes, breakevens,
+spot, and model transition samples
+`K*exp(-(r-q)*t+k*sigma*sqrt(t))` for
 `k = 0, +/-0.25, +/-0.5, +/-1, +/-2, +/-4`. Prefer injected points over
 uniform points within `1e-4` of the domain span. Include zero in the Y range
-and pad by 12% of its span, at least 0.5 point. To fit the position, include
-strikes, breakevens, and spot and pad by 28% of the
-span, at least 0.4% of spot. For a scenario table use 13 evenly spaced dates
-and 21 evenly spaced spot factors over the selected range.
+and pad by 8% of its span.
+
+### Greeks
+
+Greeks are European Black–Scholes–Merton at `asOf`, current spot, and scaled IV,
+in position dollars: each leg's sign times its total contracts and multiplier,
+summed. Delta is per point, gamma the change in delta per point, theta per
+calendar day, vega per volatility point, and rho per percentage point of rate.
+An expired leg contributes its intrinsic delta only. They are unknown without
+spot or a live leg's IV.
+
+### Chance of profit
+
+This is the risk-neutral probability of positive P&L at the front expiry, the
+sum of `F(high) - F(low)` over the geometry's profit bands, clamped to
+`[0,1]`. A mixed-expiry band that is profitable at the lowest sample extends to
+zero. With horizon `T`, read `s(K)` from the front expiry's chain: solve the IV
+of each strike's out-of-the-money midpoint with a positive bid, then scale it.
+Without at least two, use the front legs' scaled IVs (settling within half a day
+of front; IVs at one strike averaged).
+
+Both the IVs and `F` use a dividend yield that puts the forward at the median of
+`K+(C_mid-P_mid)*exp(r*T)` over the five pairs nearest spot, unless that is over
+25% from spot. The curves do not. Otherwise a wrong rate, dividend or spot makes
+puts and calls disagree at spot, which reads as skew there.
+
+Let `w` be a quarter of a standard deviation, `0.25*S0*sigma*sqrt(T)`, with
+`sigma` the IV nearest spot. `s(K)` is the least-squares line through the
+strikes within `w` of `K` if there are at least three, spanning at least `w`.
+Otherwise it is linear between the neighboring strikes, with no slope when they
+are closer than `w`. It is flat outside the strikes and clamped to `[0.01,3.0]`.
+A narrower slope would read quote noise as skew.
+
+```text
+F(K) = N(-d2(K, s(K))) + exp(r*T) * vega(K, s(K)) * s'(K)
+```
+
+`vega` is per 1.0 of volatility, `s'` is zero where clamped, `F` is clamped to
+`[0,1]`, `F(0)=0`, and `F(infinity)=1`. It is unknown without geometry, spot, a
+usable smile, or a positive `T`.
+
+The host uses a front chain for up to 60 seconds, whether read for this or for
+the page, and waits up to 3 seconds for one. Same-expiry order previews need no
+carry and do not read it. A failed or slow read falls back to the legs.
+
+### Table
+
+A table has an odd 5 to 41 rows of spots evenly spaced over `S0*(1-p)` to
+`S0*(1+p)`, highest first with `S0` in the middle, and at most 2 to 16 dates.
+Explicit bounds or no spot give no table. Dates are `asOf`, the front expiry,
+and between them 09:30 and 16:00 ET on ET weekdays, omitting any within 30
+minutes of either end. If too many, keep 16:00 only, then an evenly spaced
+subset. Cells use the curves' valuation and terms, so the last column is the
+first-expiry curve. A passed front expiry gives no table.
 
 ## Test vectors
 

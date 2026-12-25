@@ -26,6 +26,7 @@ fn leg(side: Side, strike: i64, settlement_ms: i64, quoted_iv: Option<f64>) -> O
         settlement_ms,
         quoted_iv,
         mark: None,
+        mark_off_spot: false,
         american: false,
     }
 }
@@ -204,7 +205,7 @@ fn rates_use_nearest_valid_parity_pair() {
         ..near_pair
     };
     let pairs = [far_pair, invalid, near_pair];
-    let expected = (102.0_f64 / 101.0).ln() / 0.25;
+    let expected = (100.0_f64 / 99.0).ln() / 0.25;
     near(carry_rate(101.0, 0.25, near_pair).unwrap(), expected, 1e-14);
     assert_eq!(carry_rate(101.0, 0.25, invalid), None);
     near(
@@ -233,6 +234,56 @@ fn rates_use_nearest_valid_parity_pair() {
 }
 
 #[test]
+fn chain_parity_takes_the_median_of_the_nearest_pairs() {
+    let (spot, years) = (100.0, 0.1);
+    let pair = |strike: f64, rate: f64| ParityPair {
+        strike,
+        call_mid: 20.0 + spot - strike * (-rate * years).exp(),
+        put_mid: 20.0,
+    };
+    let near_pairs = [
+        pair(99.0, 0.04),
+        pair(100.0, 0.09),
+        pair(101.0, 0.041),
+        pair(98.0, 0.0),
+        pair(102.0, 0.042),
+    ];
+    let far = [pair(90.0, 0.08), pair(110.0, 0.08), pair(89.0, 0.08)];
+    let pairs = [&far[..], &near_pairs].concat();
+    near(chain_carry(spot, years, &pairs).unwrap(), 0.041, 1e-9);
+    // Implausible near pairs are not passed over for a far one.
+    let odd = [&far[..1], &near_pairs.map(|each| pair(each.strike, 0.2))].concat();
+    assert_eq!(chain_carry(spot, years, &odd), None);
+    assert_eq!(chain_carry(spot, 0.001, &pairs), None);
+    assert_eq!(chain_carry(spot, years, &[]), None);
+    assert_eq!(forward_rates(spot, years, rates(0.05), &[]), rates(0.05));
+    let forward = forward_rates(spot, years, rates(0.05), &pairs);
+    near(forward.risk_free - forward.dividend, 0.041, 1e-4);
+}
+
+#[test]
+fn parity_carry_recovers_the_rate_at_a_long_horizon() {
+    let price = |side, strike| {
+        let valuation = Valuation {
+            side,
+            spot: 5000.0,
+            strike,
+            years: 3.0,
+            rates: rates(0.045),
+        };
+        raw_price(valuation, 0.2).unwrap()
+    };
+    for strike in [4500.0, 5000.0, 5600.0] {
+        let pair = ParityPair {
+            strike,
+            call_mid: price(Side::Call, strike),
+            put_mid: price(Side::Put, strike),
+        };
+        near(carry_rate(5000.0, 3.0, pair).unwrap(), 0.045, 1e-9);
+    }
+}
+
+#[test]
 fn parity_carry_rejects_short_horizons_and_implausible_rates() {
     let spot = 7378.44;
     let pair = ParityPair {
@@ -255,7 +306,7 @@ fn parity_carry_rejects_short_horizons_and_implausible_rates() {
     let one_day = years_to_expiry(0, 86_400_000);
     near(
         carry_rate(spot, one_day, pair).unwrap(),
-        (2.0_f64 / spot).ln_1p() / one_day,
+        -(-2.0_f64 / spot).ln_1p() / one_day,
         1e-14,
     );
     for rejected in [
@@ -273,6 +324,33 @@ fn parity_carry_rejects_short_horizons_and_implausible_rates() {
             Some(Rates::default())
         );
     }
+}
+
+#[test]
+fn a_mark_sets_the_iv_unless_spot_has_moved_since() {
+    let marked = OptionLeg {
+        mark: Some(57.90),
+        ..leg(Side::Call, 7380, BACK_MS, Some(0.2))
+    };
+    let select =
+        |leg: OptionLeg| select_volatilities(&[leg], SPOT, 0, Rates::default())[0].unwrap();
+    // The quoted IV would value it at far more than it trades for.
+    let solved = select(marked);
+    assert_eq!(solved.source, VolatilitySource::Solved);
+    let value = leg_value(marked, SPOT, 0, Rates::default(), Some(solved), 1.0).unwrap();
+    near(points(value), 57.90, 1e-4);
+
+    let moved = OptionLeg {
+        mark_off_spot: true,
+        ..marked
+    };
+    assert_eq!(select(moved).source, VolatilitySource::Quoted);
+    // Still better than another leg's.
+    let unquoted = OptionLeg {
+        quoted_iv: None,
+        ..moved
+    };
+    assert_eq!(select(unquoted), solved);
 }
 
 #[test]
@@ -352,7 +430,7 @@ fn vol_provenance_and_unavailable_points() {
     );
     assert_eq!(values[1].front_expiry, None);
     assert_eq!(
-        leg_values(quote, &[SPOT], dates, Rates::default(), vols[0], 2.1)[0].current,
+        leg_values(quote, &[SPOT], dates, Rates::default(), vols[0], 3.1)[0].current,
         None
     );
 }
@@ -371,11 +449,13 @@ fn spot_grid_keeps_strikes_and_chart_injections() {
     );
     assert_eq!(mixed_expiry_grid(SPOT, &[], 0.1, None), None);
     assert_eq!(mixed_expiry_grid(i64::MAX, &[1], 0.1, Some(1.0)), None);
-    let chart = chart_grid(100_000, 0.12, &[88_001, 90_000, 200_000]).unwrap();
+    let chart = chart_grid(88_000, 112_000, &[88_001, 90_000, 100_000, 200_000]).unwrap();
     assert_eq!(chart.first(), Some(&88_001));
     assert!(chart.contains(&100_000));
     assert!(chart.contains(&90_000));
     assert!(!chart.contains(&200_000));
+    assert_eq!(chart_grid(5, 5, &[]), Some(vec![5]));
+    assert_eq!(chart_grid(5, 4, &[]), None);
     let valuation = Valuation {
         side: Side::Call,
         spot: 100.0,
@@ -490,4 +570,177 @@ fn payoff_modeled_double_diagonal_vectors() {
     let midpoint = fixture_values(&legs, &shape, 7378.44, 28.5, dates, rates, 1.5);
     assert_eq!([actual[0], actual[2]], [midpoint[0], midpoint[2]]);
     assert_ne!(actual[1], midpoint[1]);
+}
+
+#[test]
+fn greeks_match_finite_differences_and_put_call_parity() {
+    let rates = Rates {
+        risk_free: 0.045,
+        dividend: 0.013,
+    };
+    let base = |side| Valuation {
+        side,
+        spot: 100.0,
+        strike: 103.0,
+        years: 0.3,
+        rates,
+    };
+    let volatility = 0.22;
+    for side in [Side::Call, Side::Put] {
+        let value = base(side);
+        let actual = greeks(value, volatility).unwrap();
+        let price = |spot: f64, years: f64, iv: f64, risk_free: f64| {
+            raw_price(
+                Valuation {
+                    spot,
+                    years,
+                    rates: Rates { risk_free, ..rates },
+                    ..value
+                },
+                iv,
+            )
+            .unwrap()
+        };
+        let (s, t, r, h) = (value.spot, value.years, rates.risk_free, 1e-4);
+        let at = price(s, t, volatility, r);
+        let (up, down) = (
+            price(s + h, t, volatility, r),
+            price(s - h, t, volatility, r),
+        );
+        near(actual.delta, (up - down) / (2.0 * h), 1e-7);
+        near(actual.gamma, (up - 2.0 * at + down) / (h * h), 1e-5);
+        let decay = (price(s, t - h, volatility, r) - price(s, t + h, volatility, r)) / (2.0 * h);
+        near(actual.theta, decay / DAYS_PER_YEAR, 1e-8);
+        let vega = (price(s, t, volatility + h, r) - price(s, t, volatility - h, r)) / (2.0 * h);
+        near(actual.vega, vega / 100.0, 1e-7);
+        let rho = (price(s, t, volatility, r + h) - price(s, t, volatility, r - h)) / (2.0 * h);
+        near(actual.rho, rho / 100.0, 1e-7);
+    }
+    let call = greeks(base(Side::Call), volatility).unwrap();
+    let put = greeks(base(Side::Put), volatility).unwrap();
+    near(call.delta - put.delta, (-rates.dividend * 0.3).exp(), 1e-12);
+    near(call.gamma, put.gamma, 1e-12);
+}
+
+#[test]
+fn greeks_limits_and_invalid_inputs() {
+    let value = |side, spot, years| Valuation {
+        side,
+        spot,
+        strike: 100.0,
+        years,
+        rates: Rates::default(),
+    };
+    for (side, spot, delta) in [
+        (Side::Call, 101.0, 1.0),
+        (Side::Call, 100.0, 0.0),
+        (Side::Put, 99.0, -1.0),
+        (Side::Put, 101.0, 0.0),
+    ] {
+        for (years, iv) in [(0.0, 0.2), (0.5, 0.0)] {
+            assert_eq!(
+                greeks(value(side, spot, years), iv),
+                Some(Greeks {
+                    delta,
+                    ..Greeks::default()
+                })
+            );
+        }
+    }
+    assert_eq!(greeks(value(Side::Call, 0.0, 0.5), 0.2), None);
+    assert_eq!(greeks(value(Side::Call, 100.0, -0.5), 0.2), None);
+    assert_eq!(greeks(value(Side::Call, 100.0, 0.5), f64::NAN), None);
+}
+
+#[test]
+fn flat_smile_probability_is_lognormal_and_complements_sum_to_one() {
+    let rates = rates(0.04);
+    let (spot, years, iv) = (100.0_f64, 0.25_f64, 0.2);
+    let below = |strike: f64| {
+        let d2 = ((spot / strike).ln() + (rates.risk_free - iv * iv / 2.0) * years)
+            / (iv * years.sqrt());
+        normal_cdf(-d2)
+    };
+    let smile = [(95.0, iv), (105.0, iv)];
+    let chance = |bands: &[(f64, Option<f64>)], smile: &[(f64, f64)]| {
+        profit_probability(bands, spot, years, rates, smile).unwrap()
+    };
+    let inside = chance(&[(90.0, Some(110.0))], &smile);
+    near(inside, below(110.0) - below(90.0), 1e-12);
+    near(
+        chance(&[(90.0, Some(110.0))], &[(100.0, iv)]),
+        inside,
+        1e-12,
+    );
+    let outside = chance(&[(0.0, Some(90.0)), (110.0, None)], &smile);
+    near(inside + outside, 1.0, 1e-12);
+    let skewed = [(90.0, 0.3), (100.0, 0.22), (110.0, 0.18)];
+    let sum = chance(&[(0.0, Some(97.0))], &skewed) + chance(&[(97.0, None)], &skewed);
+    near(sum, 1.0, 1e-12);
+    for (bands, spot, years, smile) in [
+        (&[][..], 0.0, years, &smile[..]),
+        (&[][..], spot, 0.0, &smile[..]),
+        (&[][..], spot, years, &[][..]),
+    ] {
+        assert_eq!(profit_probability(bands, spot, years, rates, smile), None);
+    }
+}
+
+#[test]
+fn smile_probability_matches_the_put_price_slope() {
+    let rates = rates(0.045);
+    let (spot, years) = (100.0, 0.25);
+    let put_slope = |volatility: &dyn Fn(f64) -> f64, strike: f64| {
+        let put = |strike: f64| {
+            let valuation = Valuation {
+                side: Side::Put,
+                spot,
+                strike,
+                years,
+                rates,
+            };
+            raw_price(valuation, volatility(strike)).unwrap()
+        };
+        let h = 1e-4;
+        (put(strike + h) - put(strike - h)) / (2.0 * h) * (rates.risk_free * years).exp()
+    };
+    let below = |smile: &[(f64, f64)], strike: f64| {
+        profit_probability(&[(0.0, Some(strike))], spot, years, rates, smile).unwrap()
+    };
+    // Few strikes: linear between them and flat outside.
+    let sparse = [(90.0, 0.30), (100.0, 0.22), (100.0, 0.24), (110.0, 0.18)];
+    let volatility = |strike: f64| {
+        if strike < 100.0 {
+            0.30 - (strike.max(90.0) - 90.0) * 0.007
+        } else {
+            0.23 - (strike.min(110.0) - 100.0) * 0.005
+        }
+    };
+    for strike in [80.0, 95.0, 104.0, 120.0] {
+        near(below(&sparse, strike), put_slope(&volatility, strike), 1e-7);
+    }
+    // A whole chain, with alternating quote noise of 0.1 volatility points.
+    let curve = |strike: f64| 0.22 - 0.002 * (strike - 100.0) + 0.00004 * (strike - 100.0).powi(2);
+    let chain: Vec<_> = (120..=280)
+        .map(|half| {
+            let strike = f64::from(half) / 2.0;
+            let noise = if half % 2 == 0 { 0.001 } else { -0.001 };
+            (strike, curve(strike) + noise)
+        })
+        .collect();
+    for strike in [75.0, 90.0, 100.0, 101.3, 125.0] {
+        near(below(&chain, strike), put_slope(&curve, strike), 0.004);
+    }
+}
+
+#[test]
+fn close_strikes_with_uneven_ivs_do_not_make_a_skew() {
+    let (spot, years) = (6000.0, 30.0 / 365.0);
+    let bands = [(0.0, Some(5790.0)), (6205.0, None)];
+    let chance =
+        |smile: &[(f64, f64)]| profit_probability(&bands, spot, years, rates(0.0), smile).unwrap();
+    let even = chance(&[(5995.0, 0.15), (6000.0, 0.15)]);
+    assert!((0.3..0.6).contains(&even), "{even}");
+    near(chance(&[(5995.0, 0.153), (6000.0, 0.15)]), even, 0.02);
+    near(chance(&[(5995.0, 0.15), (6000.0, 0.153)]), even, 0.02);
 }

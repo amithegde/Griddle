@@ -40,7 +40,11 @@ datePercent?: number | null,
 /**
  * Chart this many percent either side of spot. Not with `range`.
  */
-rangePercent?: number | null, };
+rangePercent?: number | null, 
+/**
+ * Also value a date by price table over the chart range.
+ */
+table?: TableSize | null, };
 
 export type AnalyzeResponse = { asOf: number | null, frontExpiryAt: number | null, 
 /**
@@ -66,7 +70,19 @@ market: PackageMarket | null,
 /**
  * Request limit minus package mid, signed with debit positive.
  */
-limitVsMid: number | null, };
+limitVsMid: number | null, 
+/**
+ * Risk-neutral probability, 0 to 1, of a profit at the front expiry.
+ */
+chanceOfProfit: number | null, 
+/**
+ * Position totals now, after the IV multiplier.
+ */
+greeks: PositionGreeks | null, 
+/**
+ * Half-width of the chart and table around spot, requested or fitted.
+ */
+rangePercent: number | null, table: PayoffTable | null, };
 
 export type ApiError = { code: ErrorCode, message: string, };
 
@@ -228,6 +244,54 @@ export type PayoffBound = { "kind": "finite", cents: number, } | { "kind": "unbo
 
 export type PayoffCurve = { kind: CurveKind, valuationAt: number, estimated: boolean, points: Array<CurvePoint>, };
 
+export type PayoffTable = { 
+/**
+ * Valuation instants, ascending, from now to the front expiry.
+ */
+dates: Array<number>, 
+/**
+ * Highest spot first.
+ */
+rows: Array<PayoffTableRow>, };
+
+export type PayoffTableRow = { spot: number, 
+/**
+ * One per date.
+ */
+profitLossCents: Array<number | null>, };
+
+export type PositionGreeks = { 
+/**
+ * Per point of the underlying.
+ */
+delta: number, 
+/**
+ * Change in delta per point.
+ */
+gamma: number, 
+/**
+ * Per calendar day.
+ */
+theta: number, 
+/**
+ * Per volatility point.
+ */
+vega: number, 
+/**
+ * Per percentage point of the interest rate.
+ */
+rho: number, };
+
+export type TableSize = { 
+/**
+ * Odd, 5 to 41, so that the middle row is the current spot.
+ */
+rows: number, 
+/**
+ * The most dates to return, 2 to 16.
+ */
+columns: number, };
+
 export type Position = { positionId: string, underlyingSymbol: string, contract: OptionContract, 
 /**
  * Positive for long and negative for short.
@@ -258,7 +322,7 @@ changePercent: number | null,
 /**
  * Volatility as a fraction, e.g. 0.113 represents 11.3%.
  */
-impliedVolatility: number | null, delta: number | null, theta: number | null, quoteAt: number | null, feed: FeedStatus, };
+impliedVolatility: number | null, delta: number | null, theta: number | null, gamma: number | null, vega: number | null, rho: number | null, volume: number | null, openInterest: number | null, quoteAt: number | null, feed: FeedStatus, };
 
 export type QuotesRequest = { 
 /**

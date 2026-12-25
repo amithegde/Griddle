@@ -5,13 +5,25 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { HostError } from "../api";
 import { routes } from "../api.gen";
-import { flush, NOW, ready, tokenStatus, workspace } from "../testing";
+import {
+  analysis,
+  analyze,
+  contract,
+  flush,
+  NOW,
+  order,
+  ready,
+  tokenStatus,
+  workspace,
+} from "../testing";
 import { App } from "./App";
 import { tokenSummary } from "./Header";
 import { TokenModal } from "./TokenModal";
 
 beforeAll(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  // Synthetic pointers are never active, so capturing one would throw.
+  Element.prototype.setPointerCapture = () => {};
 });
 
 const mounted: (() => void)[] = [];
@@ -427,8 +439,9 @@ describe("workspace", () => {
     expect(side.querySelectorAll(".badge")[1]?.textContent).toBe("DRY RUN");
     expect(document.activeElement).not.toBe(button(host, "Submit order"));
 
+    expect(side.textContent).toContain("Buy to open 1 · SPX 6000C 7/8/26");
     await click(host, "Submit order");
-    expect(side.textContent).toContain("Status unknown. Check Open orders before resubmitting.");
+    expect(side.textContent).toContain("Status unknown. Check your orders at Schwab before resubmitting.");
     expect(setup.api.sent("POST", routes.ORDER_SUBMIT)).toHaveLength(1);
   });
 
@@ -443,5 +456,227 @@ describe("workspace", () => {
 
     act(() => setup.desk.applyToken(tokenStatus({ connectionId: "none", connected: false })));
     expect(host.textContent).toContain("paste your token JSON using the user icon");
+  });
+});
+
+describe("builder", () => {
+  // The chain lists 5995, 6000 and 6005; spot 6000 sits mid-line, 12px a strike.
+  const line = (host: HTMLElement) => host.querySelector<HTMLElement>(".strike-line")!;
+  const menu = () => document.querySelector<HTMLElement>('[role="menu"]');
+  const item = (name: string) =>
+    [...menu()!.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.getAttribute("aria-label") === name || b.textContent!.startsWith(name),
+    )!;
+  const pointer = (target: Element, type: string, clientX: number, buttons = 1) =>
+    act(() => {
+      target.dispatchEvent(
+        new MouseEvent(type, { bubbles: true, clientX, button: 0, buttons }),
+      );
+    });
+  const tap = (target: Element, clientX: number) => {
+    pointer(target, "pointerdown", clientX);
+    pointer(target, "pointerup", clientX, 0);
+  };
+  const choose = (name: string) =>
+    act(async () => {
+      item(name).click();
+      await flush();
+    });
+  const open = async () => {
+    const setup = await ready();
+    const host = render(<App desk={setup.desk} />);
+    return { ...setup, host };
+  };
+  const chip = (host: HTMLElement, name: string) =>
+    host.querySelector<HTMLButtonElement>(`[aria-label^="${name}"]`)!;
+
+  it("adds the chosen contract at the clicked strike", async () => {
+    const { host, desk } = await open();
+    tap(line(host), 412);
+    expect(menu()?.getAttribute("aria-label")).toBe("Add at 6005 · Jul 8");
+    expect(document.activeElement).toBe(item("Buy Call"));
+    await choose("Sell Put");
+    expect(menu()).toBeNull();
+    expect(desk.legs[1]?.order).toEqual({
+      symbol: contract(6005, "put").symbol,
+      quantity: 1,
+      instruction: "sellToOpen",
+    });
+  });
+
+  it("pans on a drag of 4px or more without opening the menu", async () => {
+    const { host } = await open();
+    const at = () => [...host.querySelectorAll<HTMLElement>(".tick")].map((t) => t.style.left);
+    pointer(line(host), "pointerdown", 400);
+    pointer(line(host), "pointermove", 403);
+    pointer(line(host), "pointerup", 403, 0);
+    expect(menu()).not.toBeNull();
+    act(() => {
+      menu()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(menu()).toBeNull();
+
+    const before = at();
+    pointer(line(host), "pointerdown", 400);
+    pointer(line(host), "pointermove", 390);
+    pointer(line(host), "pointerup", 390, 0);
+    expect(menu()).toBeNull();
+    expect(at()).not.toEqual(before);
+  });
+
+  it("changes a leg from its menu, which stays open for the quantity", async () => {
+    const { host, desk } = await open();
+    tap(chip(host, "Long 6000C"), 400);
+    expect(menu()?.getAttribute("aria-label")).toBe("SPX 6000C 7/8/26");
+    await choose("More contracts");
+    expect(desk.legs[0]?.order.quantity).toBe(2);
+    expect(menu()?.querySelector("output")?.textContent).toBe("2");
+    await choose("Fewer contracts");
+    expect(item("Fewer contracts").disabled).toBe(true);
+
+    await choose("Switch to Sell");
+    expect(menu()).toBeNull();
+    expect(desk.legs[0]?.order.instruction).toBe("sellToOpen");
+    tap(chip(host, "Short 6000C"), 400);
+    await choose("Switch to Put");
+    expect(desk.legs[0]?.order.symbol).toBe(contract(6000, "put").symbol);
+    tap(chip(host, "Short 6000P"), 400);
+    await choose("Exclude");
+    expect(desk.legs[0]?.excluded).toBe(true);
+    tap(chip(host, "Short 6000P"), 400);
+    await choose("Change expiration");
+    expect(host.textContent).toContain("Pick a date for 6000P");
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    expect(desk.pickingExpiry).toBe(false);
+    tap(chip(host, "Short 6000P"), 400);
+    await choose("Remove");
+    expect(desk.legs).toEqual([]);
+    expect(menu()).toBeNull();
+  });
+
+  it("drags a chip to a listed strike", async () => {
+    const { host, desk } = await open();
+    const leg = chip(host, "Long 6000C");
+    pointer(leg, "pointerdown", 400);
+    pointer(leg, "pointermove", 413);
+    pointer(leg, "pointerup", 413, 0);
+    expect(desk.legs[0]?.order.symbol).toBe(contract(6005, "call").symbol);
+    expect(menu()).toBeNull();
+  });
+
+  it("disables a measure that has nothing to divide by", async () => {
+    const setup = await ready();
+    setup.api.on("POST", routes.ANALYZE, () => ({ ...analysis, maxLoss: { kind: "unbounded" } }));
+    setup.desk.setScenario({ range: 2 });
+    await analyze(setup);
+    const host = render(<App desk={setup.desk} />);
+    expect(button(host, "% of Max Risk").disabled).toBe(true);
+    expect(button(host, "% of Max Risk").title).toBe("The maximum loss is unlimited.");
+    expect(button(host, "Profit / Loss %").disabled).toBe(false);
+  });
+});
+
+describe("the feed badge", () => {
+  it("tells the quote time, or why there are no quotes, in its tooltip", async () => {
+    const { api, desk } = await ready();
+    const host = render(<App desk={desk} />);
+    const badge = () => host.querySelector<HTMLElement>(".header .badge")!;
+    expect(badge().title).toBe("Quotes Wed Jul 01 11:00 ET");
+    api.on("GET", routes.HEALTH, () => {
+      throw new HostError("The host stopped.", 0, null);
+    });
+    await act(() => desk.poll());
+    expect([badge().textContent, badge().title]).toEqual(["Offline", "The host stopped."]);
+  });
+});
+
+describe("the sent order", () => {
+  it("can be canceled from the ticket after a confirmation", async () => {
+    const { api, desk } = await ready();
+    const open = order({ status: "working", submissionState: "accepted", cancelable: true });
+    api.on("POST", routes.ORDER_SUBMIT, () => ({ order: open }));
+    api.on("GET", routes.ORDER_HISTORY, () => ({ orders: [open] }));
+    api.on("POST", routes.CANCEL_ORDER, () => {
+      const canceled = { ...open, status: "pendingCancel", cancelable: false };
+      api.on("GET", routes.ORDER_HISTORY, () => ({ orders: [canceled] }));
+      return { cancellationState: "pending", order: canceled };
+    });
+    const host = render(<App desk={desk} />);
+    await click(host, "Review order");
+    await click(host, "Submit order");
+    await click(host, "Cancel order");
+    expect(api.sent("POST", routes.CANCEL_ORDER)).toEqual([]);
+    await click(host, "Confirm");
+    expect(api.sent("POST", routes.CANCEL_ORDER)).toEqual([{ orderId: "order-1" }]);
+    expect(button(host, "Cancel requested").disabled).toBe(true);
+  });
+});
+
+describe("the strategy dialog", () => {
+  it("previews the chosen strategy and adds it", async () => {
+    const { api, desk } = await ready();
+    const host = render(<App desk={desk} />);
+    await click(host, " Add strategy");
+    const item = (name: string) =>
+      [...host.querySelectorAll<HTMLButtonElement>(".strategy-item")].find((each) =>
+        each.firstChild?.textContent?.startsWith(name),
+      )!;
+    act(() => item("Long Straddle").click());
+    const legs = [...host.querySelectorAll(".strategy-legs li")].map((each) => each.textContent);
+    expect(legs).toEqual(["Buy 16000P7/8", "Buy 16000C7/8"]);
+    const before = api.sent("POST", routes.ANALYZE).length;
+    await act(() => new Promise((resolve) => setTimeout(resolve, 200)));
+    expect(api.sent("POST", routes.ANALYZE)).toHaveLength(before + 1);
+    expect(host.querySelector(".strategy-figures")?.textContent).toContain("Unlimited");
+
+    // The typed letter is not the chain view's shortcut, and Escape only closes the dialog.
+    act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "c" })));
+    expect(desk.view).toBe("builder");
+    await click(host, "Replace current legs");
+    expect(host.querySelector(".strategy-dialog")).toBeNull();
+    expect(desk.legs.map((leg) => leg.contract.right)).toEqual(["put", "call"]);
+  });
+
+  it("asks for a width only where the strategy has one, and centers once spot is known", async () => {
+    const { desk } = await ready();
+    const underlying = desk.underlying;
+    desk.underlying = null;
+    const host = render(<App desk={desk} />);
+    await click(host, " Add strategy");
+    const detail = () => host.querySelector(".strategy-detail")!.textContent;
+    const choose = (name: string) =>
+      act(() =>
+        [...host.querySelectorAll<HTMLButtonElement>(".strategy-item")]
+          .find((each) => each.textContent?.startsWith(name))!
+          .click(),
+      );
+    expect(detail()).toContain("Enter a center price.");
+    desk.underlying = underlying;
+    choose("Bull Call Spread");
+    const width = field(host, "Strike width");
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(width, "");
+      width.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(detail()).toContain("Enter a strike width.");
+    choose("Long Straddle");
+    expect(host.querySelectorAll(".strategy-legs li")).toHaveLength(2);
+  });
+
+  it("says so when the listed strikes cannot hold the strategy", async () => {
+    const { desk } = await ready();
+    const host = render(<App desk={desk} />);
+    await click(host, " Add strategy");
+    act(() =>
+      [...host.querySelectorAll<HTMLButtonElement>(".strategy-item")]
+        .find((each) => each.textContent?.startsWith("Iron Condor"))!
+        .click(),
+    );
+    expect(host.querySelector(".strategy-detail")?.textContent).toContain("No listed strikes fit");
+    expect(button(host, "Replace current legs").disabled).toBe(true);
+    act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    expect(host.querySelector(".strategy-dialog")).toBeNull();
   });
 });

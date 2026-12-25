@@ -1,35 +1,27 @@
 import { useState } from "react";
 
 import type { Confirmation, Desk } from "../desk";
+import { symbolName } from "../format";
 
 function heading(confirmation: Confirmation): string {
   switch (confirmation.kind) {
     case "symbol":
-      return `Discard the legs and load ${confirmation.symbol}?`;
+      return `Discard the legs and load ${symbolName(confirmation.symbol)}?`;
     case "cancel":
       return `Cancel order ${confirmation.orderId}?`;
-    case "group":
-      return "Group selected positions";
-    case "rename":
-      return "Rename strategy group";
-    case "ungroup":
-      return "Ungroup these positions?";
     case "legQuantity":
       return "Leg quantity";
+    case "leaveOrder":
+      return `Order ${confirmation.orderId} is still open. After this, only Schwab or the griddle CLI can cancel it. Start a new order?`;
     case "reconciled":
-      return "Have you verified the order status in Open orders or Order history?";
-    case "load":
-      return "Replace the current builder legs?";
+      return "Have you verified the order status at Schwab?";
   }
 }
 
 export function Dialog({ desk }: { desk: Desk }) {
   const confirmation = desk.confirmation!;
-  const prompt = ["group", "rename", "legQuantity"].includes(confirmation.kind);
+  const prompt = confirmation.kind === "legQuantity";
   const [input, setInput] = useState(() => {
-    if (confirmation.kind === "rename") {
-      return desk.groups?.find((group) => group.groupId === confirmation.groupId)?.name ?? "";
-    }
     if (confirmation.kind === "legQuantity") {
       return String(desk.legs[confirmation.index]?.order.quantity ?? "");
     }

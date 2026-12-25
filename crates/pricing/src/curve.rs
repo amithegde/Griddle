@@ -9,6 +9,8 @@ pub struct OptionLeg {
     pub settlement_ms: i64,
     pub quoted_iv: Option<f64>,
     pub mark: Option<f64>,
+    /// The mark was quoted against a later or earlier spot than the one given.
+    pub mark_off_spot: bool,
     pub american: bool,
 }
 
@@ -42,8 +44,10 @@ pub struct Volatility {
     pub source: VolatilitySource,
 }
 
-/// Resolves sticky-strike IVs in leg order. Only live legs contribute to the
-/// peer mean. Expired legs can retain a quote as metadata.
+/// Resolves sticky-strike IVs in leg order. A mark comes before the quoted IV,
+/// which is another model's and would not give the mark back, unless spot has
+/// moved since: that move would pass for volatility. Only live legs contribute
+/// to the peer mean. Expired legs can retain a quote as metadata.
 pub fn select_volatilities(
     legs: &[OptionLeg],
     spot: i64,
@@ -56,21 +60,26 @@ pub fn select_volatilities(
         .iter()
         .map(|leg| {
             let live = leg.settlement_ms > as_of_ms;
-            let iv = leg
+            let solved = live
+                .then_some(leg.mark)
+                .flatten()
+                .and_then(|mark| implied_volatility(leg.valuation(spot, as_of_ms, rates), mark))
+                .map(|value| Volatility {
+                    value,
+                    source: VolatilitySource::Solved,
+                });
+            let quoted = leg
                 .quoted_iv
                 .filter(|iv| iv.is_finite() && *iv > 0.0)
                 .map(|value| Volatility {
                     value,
                     source: VolatilitySource::Quoted,
-                })
-                .or_else(|| {
-                    let value =
-                        implied_volatility(leg.valuation(spot, as_of_ms, rates), leg.mark?)?;
-                    Some(Volatility {
-                        value,
-                        source: VolatilitySource::Solved,
-                    })
                 });
+            let iv = if leg.mark_off_spot {
+                quoted.or(solved)
+            } else {
+                solved.or(quoted)
+            };
             if let Some(iv) = iv
                 && live
             {
@@ -127,8 +136,43 @@ pub struct LegValues {
     pub front_expiry: Option<i64>,
 }
 
-/// Values one leg at each sampled spot, in input order. The IV multiplier
-/// must be between 0.5 and 2.0, inclusive. Intrinsic values require no IV.
+/// The IV multipliers a valuation accepts.
+pub const IV_MULTIPLIERS: std::ops::RangeInclusive<f64> = 0.1..=3.0;
+
+/// The unsigned value of one leg in ticks, or None when it is unpriceable.
+/// The IV multiplier must be in [`IV_MULTIPLIERS`]. Intrinsic values require
+/// no IV.
+pub fn leg_value(
+    leg: OptionLeg,
+    spot: i64,
+    valuation_ms: i64,
+    rates: Rates,
+    iv: Option<Volatility>,
+    iv_multiplier: f64,
+) -> Option<i64> {
+    if leg.strike <= 0 || spot < 0 {
+        return None;
+    }
+    if valuation_ms >= leg.settlement_ms {
+        let intrinsic = match leg.side {
+            Side::Call => spot - leg.strike,
+            Side::Put => leg.strike - spot,
+        };
+        return Some(intrinsic.max(0));
+    }
+    let iv = scaled_volatility(iv, iv_multiplier)?;
+    black_scholes(leg.valuation(spot, valuation_ms, rates), iv)
+}
+
+/// A usable IV after the multiplier.
+pub fn scaled_volatility(iv: Option<Volatility>, iv_multiplier: f64) -> Option<f64> {
+    iv.filter(|iv| iv.value.is_finite() && iv.value > 0.0)
+        .filter(|_| IV_MULTIPLIERS.contains(&iv_multiplier))
+        .map(|iv| iv.value * iv_multiplier)
+        .filter(|iv| *iv > 0.0)
+}
+
+/// Values one leg at each sampled spot, in input order, as [`leg_value`] does.
 pub fn leg_values(
     leg: OptionLeg,
     spots: &[i64],
@@ -137,24 +181,7 @@ pub fn leg_values(
     iv: Option<Volatility>,
     iv_multiplier: f64,
 ) -> Vec<LegValues> {
-    let scaled_iv = iv
-        .filter(|iv| iv.value.is_finite() && iv.value > 0.0)
-        .filter(|_| (0.5..=2.0).contains(&iv_multiplier))
-        .map(|iv| iv.value * iv_multiplier)
-        .filter(|iv| *iv > 0.0);
-    let price = |spot: i64, valuation_ms: i64| {
-        if leg.strike <= 0 || spot < 0 {
-            return None;
-        }
-        if valuation_ms >= leg.settlement_ms {
-            let intrinsic = match leg.side {
-                Side::Call => spot - leg.strike,
-                Side::Put => leg.strike - spot,
-            };
-            return Some(intrinsic.max(0));
-        }
-        black_scholes(leg.valuation(spot, valuation_ms, rates), scaled_iv?)
-    };
+    let price = |spot, valuation_ms| leg_value(leg, spot, valuation_ms, rates, iv, iv_multiplier);
     spots
         .iter()
         .map(|&spot| LegValues {

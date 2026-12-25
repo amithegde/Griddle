@@ -10,7 +10,7 @@ use griddle_core as core;
 use griddle_pricing::quantize;
 use griddle_schwab as broker;
 
-use crate::{Failure, Host, Params, Result, now, session::Session};
+use crate::{Failure, Host, Params, Result, now, session::Session, strip};
 
 const FRESH_MS: i64 = 30_000;
 const REST_QUOTE_TTL: Duration = Duration::from_secs(5);
@@ -330,6 +330,11 @@ fn quote_symbol(symbol: &str) -> Result<String> {
     underlying(symbol)
 }
 
+/// API units as points.
+pub(crate) fn points(ticks: i64) -> f64 {
+    ticks as f64 / 10_000.0
+}
+
 pub(crate) fn price(points: f64) -> Option<i64> {
     if points < 0.0 {
         return None;
@@ -359,8 +364,13 @@ fn delta(value: Option<f64>) -> Option<f64> {
     value.filter(|value| (-1.0..=1.0).contains(value))
 }
 
-fn theta(value: Option<f64>) -> Option<f64> {
+/// Schwab sends -999 for a value it does not have.
+fn reported(value: Option<f64>) -> Option<f64> {
     value.filter(|value| value.is_finite() && *value != -999.0)
+}
+
+fn count(value: Option<i64>) -> Option<u64> {
+    value.and_then(|value| u64::try_from(value).ok())
 }
 
 fn stream_quote(quote: broker::StreamQuote, feed: api::FeedStatus) -> api::Quote {
@@ -370,11 +380,16 @@ fn stream_quote(quote: broker::StreamQuote, feed: api::FeedStatus) -> api::Quote
             .get(&number)
             .and_then(serde_json::Value::as_f64)
     };
-    let (bid, ask) = (quote.bid().and_then(price), quote.ask().and_then(price));
-    let (last, mark, volatility, delta_value, theta_value) = match quote.service {
-        broker::StreamService::Options => (4, 37, Some(10), Some(28), Some(30)),
-        _ => (3, 33, None, None, None),
+    let whole = |number| {
+        quote
+            .fields
+            .get(&number)
+            .and_then(serde_json::Value::as_u64)
     };
+    let (bid, ask) = (quote.bid().and_then(price), quote.ask().and_then(price));
+    let options = quote.service == broker::StreamService::Options;
+    let option_field = |number| options.then(|| field(number)).flatten();
+    let (last, mark) = if options { (4, 37) } else { (3, 33) };
     let last = field(last).and_then(price);
     let mark = field(mark)
         .and_then(price)
@@ -388,9 +403,14 @@ fn stream_quote(quote: broker::StreamQuote, feed: api::FeedStatus) -> api::Quote
         price: spot_price(last, mark, bid, ask),
         change: None,
         change_percent: None,
-        implied_volatility: iv(volatility.and_then(field)),
-        delta: delta(delta_value.and_then(field)),
-        theta: theta(theta_value.and_then(field)),
+        implied_volatility: iv(option_field(10)),
+        delta: delta(option_field(28)),
+        gamma: reported(option_field(29)),
+        theta: reported(option_field(30)),
+        vega: reported(option_field(31)),
+        rho: reported(option_field(32)),
+        volume: whole(8),
+        open_interest: options.then(|| whole(9)).flatten(),
         quote_at: quote.timestamp_ms(),
         feed,
     }
@@ -434,7 +454,12 @@ fn rest_quote(key: &str, quote: &broker::Quote, captured_at: i64) -> Option<api:
         change_percent: None,
         implied_volatility: iv(prices.volatility),
         delta: delta(prices.delta),
-        theta: theta(prices.theta),
+        gamma: reported(prices.gamma),
+        theta: reported(prices.theta),
+        vega: reported(prices.vega),
+        rho: reported(prices.rho),
+        volume: count(prices.total_volume),
+        open_interest: count(prices.open_interest),
         quote_at: timestamp,
         feed,
     })
@@ -666,17 +691,13 @@ pub(crate) async fn chain(
         })
         .ok_or_else(|| Failure::invalid("Expiry does not match the underlying and settlement"))?;
     let current = host.session();
-    let result = current
-        .broker
-        .option_chain(broker::ChainQuery {
-            symbol: &symbol,
-            from_date: date,
-            to_date: date,
-            side: None,
-            strike_count: None,
-            root: Some(&root),
-        })
-        .await?;
+    let key = strip::ChainKey {
+        symbol: symbol.clone(),
+        root: root.clone(),
+        date,
+    };
+    let chain = current.chain(&key, Duration::ZERO).await?;
+    let result = &chain.data;
     let session = current.option_session(date, &root).await;
     let close = match session {
         OptionSession::Open(close) => close,
@@ -684,7 +705,7 @@ pub(crate) async fn chain(
     };
     let contracts: Vec<_> = result
         .contracts
-        .into_iter()
+        .iter()
         .filter_map(|raw| {
             let mut contract = contract(&raw.symbol, raw.multiplier, close).ok()?;
             let reported_settlement = reported_settlement(raw.settlement_type.as_deref());
@@ -717,7 +738,12 @@ pub(crate) async fn chain(
                     .volatility
                     .filter(|value| (0.0001..=5.0).contains(value)),
                 delta: delta(raw.delta),
-                theta: theta(raw.theta),
+                gamma: reported(raw.gamma),
+                theta: reported(raw.theta),
+                vega: reported(raw.vega),
+                rho: reported(raw.rho),
+                volume: count(raw.total_volume),
+                open_interest: count(raw.open_interest),
                 quote_at: None,
                 feed: api::FeedStatus::Unknown,
             };
@@ -758,7 +784,12 @@ pub(crate) async fn chain(
                 change_percent: None,
                 implied_volatility: None,
                 delta: None,
+                gamma: None,
                 theta: None,
+                vega: None,
+                rho: None,
+                volume: None,
+                open_interest: None,
                 quote_at: None,
                 feed: api::FeedStatus::Unknown,
             })

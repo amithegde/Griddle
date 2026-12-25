@@ -20,8 +20,10 @@ app and CLI share the v1 HTTP polling contract with future clients.
 `web/` is a React and TypeScript app built with Vite, outside the Cargo
 workspace. It renders host results, calls the HTTP API, and enforces the
 [review and submit interaction](ui.md#order-ticket-review-to-submit). It holds
-no pricing, payoff, order, or money rules beyond formatting and chart scaling;
-add a host field or endpoint for anything else. `web/src/api.gen.ts` is
+no pricing, payoff, order, or money rules beyond formatting, chart scaling,
+and rescaling the host's P/L for display (percent, contract value, share of
+maximum risk). Its strategy catalog only picks listed contracts, like clicking
+strikes; the host prices them. Add a host field or endpoint for anything else. `web/src/api.gen.ts` is
 generated from `griddle-api` and committed. A `griddle-api` test fails when it
 is stale.
 
@@ -130,5 +132,5 @@ market hours, account selection, position reads, and order refreshes across
 polling requests. Load option chains on demand. Analysis reports natural,
 midpoint, and passive prices per reduced unit when every leg has a usable
 bid and ask. Provide a payoff chart with projected date and IV controls, order
-preview and submission, order tracking, leg views, order history, and strategy
-groups.
+preview and submission, order tracking, and leg views. The CLI also lists positions, order
+history, and strategy groups.

@@ -1,11 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::{Json, extract::State};
 use griddle_api as api;
 use griddle_core as core;
 use griddle_pricing as pricing;
 
-use crate::{Body, Failure, Host, Result, market, now, session::Session};
+use crate::{
+    Body, Failure, Host, Result, market, market::points, now, session::Session, strip, table,
+};
 
 pub(crate) struct Ticket {
     pub api: api::OrderTicket,
@@ -127,8 +129,15 @@ pub(crate) async fn analyze(
     Body(request): Body<api::AnalyzeRequest>,
 ) -> Result<Json<api::AnalyzeResponse>> {
     let iv_multiplier = request.iv_multiplier.unwrap_or(1.0);
-    if !(0.5..=2.0).contains(&iv_multiplier) {
-        return Err(Failure::invalid("IV multiplier must be from 0.5 to 2.0"));
+    if !pricing::IV_MULTIPLIERS.contains(&iv_multiplier) {
+        return Err(Failure::invalid("IV multiplier must be from 0.1 to 3.0"));
+    }
+    if request.table.is_some_and(|size| {
+        !(5..=41).contains(&size.rows) || size.rows % 2 == 0 || !(2..=16).contains(&size.columns)
+    }) {
+        return Err(Failure::invalid(
+            "A table needs an odd number of rows from 5 to 41 and 2 to 16 columns",
+        ));
     }
     if request
         .range
@@ -160,11 +169,14 @@ pub(crate) async fn analyze(
     let mut response = evaluate(
         &host.session(),
         &ticket,
-        request.limit.is_some(),
-        date,
-        iv_multiplier,
-        span,
-        true,
+        Options {
+            priced: request.limit.is_some(),
+            date,
+            iv_multiplier,
+            span,
+            table: request.table,
+            chart: true,
+        },
     )
     .await?;
     response.limit_vs_mid = requested
@@ -189,7 +201,21 @@ pub(crate) enum When {
     Percent(f64),
 }
 
-/// The chart's spot range.
+/// What [`evaluate`] is asked to value.
+pub(crate) struct Options {
+    /// The ticket's limit is the entry cost. Otherwise the legs' marks are.
+    pub priced: bool,
+    /// The projected curve's date, midway to the front expiry by default.
+    pub date: Option<When>,
+    pub iv_multiplier: f64,
+    /// The range is fitted to the position by default.
+    pub span: Option<Span>,
+    pub table: Option<api::TableSize>,
+    /// Also model curves, the table, greeks and the chance of profit.
+    pub chart: bool,
+}
+
+/// The requested spot range of the chart.
 pub(crate) enum Span {
     Bounds(api::SpotRange),
     /// Either side of spot.
@@ -207,10 +233,13 @@ async fn legs(
     session: &Session,
     ticket: &Ticket,
     quotes: &BTreeMap<String, api::Quote>,
-    as_of: i64,
+    clock: i64,
 ) -> Result<Vec<Leg>> {
     let mut output = Vec::with_capacity(ticket.api.legs.len());
-    let today = market::eastern_date(as_of).ok_or_else(Failure::internal)?;
+    let spot_at = quotes
+        .get(&ticket.api.symbol)
+        .and_then(|quote| quote.quote_at);
+    let today = market::eastern_date(clock).ok_or_else(Failure::internal)?;
     for leg in &ticket.api.legs {
         let (_, parsed) = market::osi(&leg.symbol)?;
         let info = core::root_info(parsed.root).map_err(|_| Failure::invalid("Invalid root"))?;
@@ -231,6 +260,8 @@ async fn legs(
         let mark = mid
             .or_else(|| quote.and_then(|quote| quote.mark))
             .filter(|mark| *mark > 0);
+        let american = info.exercise == core::ExerciseStyle::American;
+        let marked_at = quote.and_then(|quote| quote.quote_at);
         output.push(Leg {
             core: core::PayoffLeg {
                 strike: parsed.strike,
@@ -251,13 +282,33 @@ async fn legs(
                 settlement_ms: settlement,
                 quoted_iv: quote.and_then(|quote| quote.implied_volatility),
                 mark: mark.map(points),
-                american: info.exercise == core::ExerciseStyle::American,
+                mark_off_spot: off_spot(marked_at, spot_at, american),
+                american,
             },
             midpoint: mid,
             market_price: mark,
         });
     }
     Ok(output)
+}
+
+/// Whether spot may have moved between the two quotes. Shares trade on after
+/// their options close, while an index stands still as its options trade on.
+fn off_spot(marked_at: Option<i64>, spot_at: Option<i64>, american: bool) -> bool {
+    let allowed = if american { 20 } else { 90 } * 60_000;
+    marked_at
+        .zip(spot_at)
+        .is_some_and(|(marked, spot)| marked.abs_diff(spot) > allowed)
+}
+
+/// When the prices are from: the newest quote's time while the market is closed,
+/// as a closing price does not decay overnight, and otherwise `clock`.
+fn priced_at(clock: i64, front: i64, newest: Option<i64>) -> i64 {
+    const LIVE: i64 = 20 * 60_000;
+    const LONGEST_CLOSE: i64 = 5 * 86_400_000;
+    newest
+        .filter(|at| clock < front && (clock - LONGEST_CLOSE..clock - LIVE).contains(at))
+        .unwrap_or(clock)
 }
 
 fn settlement_close(session: market::OptionSession, required: bool) -> Result<Option<u16>> {
@@ -275,12 +326,23 @@ fn settlement_close(session: market::OptionSession, required: bool) -> Result<Op
 pub(crate) async fn evaluate(
     session: &Session,
     ticket: &Ticket,
-    priced: bool,
-    date: Option<When>,
-    multiplier: f64,
-    span: Option<Span>,
-    chart: bool,
+    options: Options,
 ) -> Result<api::AnalyzeResponse> {
+    let Options {
+        priced,
+        date,
+        iv_multiplier: multiplier,
+        span,
+        table: table_size,
+        chart,
+    } = options;
+    // Same-expiry payoffs are exact, so only modeled values need the chain. It is
+    // read before the quotes, which must not age while it loads.
+    let chain = if chart || expiries(&ticket.api) > 1 {
+        session.front_chain(&ticket.api).await
+    } else {
+        None
+    };
     let mut symbol_keys = vec![ticket.api.symbol.clone()];
     symbol_keys.extend(ticket.api.legs.iter().map(|leg| leg.symbol.clone()));
     let quotes: BTreeMap<_, _> = session
@@ -291,13 +353,18 @@ pub(crate) async fn evaluate(
         .flat_map(|result| result.quotes)
         .map(|quote| (quote.symbol.clone(), quote))
         .collect();
-    let as_of = now();
-    let legs = legs(session, ticket, &quotes, as_of).await?;
+    let clock = now();
+    let legs = legs(session, ticket, &quotes, clock).await?;
     let front = legs
         .iter()
         .map(|leg| leg.core.settlement_at)
         .min()
         .ok_or_else(Failure::internal)?;
+    let as_of = priced_at(
+        clock,
+        front,
+        quotes.values().filter_map(|quote| quote.quote_at).max(),
+    );
     let mixed = legs.iter().any(|leg| leg.core.settlement_at != front);
     let domain: Vec<_> = legs.iter().map(|leg| leg.core).collect();
     let entry = if priced {
@@ -343,18 +410,19 @@ pub(crate) async fn evaluate(
         When::At(at) => at,
         When::Percent(percent) => as_of + ((front - as_of).max(0) as f64 * percent / 100.0) as i64,
     });
-    let range = span.and_then(|span| match span {
-        Span::Bounds(range) => Some(range),
-        Span::Percent(percent) => spot.map(|spot| api::SpotRange {
-            low: (spot as f64 * (1.0 - percent / 100.0)).round() as i64,
-            high: (spot as f64 * (1.0 + percent / 100.0)).round() as i64,
-        }),
-    });
     let front_years = pricing::years_to_expiry(as_of, front);
+    let american = models.iter().any(|leg| leg.american);
+    let strip = chain.and_then(|chain| {
+        let at = if as_of < clock { as_of } else { chain.read_at };
+        strip::Strip::new(&chain, at, front, american)
+    });
     let pairs = parity_pairs(&legs, front);
     let rates = pricing::select_rates(
-        None,
-        models.iter().any(|leg| leg.american),
+        strip
+            .as_ref()
+            .and_then(|strip| strip.carry)
+            .filter(|_| !american),
+        american,
         spot.map_or(0.0, points),
         front_years,
         &pairs,
@@ -380,7 +448,9 @@ pub(crate) async fn evaluate(
         (Some(terms), false) => {
             let curve = core::expiry_curve(&domain, terms)
                 .map_err(|_| Failure::invalid("Payoff exceeds supported range"))?;
-            Some(core::curve_geometry(&curve.nodes, curve.tail).map_err(|_| Failure::internal())?)
+            let geometry =
+                core::curve_geometry(&curve.nodes, curve.tail).map_err(|_| Failure::internal())?;
+            Some((geometry, 0))
         }
         (Some(terms), true) => {
             let atm_legs: Vec<_> = models
@@ -408,25 +478,34 @@ pub(crate) async fn evaluate(
                     .map(|(spot, values)| core::Sample { spot, values })
                     .collect();
                 let nodes = core::aggregate_samples(&domain, terms, &samples).ok()?;
+                let floor = nodes.first()?.spot;
                 let tail = core::expiry_tail(&domain, 0).ok()?;
-                core::curve_geometry(
+                let geometry = core::curve_geometry(
                     &nodes,
                     core::TailSlope::Known {
                         numerator: tail,
                         denominator: 1,
                     },
                 )
-                .ok()
+                .ok()?;
+                Some((geometry, floor))
             })
         }
         _ => None,
     };
+    // The lowest sampled spot, where the sampled geometry begins.
+    let floor = geometry.as_ref().map_or(0, |(_, floor)| *floor);
+    let geometry = geometry.map(|(geometry, _)| geometry);
     let breakevens = geometry.as_ref().map(|geometry| {
         let mut zeros: Vec<_> = geometry.breakevens.iter().filter_map(zero).collect();
         zeros.dedup();
         zeros
     });
     let mut curves = Vec::new();
+    let mut range_percent = None;
+    let mut payoff_table = None;
+    let mut greeks = None;
+    let mut chance_of_profit = None;
     if chart {
         let mut extras = strikes;
         if let Some(zeros) = &breakevens {
@@ -440,6 +519,20 @@ pub(crate) async fn evaluate(
                 }
             }
         }
+        range_percent = match span {
+            Some(Span::Bounds(_)) => None,
+            Some(Span::Percent(percent)) => spot.map(|_| percent),
+            None => spot.map(|spot| fitted_percent(spot, &extras)),
+        };
+        let range = match span {
+            Some(Span::Bounds(range)) => Some(range),
+            _ => spot
+                .zip(range_percent)
+                .map(|(spot, percent)| api::SpotRange {
+                    low: (spot as f64 * (1.0 - percent / 100.0)).round() as i64,
+                    high: (spot as f64 * (1.0 + percent / 100.0)).round() as i64,
+                }),
+        };
         if let (Some(dates), Some(spot)) = (dates, spot) {
             for (leg, vol) in models.iter().zip(&volatilities) {
                 if let Some(vol) = vol {
@@ -459,18 +552,15 @@ pub(crate) async fn evaluate(
                 }
             }
         }
-        let grid = match range {
-            Some(range) => range_grid(range, &extras, spot),
-            None => spot
-                .and_then(|spot| pricing::chart_grid(spot, 0.12, &extras))
-                .unwrap_or_else(|| {
-                    let mut points: Vec<_> =
-                        domain.iter().map(|leg| leg.strike).chain([0]).collect();
-                    points.sort_unstable();
-                    points.dedup();
-                    points
-                }),
-        };
+        extras.extend(spot);
+        let grid = range
+            .and_then(|range| pricing::chart_grid(range.low, range.high, &extras))
+            .unwrap_or_else(|| {
+                let mut points: Vec<_> = domain.iter().map(|leg| leg.strike).chain([0]).collect();
+                points.sort_unstable();
+                points.dedup();
+                points
+            });
         if let Some(dates) = dates {
             let columns = values(&models, &volatilities, &grid, dates, rates, multiplier);
             for (kind, at) in [
@@ -485,30 +575,18 @@ pub(crate) async fn evaluate(
                     points: grid
                         .iter()
                         .enumerate()
-                        .map(|(index, &spot)| {
-                            let pnl = terms
-                                .and_then(|terms| {
-                                    let values: Vec<_> = columns
-                                        .iter()
-                                        .map(|leg| match kind {
-                                            api::CurveKind::Current => leg[index].current,
-                                            api::CurveKind::Projected => leg[index].projected,
-                                            api::CurveKind::FrontExpiry => leg[index].front_expiry,
-                                        })
-                                        .collect::<Option<_>>()?;
-                                    core::payoff_at(
-                                        &domain,
-                                        terms,
-                                        spot,
-                                        core::Values::Quantized(&values),
-                                    )
-                                    .ok()
-                                })
-                                .map(core::cash_to_cents);
-                            api::CurvePoint {
+                        .map(|(index, &spot)| api::CurvePoint {
+                            spot,
+                            profit_loss_cents: profit_cents(
+                                &domain,
+                                terms,
                                 spot,
-                                profit_loss_cents: pnl,
-                            }
+                                columns.iter().map(|leg| match kind {
+                                    api::CurveKind::Current => leg[index].current,
+                                    api::CurveKind::Projected => leg[index].projected,
+                                    api::CurveKind::FrontExpiry => leg[index].front_expiry,
+                                }),
+                            ),
                         })
                         .collect(),
                 });
@@ -531,6 +609,60 @@ pub(crate) async fn evaluate(
                     .collect(),
             });
         }
+        // A requested percent or a fitted one. Explicit bounds give no table.
+        payoff_table =
+            table_size
+                .zip(spot.zip(range_percent))
+                .and_then(|(size, (spot, percent))| {
+                    let dates = table::dates(as_of, front, size.columns)?;
+                    let rows = table::spots(spot, percent, size.rows)
+                        .into_iter()
+                        .map(|spot| api::PayoffTableRow {
+                            spot,
+                            profit_loss_cents: dates
+                                .iter()
+                                .map(|&at| {
+                                    profit_cents(
+                                        &domain,
+                                        terms,
+                                        spot,
+                                        models.iter().zip(&volatilities).map(|(&leg, &iv)| {
+                                            pricing::leg_value(leg, spot, at, rates, iv, multiplier)
+                                        }),
+                                    )
+                                })
+                                .collect(),
+                        })
+                        .collect();
+                    Some(api::PayoffTable { dates, rows })
+                });
+        greeks = spot
+            .and_then(|spot| position_greeks(&legs, &volatilities, spot, as_of, rates, multiplier));
+        chance_of_profit = geometry.as_ref().zip(spot).and_then(|(geometry, spot)| {
+            let smile = strip
+                .as_ref()
+                .map(|strip| &strip.smile)
+                .filter(|smile| smile.len() > 1)
+                .map(|smile| smile.iter().map(|&(k, iv)| (k, iv * multiplier)).collect())
+                .or_else(|| front_smile(&legs, &volatilities, front, multiplier))?;
+            let bands: Vec<_> = geometry
+                .profit_bands
+                .iter()
+                .map(|band| {
+                    // Profit at the lowest sample holds on down to zero.
+                    let from_floor = band.includes_low
+                        && band.low.numerator == i128::from(floor) * band.low.denominator;
+                    let low = if from_floor {
+                        0.0
+                    } else {
+                        rational_points(band.low)
+                    };
+                    (low, band.high.map(rational_points))
+                })
+                .collect();
+            let rates = strip.as_ref().map_or(rates, |strip| strip.forward);
+            pricing::profit_probability(&bands, points(spot), front_years, rates, &smile)
+        });
     }
     Ok(api::AnalyzeResponse {
         as_of: Some(as_of),
@@ -551,7 +683,106 @@ pub(crate) async fn evaluate(
         average_iv_bps,
         market: package_market(&ticket.api, &quotes),
         limit_vs_mid: None,
+        chance_of_profit,
+        greeks,
+        range_percent,
+        table: payoff_table,
     })
+}
+
+/// Half as wide again as the farthest strike or breakeven from spot, from 1% to
+/// 20%, rounded up to a tenth of a percent.
+fn fitted_percent(spot: i64, points: &[i64]) -> f64 {
+    let farthest = points
+        .iter()
+        .map(|&point| (point as f64 / spot as f64 - 1.0).abs())
+        .fold(0.0, f64::max);
+    let percent = (150.0 * farthest).clamp(1.0, 20.0);
+    // The allowance keeps float error from adding a tenth.
+    (percent * 10.0 - 1e-9).ceil() / 10.0
+}
+
+fn profit_cents(
+    legs: &[core::PayoffLeg],
+    terms: Option<core::PayoffTerms>,
+    spot: i64,
+    values: impl Iterator<Item = Option<i64>>,
+) -> Option<api::MoneyCents> {
+    let values: Vec<_> = values.collect::<Option<_>>()?;
+    core::payoff_at(legs, terms?, spot, core::Values::Quantized(&values))
+        .ok()
+        .map(core::cash_to_cents)
+}
+
+/// Sums the legs' model sensitivities now, in position dollars. None when a
+/// live leg has no IV.
+fn position_greeks(
+    legs: &[Leg],
+    volatilities: &[Option<pricing::Volatility>],
+    spot: i64,
+    as_of: i64,
+    rates: pricing::Rates,
+    multiplier: f64,
+) -> Option<api::PositionGreeks> {
+    let mut total = api::PositionGreeks {
+        delta: 0.0,
+        gamma: 0.0,
+        theta: 0.0,
+        vega: 0.0,
+        rho: 0.0,
+    };
+    for (leg, &iv) in legs.iter().zip(volatilities) {
+        // An expired leg needs no IV: only its intrinsic slope remains.
+        let volatility = if leg.core.settlement_at > as_of {
+            pricing::scaled_volatility(iv, multiplier)?
+        } else {
+            0.0
+        };
+        let unit = pricing::greeks(
+            pricing::Valuation {
+                side: leg.model.side,
+                spot: points(spot),
+                strike: points(leg.model.strike),
+                years: pricing::years_to_expiry(as_of, leg.core.settlement_at),
+                rates,
+            },
+            volatility,
+        )?;
+        let sign = match leg.core.side {
+            core::PositionSide::Long => 1.0,
+            core::PositionSide::Short => -1.0,
+        };
+        let size = sign * f64::from(leg.core.quantity) * f64::from(leg.core.multiplier);
+        total.delta += size * unit.delta;
+        total.gamma += size * unit.gamma;
+        total.theta += size * unit.theta;
+        total.vega += size * unit.vega;
+        total.rho += size * unit.rho;
+    }
+    Some(total)
+}
+
+/// (strike, IV) for the legs expiring at the front. None when one has no IV.
+fn front_smile(
+    legs: &[Leg],
+    volatilities: &[Option<pricing::Volatility>],
+    front: i64,
+    multiplier: f64,
+) -> Option<Vec<(f64, f64)>> {
+    legs.iter()
+        .zip(volatilities)
+        .filter(|(leg, _)| leg.core.settlement_at.abs_diff(front) <= pricing::HALF_DAY_MS)
+        .map(|(leg, &iv)| {
+            Some((
+                points(leg.core.strike),
+                pricing::scaled_volatility(iv, multiplier)?,
+            ))
+        })
+        .collect()
+}
+
+fn rational_points(spot: core::RationalSpot) -> f64 {
+    spot.numerator as f64 / spot.denominator as f64 / pricing::POINT_SCALE as f64
 }
 
 fn package_market(
@@ -633,8 +864,11 @@ fn values(
         .collect()
 }
 
-fn points(ticks: i64) -> f64 {
-    ticks as f64 / 10_000.0
+/// How many expiry dates and roots the legs have.
+fn expiries(ticket: &api::OrderTicket) -> usize {
+    // An OSI symbol starts with its root and date.
+    let distinct: BTreeSet<_> = ticket.legs.iter().map(|leg| leg.symbol.get(..12)).collect();
+    distinct.len()
 }
 
 fn parity_pairs(legs: &[Leg], front: i64) -> Vec<pricing::ParityPair> {
@@ -674,26 +908,37 @@ fn zero(span: &core::ZeroSpan) -> Option<api::Breakeven> {
     }
 }
 
-fn range_grid(range: api::SpotRange, extra: &[i64], spot: Option<i64>) -> Vec<i64> {
-    let low = i128::from(range.low);
-    let width = i128::from(range.high) - low;
-    let mut output: Vec<_> = (0..400).map(|i| (low + width * i / 399) as i64).collect();
-    output.extend(
-        extra
-            .iter()
-            .copied()
-            .chain(spot)
-            .filter(|point| (range.low..=range.high).contains(point)),
-    );
-    output.sort_unstable();
-    output.dedup();
-    output
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::StatusCode;
+
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+
+    #[test]
+    fn prices_from_a_closed_market_are_valued_when_they_were_quoted() {
+        let (clock, front) = (1_000 * HOUR, 1_100 * HOUR);
+        assert_eq!(priced_at(clock, front, None), clock);
+        assert_eq!(priced_at(clock, front, Some(clock - MINUTE)), clock);
+        assert_eq!(priced_at(clock, front, Some(clock + HOUR)), clock);
+        let friday = clock - 60 * HOUR;
+        assert_eq!(priced_at(clock, front, Some(friday)), friday);
+        // Too old to stand for anything, and an expiry that has passed stays so.
+        assert_eq!(priced_at(clock, front, Some(1)), clock);
+        assert_eq!(priced_at(clock, clock - HOUR, Some(friday)), clock);
+    }
+
+    #[test]
+    fn a_mark_from_another_spot_is_told_apart() {
+        let close = 1_000 * HOUR;
+        let evening = Some(close + 3 * HOUR);
+        assert!(off_spot(Some(close), evening, true));
+        assert!(off_spot(evening, Some(close), false));
+        assert!(!off_spot(Some(close + HOUR), Some(close), false));
+        assert!(off_spot(Some(close), Some(close + HOUR), true));
+        assert!(!off_spot(None, evening, true));
+    }
 
     #[test]
     fn expiration_day_preview_distinguishes_unavailable_and_closed_sessions() {

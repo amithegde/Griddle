@@ -52,8 +52,6 @@ export function money(cents: number): string {
   return `${cents < 0 ? "−" : ""}$${dollars}`;
 }
 
-export const pnl = (cents: number): string => `${cents > 0 ? "+" : ""}${money(cents)}`;
-
 export const bound = (value: PayoffBound): string =>
   value.kind === "unbounded" ? "Unlimited" : money(value.cents);
 
@@ -92,18 +90,14 @@ const eastern = new Intl.DateTimeFormat("en-US", {
   day: "2-digit",
   hour: "2-digit",
   minute: "2-digit",
-  second: "2-digit",
   hourCycle: "h23",
 });
 
-/** An exchange-zone time, labeled. */
-export function time(ms: number | null | undefined, style: "clock" | "short" | "day"): string {
+/** An exchange-zone time, labeled: `Thu Dec 24 21:00 ET`. */
+export function time(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || !Number.isFinite(new Date(ms).getTime())) return UNKNOWN;
   const part = Object.fromEntries(eastern.formatToParts(ms).map((p) => [p.type, p.value]));
-  const minutes = `${part.hour}:${part.minute}`;
-  if (style === "clock") return `${minutes}:${part.second} ET`;
-  const date = `${part.month} ${part.day} ${minutes} ET`;
-  return style === "day" ? `${part.weekday} ${date}` : date;
+  return `${part.weekday} ${part.month} ${part.day} ${part.hour}:${part.minute} ET`;
 }
 
 const easternDay = new Intl.DateTimeFormat("en-US", {
@@ -124,4 +118,114 @@ export function duration(ms: number): string {
   if (days > 0) return `${days}d ${hours}h`;
   if (hours > 0) return `${hours}h ${minutes}m`;
   return `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+/** `value` with a thousands separator in its whole part. */
+export function grouped(value: number, decimals: number): string {
+  const [whole = "", fraction] = Math.abs(value).toFixed(decimals).split(".");
+  const separated = whole.replace(/\B(?=(\d{3})+$)/g, ",");
+  const sign = value < 0 && Number(Math.abs(value).toFixed(decimals)) !== 0 ? "−" : "";
+  return `${sign}${separated}${fraction ? `.${fraction}` : ""}`;
+}
+
+export const groupedPrice = (amount: number, decimals = 2): string =>
+  grouped(amount / PRICE_SCALE, decimals);
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** The parts of an ET calendar date written as YYYY-MM-DD. */
+const dateParts = (date: string) => {
+  const [year = 0, month = 1, day = 1] = date.split("-").map(Number);
+  return { year, month, day };
+};
+
+/** `Dec`, or `Jan '27` for another year than today's. */
+export function monthName(date: string, today: string): string {
+  const { year, month } = dateParts(date);
+  const name = MONTHS[month - 1] ?? "";
+  return year === dateParts(today).year ? name : `${name} '${String(year).slice(2)}`;
+}
+
+/** `Dec 31`. */
+export function dayName(date: string): string {
+  const { month, day } = dateParts(date);
+  return `${MONTHS[month - 1] ?? ""} ${day}`;
+}
+
+/** `12/31`, with the year for another year than today's. */
+export function shortDate(date: string, today: string): string {
+  const { year, month, day } = dateParts(date);
+  const short = `${month}/${day}`;
+  return year === dateParts(today).year ? short : `${short}/${String(year).slice(2)}`;
+}
+
+/** The index symbols and roots that the host also takes as one. */
+const INDEXES: Record<string, string> = {
+  SPX: "SPX",
+  NDX: "NDX",
+  RUT: "RUT",
+  VIX: "VIX",
+  XSP: "XSP",
+  DJX: "DJX",
+  OEX: "OEX",
+  SPXW: "SPX",
+  SPXO: "SPX",
+  NDXP: "NDX",
+  RUTW: "RUT",
+  VIXW: "VIX",
+};
+
+/** One name for an index, whose quote symbol and option roots differ: `SPX`. */
+export function symbolName(symbol: string): string {
+  const name = symbol.trim().toUpperCase();
+  return INDEXES[name.replace(/^\$/, "")] ?? name;
+}
+
+/** `SPX 7405P 12/31/26`. */
+export function legTitle(contract: OptionContract): string {
+  const { date, root, settlement } = contract.expiration.key;
+  const { year, month, day } = dateParts(date);
+  const am = settlement === "am" ? " AM" : "";
+  return `${symbolName(root)} ${contractName(contract)} ${month}/${day}/${String(year).slice(2)}${am}`;
+}
+
+const easternFields = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  weekday: "short",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+export interface EasternTime {
+  /** YYYY-MM-DD. */
+  date: string;
+  /** `Thu`. */
+  weekday: string;
+  /** `23:28`. */
+  clock: string;
+}
+
+export function easternTime(ms: number): EasternTime {
+  const part = Object.fromEntries(easternFields.formatToParts(ms).map((p) => [p.type, p.value]));
+  return {
+    date: `${part.year}-${part.month}-${part.day}`,
+    weekday: part.weekday ?? "",
+    clock: `${part.hour}:${part.minute}`,
+  };
+}
+
+/** Calendar days on the ET calendar from `from` to `to`. */
+export function daysBetween(from: number, to: number): number {
+  const midnight = (ms: number) => Date.parse(`${easternTime(ms).date}T00:00:00Z`);
+  return Math.round((midnight(to) - midnight(from)) / 86_400_000);
+}
+
+/** `Thu Dec 31 16:00 ET`. */
+export function valuationTime(ms: number): string {
+  const { date, weekday, clock } = easternTime(ms);
+  return `${weekday} ${dayName(date)} ${clock} ET`;
 }

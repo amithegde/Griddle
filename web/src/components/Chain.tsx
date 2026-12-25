@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 
 import type { Desk, StrikeRow } from "../desk";
-import { known, price, strike } from "../format";
+import { known, price, strike, symbolName } from "../format";
 
 const TITLES = ["CALL Δ", "IV", "BID", "ASK", "STRIKE", "BID", "ASK", "IV", "PUT Δ"];
 
@@ -25,12 +25,12 @@ export function Chain({ desk }: { desk: Desk }) {
       divider < 0 ? rows.length : divider,
       0,
       <div key="spot" ref={spotRow} className="chain-spot">
-        {desk.symbol} {price(spot)}
+        {symbolName(desk.symbol)} {price(spot)}
       </div>,
     );
   }
   return (
-    <div className={`chain ${desk.health ? "" : "offline"}`}>
+    <div className={`chain panel ${desk.health ? "" : "offline"}`}>
       <div className="chain-row chain-head">
         {TITLES.map((text, index) => (
           <span key={index} className="label">

@@ -21,6 +21,20 @@ pub struct AnalyzeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub range_percent: Option<f64>,
+    /// Also value a date by price table over the chart range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub table: Option<TableSize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct TableSize {
+    /// Odd, 5 to 41, so that the middle row is the current spot.
+    pub rows: u32,
+    /// The most dates to return, 2 to 16.
+    pub columns: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +45,7 @@ pub struct SpotRange {
     pub high: Price,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AnalyzeResponse {
@@ -55,6 +69,53 @@ pub struct AnalyzeResponse {
     /// Request limit minus package mid, signed with debit positive.
     #[serde(default)]
     pub limit_vs_mid: Option<Price>,
+    /// Risk-neutral probability, 0 to 1, of a profit at the front expiry.
+    #[serde(default)]
+    pub chance_of_profit: Option<f64>,
+    /// Position totals now, after the IV multiplier.
+    #[serde(default)]
+    pub greeks: Option<PositionGreeks>,
+    /// Half-width of the chart and table around spot, requested or fitted.
+    #[serde(default)]
+    pub range_percent: Option<f64>,
+    #[serde(default)]
+    pub table: Option<PayoffTable>,
+}
+
+/// Dollars for the whole position, modeled at the current spot and time.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PositionGreeks {
+    /// Per point of the underlying.
+    pub delta: f64,
+    /// Change in delta per point.
+    pub gamma: f64,
+    /// Per calendar day.
+    pub theta: f64,
+    /// Per volatility point.
+    pub vega: f64,
+    /// Per percentage point of the interest rate.
+    pub rho: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PayoffTable {
+    /// Valuation instants, ascending, from now to the front expiry.
+    pub dates: Vec<UnixMillis>,
+    /// Highest spot first.
+    pub rows: Vec<PayoffTableRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PayoffTableRow {
+    pub spot: Price,
+    /// One per date.
+    pub profit_loss_cents: Vec<Option<MoneyCents>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -8,7 +8,6 @@ import {
   flush,
   MemoryStorage,
   order,
-  position,
   ready,
   tokenStatus,
   workspace,
@@ -116,7 +115,7 @@ describe("review and submit", () => {
     setup.api.on("POST", routes.ORDER_SUBMIT, () => ({
       order: order({ submissionState: "unknown" }),
     }));
-    setup.api.on("GET", routes.OPEN_ORDERS, () => ({
+    setup.api.on("GET", routes.ORDER_HISTORY, () => ({
       orders: [order({ submissionState: "accepted" })],
     }));
     await setup.desk.submit();
@@ -124,7 +123,7 @@ describe("review and submit", () => {
     expect(setup.desk.ticket.kind).toBe("result");
     expect(marked(setup.storage)).toBe(true);
 
-    setup.desk.setTab("open");
+    await setup.desk.poll();
     await flush();
     expect(marked(setup.storage)).toBe(false);
     setup.desk.editAfterResult();
@@ -222,11 +221,12 @@ describe("review and submit", () => {
 });
 
 describe("cancel", () => {
-  async function working() {
-    const setup = await ready();
-    const open = order({ status: "working", submissionState: "accepted", cancelable: true });
-    setup.api.on("GET", routes.OPEN_ORDERS, () => ({ orders: [open] }));
-    setup.desk.setTab("open");
+  async function working(over = {}) {
+    const open = order({ status: "working", submissionState: "accepted", cancelable: true, ...over });
+    const setup = await reviewing();
+    setup.api.on("POST", routes.ORDER_SUBMIT, () => ({ order: open }));
+    setup.api.on("GET", routes.ORDER_HISTORY, () => ({ orders: [open] }));
+    await setup.desk.submit();
     await flush();
     return { setup, open };
   }
@@ -239,10 +239,27 @@ describe("cancel", () => {
     setup.desk.confirm();
     expect(cancels(setup)).toEqual([]);
 
-    setup.desk.openOrders = [{ ...open, cancelable: false }];
+    const { setup: refused } = await working({ cancelable: false });
+    refused.desk.ask({ kind: "cancel", orderId: open.orderId });
+    refused.desk.confirm();
+    expect(cancels(refused)).toEqual([]);
+  });
+
+  it("shows the canceled order and follows its status", async () => {
+    const { setup, open } = await working();
+    const canceling = { ...open, status: "pendingCancel", cancelable: false };
+    setup.api.on("POST", routes.CANCEL_ORDER, () => ({
+      cancellationState: "pending",
+      order: canceling,
+    }));
+    setup.api.on("GET", routes.ORDER_HISTORY, () => ({
+      orders: [{ ...canceling, status: "canceled" }],
+    }));
     setup.desk.ask({ kind: "cancel", orderId: open.orderId });
     setup.desk.confirm();
-    expect(cancels(setup)).toEqual([]);
+    await flush();
+    expect(cancels(setup)).toEqual([{ orderId: open.orderId }]);
+    expect(setup.desk.ticket).toMatchObject({ kind: "result", order: { status: "canceled" } });
   });
 
   it("reports an unknown outcome without retrying, and allows the user to", async () => {
@@ -256,6 +273,31 @@ describe("cancel", () => {
     expect(setup.desk.canCancel(open)).toBe(true);
   });
 
+  it("asks before leaving an order that is still open", async () => {
+    const { setup, open } = await working();
+    setup.desk.editAfterResult();
+    expect(setup.desk.ticket.kind).toBe("result");
+    expect(setup.desk.confirmation).toEqual({ kind: "leaveOrder", orderId: open.orderId });
+    setup.desk.dismissConfirmation();
+    expect(setup.desk.ticket.kind).toBe("result");
+    setup.desk.editAfterResult();
+    setup.desk.confirm();
+    expect(setup.desk.ticket.kind).toBe("editing");
+    expect(submits(setup)).toHaveLength(1);
+  });
+
+  it("withdraws that question once the order is no longer open", async () => {
+    const { setup, open } = await working();
+    setup.desk.editAfterResult();
+    setup.api.on("GET", routes.ORDER_HISTORY, () => ({
+      orders: [{ ...open, status: "filled", cancelable: false }],
+    }));
+    await setup.desk.poll();
+    await flush();
+    expect(setup.desk.confirmation).toBeNull();
+    expect(setup.desk.ticket).toMatchObject({ kind: "result", order: { status: "filled" } });
+  });
+
   it("shows why the host refused", async () => {
     const { setup, open } = await working();
     setup.api.on("POST", routes.CANCEL_ORDER, refusal(404, "notFound"));
@@ -267,26 +309,16 @@ describe("cancel", () => {
 });
 
 describe("token changes", () => {
-  it("discards account data and closing legs read with the earlier token", async () => {
+  it("discards market data read with the earlier token", async () => {
     const setup = await ready();
-    setup.desk.requestLoad("SPX", [position(1)], true);
-    setup.desk.confirm();
-    await flush();
-    expect(setup.desk.legs[0]?.order.instruction).toBe("sellToClose");
-    setup.desk.positions = [position(1)];
-
     setup.desk.applyToken(tokenStatus({ connectionId: "second" }));
-    expect(setup.desk.positions).toBeNull();
-    expect(setup.desk.legs).toEqual([]);
     expect(setup.desk.chain).toEqual([]);
     expect(setup.desk.underlying).toBeNull();
   });
 
   it("closes a question asked about the earlier account", async () => {
     const setup = await ready();
-    setup.desk.requestLoad("SPX", [position(1)], true);
-    expect(setup.desk.confirmation?.kind).toBe("load");
-
+    setup.desk.ask({ kind: "cancel", orderId: "order-1" });
     setup.desk.applyToken(tokenStatus({ connectionId: "second" }));
     expect(setup.desk.confirmation).toBeNull();
   });
@@ -335,6 +367,29 @@ describe("builder", () => {
     expect(setup.desk.ticket.kind).toBe("review");
   });
 
+  it("shows an index by one name but asks the host with its own symbols", async () => {
+    const setup = workspace();
+    const { api, desk } = setup;
+    const listed = { key: { date: "2026-07-08", root: "SPXW", settlement: "pm" }, settlementAt: null, daysToExpiration: 7 };
+    api.on("GET", routes.EXPIRATIONS, () => ({ symbol: "$SPX", expirations: [listed] }));
+    await desk.poll();
+    await flush();
+    desk.addLeg(contract(6000, "call"), "buyToOpen");
+    desk.setSymbolInput("spxw");
+    desk.loadSymbol();
+    expect(desk.confirmation).toBeNull();
+    expect(desk.symbolInput).toBe("SPX");
+    desk.setSymbolInput("AAPL");
+    desk.loadSymbol();
+    desk.dismissConfirmation();
+    expect(desk.symbolInput).toBe("SPX");
+    expect(desk.legs).toHaveLength(1);
+    expect(api.sent("GET", routes.OPTION_CHAIN).at(-1)).toMatchObject({
+      symbol: "$SPX",
+      root: "SPXW",
+    });
+  });
+
   it("keeps at most four legs and confirms before a symbol switch drops them", async () => {
     const setup = await ready();
     for (const strike of [5995, 6000, 6005]) {
@@ -342,7 +397,7 @@ describe("builder", () => {
     }
     setup.desk.addLeg(contract(6005, "call"), "buyToOpen");
     expect(setup.desk.legs).toHaveLength(4);
-    expect(setup.desk.notice).toBe("The ticket already has four legs.");
+    expect(setup.desk.notice).toBe("The ticket holds up to four legs.");
 
     setup.desk.setSymbolInput("AAPL");
     setup.desk.loadSymbol();

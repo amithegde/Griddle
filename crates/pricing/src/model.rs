@@ -15,7 +15,7 @@ pub enum Side {
 }
 
 impl Side {
-    fn sign(self) -> f64 {
+    pub(crate) fn sign(self) -> f64 {
         match self {
             Self::Call => 1.0,
             Self::Put => -1.0,
@@ -123,19 +123,28 @@ pub(crate) fn raw_price(valuation: Valuation, volatility: f64) -> Option<f64> {
     let value = if deviation == 0.0 {
         sign * (discounted_spot - discounted_strike)
     } else {
-        let difference = spot - strike;
-        let log_moneyness = if difference.abs() < strike / 2.0 {
-            (difference / strike).ln_1p()
-        } else {
-            spot.ln() - strike.ln()
-        };
         let drift = dividend_exponent - risk_exponent;
-        let center = (log_moneyness + drift) / deviation;
-        let d1 = center + deviation / 2.0;
-        let d2 = center - deviation / 2.0;
+        let (d1, d2) = d_values(spot, strike, drift, deviation);
         sign * (discounted_spot * normal_cdf(sign * d1) - discounted_strike * normal_cdf(sign * d2))
     };
     value.is_finite().then_some(value.max(0.0))
+}
+
+/// Black–Scholes d1 and d2 for positive spot, strike and deviation. The drift
+/// is (r - q) t.
+pub(crate) fn d_values(spot: f64, strike: f64, drift: f64, deviation: f64) -> (f64, f64) {
+    let difference = spot - strike;
+    let log_moneyness = if difference.abs() < strike / 2.0 {
+        (difference / strike).ln_1p()
+    } else {
+        spot.ln() - strike.ln()
+    };
+    let center = (log_moneyness + drift) / deviation;
+    (center + deviation / 2.0, center - deviation / 2.0)
+}
+
+pub(crate) fn normal_pdf(x: f64) -> f64 {
+    (-0.5 * x * x).exp() / std::f64::consts::TAU.sqrt()
 }
 
 /// Inverts an unrounded model price against a positive mark in points.
@@ -169,12 +178,66 @@ pub fn implied_volatility(valuation: Valuation, mark: f64) -> Option<f64> {
 }
 
 const MIN_PARITY_YEARS: f64 = 1.0 / DAYS_PER_YEAR;
-const MIN_PARITY_RATE: f64 = -0.10;
-const MAX_PARITY_RATE: f64 = 0.25;
+const MIN_PARITY_RATE: f64 = -0.05;
+const MAX_PARITY_RATE: f64 = 0.10;
+/// How many pairs nearest spot a chain's parity is read from.
+const NEAREST_PAIRS: usize = 5;
+/// The farthest a parity forward may be from spot, as a fraction of it.
+const MAX_BASIS: f64 = 0.25;
 
 /// Infers annualized carry from a front-expiry midpoint pair with at least one
-/// calendar day remaining and an implied rate between -10% and 25%, inclusive.
+/// calendar day remaining and an implied rate between -5% and 10%, inclusive.
 pub fn carry_rate(spot: f64, years: f64, pair: ParityPair) -> Option<f64> {
+    parity_rate(spot, years, pair).filter(plausible)
+}
+
+/// The median rate of the pairs nearest spot, under [`carry_rate`]'s limits. A
+/// farther pair never stands in for near ones that disagree with them.
+pub fn chain_carry(spot: f64, years: f64, pairs: &[ParityPair]) -> Option<f64> {
+    median_near(spot, pairs, |pair| parity_rate(spot, years, pair)).filter(plausible)
+}
+
+/// `base` with the dividend yield that puts the forward where the pairs nearest
+/// spot do, at any horizon. `base` itself when they give no plausible forward.
+pub fn forward_rates(spot: f64, years: f64, base: Rates, pairs: &[ParityPair]) -> Rates {
+    let growth = (base.risk_free * years).exp();
+    median_near(spot, pairs, |pair| {
+        Some(pair.strike + (pair.call_mid - pair.put_mid) * growth)
+    })
+    .filter(|forward| (forward / spot - 1.0).abs() <= MAX_BASIS)
+    .map(|forward| Rates {
+        dividend: base.risk_free - (forward / spot).ln() / years,
+        ..base
+    })
+    .filter(|rates| rates.is_finite())
+    .unwrap_or(base)
+}
+
+fn plausible(rate: &f64) -> bool {
+    (MIN_PARITY_RATE..=MAX_PARITY_RATE).contains(rate)
+}
+
+fn median_near(
+    spot: f64,
+    pairs: &[ParityPair],
+    read: impl Fn(ParityPair) -> Option<f64>,
+) -> Option<f64> {
+    let mut pairs = pairs.to_vec();
+    pairs.sort_by(|left, right| {
+        (left.strike - spot)
+            .abs()
+            .total_cmp(&(right.strike - spot).abs())
+    });
+    let mut values: Vec<_> = pairs
+        .into_iter()
+        .take(NEAREST_PAIRS)
+        .filter_map(read)
+        .collect();
+    values.sort_by(f64::total_cmp);
+    values.get(values.len() / 2).copied()
+}
+
+fn parity_rate(spot: f64, years: f64, pair: ParityPair) -> Option<f64> {
     if ![spot, years, pair.strike, pair.call_mid, pair.put_mid]
         .into_iter()
         .all(f64::is_finite)
@@ -186,20 +249,11 @@ pub fn carry_rate(spot: f64, years: f64, pair: ParityPair) -> Option<f64> {
     {
         return None;
     }
-    let forward = pair.strike + (pair.call_mid - pair.put_mid);
-    if !forward.is_finite() || forward <= 0.0 {
+    let discounted_strike = spot - (pair.call_mid - pair.put_mid);
+    if !discounted_strike.is_finite() || discounted_strike <= 0.0 {
         return None;
     }
-    let change = forward - spot;
-    let log_ratio = if change.abs() < spot / 2.0 {
-        (change / spot).ln_1p()
-    } else {
-        forward.ln() - spot.ln()
-    };
-    let rate = log_ratio / years;
-    (MIN_PARITY_RATE..=MAX_PARITY_RATE)
-        .contains(&rate)
-        .then_some(rate)
+    Some((pair.strike / discounted_strike).ln() / years)
 }
 
 /// Selects a shared rate. Supply only pairs at the front settlement instant,

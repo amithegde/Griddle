@@ -1,6 +1,9 @@
 use crate::model::{DAYS_PER_YEAR, points};
 use crate::{OptionLeg, Valuation, Volatility, quantize};
 
+/// Settlements this close together count as one expiry for volatility.
+pub const HALF_DAY_MS: u64 = 43_200_000;
+
 /// Chooses the nearest-to-spot IV among live legs within half a day of the
 /// earliest usable settlement. Equal distances preserve input leg order.
 pub fn atm_volatility(
@@ -8,7 +11,6 @@ pub fn atm_volatility(
     as_of_ms: i64,
     legs: &[(OptionLeg, Option<Volatility>)],
 ) -> Option<f64> {
-    const HALF_DAY_MS: u64 = 43_200_000;
     let usable = || {
         legs.iter().filter_map(|(leg, iv)| {
             let iv = (*iv)?.value;
@@ -51,21 +53,17 @@ pub fn mixed_expiry_grid(
     Some(sample(lower, upper, 600, strikes, 0))
 }
 
-/// Returns sorted, unique chart spot ticks. Inject strikes, breakevens and
-/// transition spots through `extras`. Spot itself is always included.
-pub fn chart_grid(spot: i64, half_width: f64, extras: &[i64]) -> Option<Vec<i64>> {
-    if spot <= 0 || !(0.02..=0.8).contains(&half_width) {
+/// Returns sorted, unique spot ticks over the chart's range. Inject strikes,
+/// breakevens, spot and transition spots through `extras`.
+pub fn chart_grid(lower: i64, upper: i64, extras: &[i64]) -> Option<Vec<i64>> {
+    if lower < 0 || upper < lower {
         return None;
     }
-    let lower = quantize(points(spot) * (1.0 - half_width))?;
-    let upper = quantize(points(spot) * (1.0 + half_width))?;
-    let mut injections = vec![spot];
-    injections.extend(
-        extras
-            .iter()
-            .copied()
-            .filter(|&x| (lower..=upper).contains(&x)),
-    );
+    let injections: Vec<_> = extras
+        .iter()
+        .copied()
+        .filter(|x| (lower..=upper).contains(x))
+        .collect();
     Some(sample(
         lower,
         upper,

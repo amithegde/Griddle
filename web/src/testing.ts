@@ -8,7 +8,6 @@ import {
   type OrderPreviewRequest,
   type OrderPreviewResponse,
   type OrderSummary,
-  type Position,
   type Quote,
   type TokenStatus,
 } from "./api.gen";
@@ -107,6 +106,11 @@ export const quote = (symbol: string, over: Partial<Quote> = {}): Quote => ({
   impliedVolatility: null,
   delta: null,
   theta: null,
+  gamma: null,
+  vega: null,
+  rho: null,
+  volume: null,
+  openInterest: null,
   quoteAt: NOW,
   feed: "live",
   ...over,
@@ -144,7 +148,7 @@ export const analysis: AnalyzeResponse = {
   frontExpiryAt: null,
   netDebitCents: 105_000,
   maxProfit: { kind: "unbounded" },
-  maxLoss: { kind: "finite", cents: -105_000 },
+  maxLoss: { kind: "finite", cents: 105_000 },
   breakevens: [],
   curves: [],
   strategyType: "single",
@@ -152,6 +156,10 @@ export const analysis: AnalyzeResponse = {
   averageIvBps: null,
   market: { natural: mid, mid, passive: mid, bid: mid, ask: mid },
   limitVsMid: null,
+  chanceOfProfit: null,
+  greeks: null,
+  rangePercent: null,
+  table: null,
 };
 
 export const order = (over: Partial<OrderSummary> = {}): OrderSummary => ({
@@ -177,21 +185,6 @@ export const order = (over: Partial<OrderSummary> = {}): OrderSummary => ({
   fills: [],
   cancelable: false,
   ...over,
-});
-
-export const position = (quantity: number): Position => ({
-  positionId: "position-1",
-  underlyingSymbol: "SPX",
-  contract: contract(6000, "call"),
-  quantity,
-  averagePrice: null,
-  mark: null,
-  profitLossCents: null,
-  profitLossPercent: null,
-  delta: null,
-  theta: null,
-  openingLeg: { symbol: contract(6000, "call").symbol, quantity, instruction: "buyToOpen" },
-  closingLeg: { symbol: contract(6000, "call").symbol, quantity, instruction: "sellToClose" },
 });
 
 /** Lets every queued reply and the requests that follow it finish. */
@@ -221,8 +214,7 @@ export function workspace(storage = new MemoryStorage()) {
     quotes: symbols.split(",").map((symbol) => quote(symbol, { feed: state.feed })),
     unavailableSymbols: [],
   }));
-  api.on("GET", routes.POSITIONS, () => ({ positions: [] }));
-  api.on("GET", routes.OPEN_ORDERS, () => ({ orders: [] }));
+  api.on("GET", routes.ORDER_HISTORY, () => ({ orders: [] }));
   api.on("POST", routes.ANALYZE, () => analysis);
   api.on<OrderPreviewRequest>("POST", routes.ORDER_PREVIEW, ({ ticket }) => {
     const preview: OrderPreviewResponse = {

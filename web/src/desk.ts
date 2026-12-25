@@ -13,7 +13,6 @@ import {
   type FeedStatus,
   type HealthResponse,
   type Instruction,
-  type OpenOrdersResponse,
   type OptionChainResponse,
   type OptionContract,
   type OrderHistoryResponse,
@@ -23,40 +22,55 @@ import {
   type OrderSummary,
   type OrderTicket,
   type PackageMarket,
-  type Position,
-  type PositionsResponse,
   type PriceEffect,
   type Quote,
   type QuotesResponse,
   type SetTokenRequest,
   type SignInRequest,
   type SignInResponse,
-  type StrategyGroup,
-  type StrategyGroupsResponse,
   type SubmitOrderResponse,
+  type TableSize,
   type TimeInForce,
   type TokenStatus,
 } from "./api.gen";
-import { limitPrice, marketDate, parsePrice, parseQuantity, title } from "./format";
+import { contractName, limitPrice, marketDate, parsePrice, parseQuantity, symbolName, title } from "./format";
+import type { Measure } from "./measure";
+import type { Pick } from "./strategies";
 
 const POLL_MS = 3_000;
 const ANALYSIS_DEBOUNCE_MS = 100;
 /** Marks a submission whose outcome this browser has not seen. */
 const SENDING_PREFIX = "griddle.sending.";
-const UNKNOWN_CANCEL = "Cancel status unknown. Check Open orders and Order history.";
+const UNKNOWN_CANCEL = "Cancel status unknown. Check your orders at Schwab.";
 
 export interface Leg {
+  /** Stays with the leg through every change to it. */
+  id: number;
   contract: OptionContract;
   order: OrderLeg;
+  /** Left out of the analysis and the order, but kept in the builder. */
+  excluded?: boolean;
 }
+
+export type View = "builder" | "chain";
+export type PayoffMode = "graph" | "table";
+
+/** The last analysis received, kept on screen while the next one loads. */
+export interface Shown {
+  analysis: AnalyzeResponse;
+  pending: boolean;
+}
+
+const MAX_LEGS = 4;
+const DUPLICATE = "Another leg already has that contract and side.";
+
+export const keyId = (key: ExpirationKey): string => `${key.date} ${key.root} ${key.settlement}`;
 
 export interface StrikeRow {
   strike: number;
   call?: OptionChainResponse["contracts"][number];
   put?: OptionChainResponse["contracts"][number];
 }
-
-export type Tab = "positions" | "groups" | "open" | "history";
 
 export type TicketState =
   | { kind: "editing" }
@@ -75,12 +89,9 @@ export type TicketState =
 export type Confirmation =
   | { kind: "symbol"; symbol: string }
   | { kind: "cancel"; orderId: string }
-  | { kind: "group"; positionIds: string[] }
-  | { kind: "rename"; groupId: string }
-  | { kind: "ungroup"; groupId: string }
   | { kind: "legQuantity"; index: number }
   | { kind: "reconciled" }
-  | { kind: "load"; symbol: string; positions: Position[]; close: boolean };
+  | { kind: "leaveOrder"; orderId: string };
 
 export interface Scenario {
   date: number | null;
@@ -132,21 +143,37 @@ export class Desk {
   /** The ET date `expirations` was read on. */
   private expirationsDate = "";
   activeExpiry: ExpirationKey | null = null;
-  chain: StrikeRow[] = [];
-  /** Changes when the chain and ruler should start over. */
+  /** Strike rows of every expiry loaded for this symbol, token and ET date. */
+  private readonly chains = new Map<string, StrikeRow[]>();
+  private chainEpoch = 0;
+  private legChainBusy = false;
+  private wantedChains: ExpirationKey[] = [];
+  private readonly chainErrors = new Map<string, string>();
+  /** Changes when the chain view should start over. */
   marketView = 0;
   marketError: string | null = null;
   underlying: Quote | null = null;
   quotes: Quote[] = [];
-  view: "chain" | "ruler" = "chain";
+  view: View = "builder";
+  payoffMode: PayoffMode = "graph";
+  measure: Measure = "pl";
+  private tableSize: TableSize | null = null;
 
   legs: Leg[] = [];
+  private nextLegId = 1;
+  /** The next expiry click moves the selected leg. */
+  pickingExpiry = false;
   selectedLeg: number | null = null;
   /** The last sign-in started here. Its page's address is only held in memory. */
   private started: SignInResponse | null = null;
-  private moveLeg: { index: number; contract: OptionContract } | null = null;
+  /** Leg ids waiting for the chain of their new expiry. Ids are never reused. */
+  private readonly moves = new Map<number, ExpirationKey>();
 
   analysis: AnalyzeResponse | null = null;
+  /** Only for display: `analysis` alone may inform the ticket. */
+  private kept: AnalyzeResponse | null = null;
+  /** Changes when `kept` no longer describes anything on screen. */
+  private displayEpoch = 0;
   analysisError: string | null = null;
   scenario: Scenario = { date: null, range: null, iv: null };
   packageMarket: PackageMarket | null = null;
@@ -159,25 +186,14 @@ export class Desk {
   ticket: TicketState = { kind: "editing" };
   ticketNote: string | null = null;
 
-  tab: Tab = "positions";
-  panelCollapsed = false;
-  positions: Position[] | null = null;
-  groups: StrategyGroup[] | null = null;
-  openOrders: OrderSummary[] | null = null;
-  history: OrderSummary[] | null = null;
-  tableError: string | null = null;
-  sort: { column: number; ascending: boolean } | null = null;
-  selectedPositions = new Set<string>();
-  expanded = new Set<string>();
-
   confirmation: Confirmation | null = null;
-  accountMutation = false;
+  private canceling = false;
   notice: string | null = null;
 
   private healthBusy = false;
   private marketBusy = false;
   private quoteBusy = false;
-  private tableBusy = false;
+  private resultBusy = false;
   analysisBusy = false;
   private lastPoll: number | null = null;
   private analysisDue: number | null = null;
@@ -248,9 +264,10 @@ export class Desk {
         if (token) this.applyToken(token);
       }
       void this.pollMarket();
+      void this.pollLegChains();
       void this.pollQuotes();
-      void this.pollPortfolio();
-      if (this.legs.length > 0 && !this.analysisBusy) {
+      void this.pollResult();
+      if (this.includedLegs.length > 0 && !this.analysisBusy) {
         this.analysisDue ??= this.clock.monotonic();
       }
     } catch (error) {
@@ -276,18 +293,10 @@ export class Desk {
       this.confirmation = null;
       this.invalidateReview("The Schwab token changed.");
       this.accountGeneration += 1;
-      this.positions = this.groups = this.openOrders = this.history = null;
-      this.selectedPositions.clear();
-      this.expanded.clear();
-      this.tableError = null;
       this.expirations = null;
       this.activeExpiry = null;
       this.resetMarket();
-      // Closing legs were read from the earlier account's positions.
-      if (this.legs.some((leg) => leg.order.instruction.endsWith("ToClose"))) {
-        this.legs = [];
-        this.selectedLeg = null;
-      }
+      this.clearShown();
       this.legsChanged("The Schwab token changed.");
     }
     this.changed();
@@ -352,14 +361,30 @@ export class Desk {
   private resetMarket(): void {
     this.underlying = null;
     this.quotes = [];
+    this.forgetChains();
     this.resetChain();
   }
 
-  /** Starts the chain and ruler over; spot and leg quotes still apply. */
+  private forgetChains(): void {
+    this.chains.clear();
+    this.chainErrors.clear();
+    this.chainEpoch += 1;
+  }
+
+  /** Keeps the strikes listed, but not quotes that may be old. */
+  private forgetChainQuotes(key: ExpirationKey): void {
+    const rows = this.chains.get(keyId(key));
+    if (!rows) return;
+    const bare = (entry: StrikeRow["call"]) => entry && { ...entry, quote: null };
+    this.chains.set(
+      keyId(key),
+      rows.map((row) => ({ ...row, call: bare(row.call), put: bare(row.put) })),
+    );
+  }
+
+  /** Starts the chain view over; spot, leg quotes and loaded chains still apply. */
   private resetChain(): void {
-    this.chain = [];
     this.marketError = null;
-    this.moveLeg = null;
     this.marketGeneration += 1;
     this.marketView += 1;
   }
@@ -380,6 +405,8 @@ export class Desk {
         const data = await this.api.get<ExpirationsResponse>(routes.EXPIRATIONS, { symbol });
         if (generation === this.marketGeneration) {
           const rolled = this.expirations !== null;
+          // Day counts and listed contracts change with the ET date.
+          if (rolled) this.forgetChains();
           this.expirations = [...data.expirations].sort((a, b) => compareKeys(a.key, b.key));
           this.expirationsDate = date;
           const listed = this.expirations.some((item) => sameKey(item.key, this.activeExpiry));
@@ -400,11 +427,14 @@ export class Desk {
         });
         if (generation === this.marketGeneration) {
           this.marketError = null;
-          this.applyChain(data);
+          this.applyChain(expiration, data);
         }
       }
     } catch (error) {
-      if (generation === this.marketGeneration) this.marketError = message(error);
+      if (generation === this.marketGeneration) {
+        this.marketError = message(error);
+        if (expiration) this.forgetChainQuotes(expiration);
+      }
     } finally {
       this.marketBusy = false;
       this.changed();
@@ -415,22 +445,7 @@ export class Desk {
     }
   }
 
-  private applyChain(data: OptionChainResponse): void {
-    const move = this.moveLeg;
-    this.moveLeg = null;
-    const leg = move && this.legs[move.index];
-    if (move && leg && leg.contract === move.contract && this.ticket.kind !== "sending") {
-      const target = data.contracts.find(
-        ({ contract }) =>
-          contract.strike === move.contract.strike && contract.right === move.contract.right,
-      );
-      if (target) {
-        this.replaceContract(move.index, target.contract);
-        this.legsChanged("The leg expiration changed.");
-      } else {
-        this.notice = "That strike is unavailable for the selected expiration.";
-      }
-    }
+  private applyChain(key: ExpirationKey, data: OptionChainResponse): void {
     const rows = new Map<number, StrikeRow>();
     for (const entry of data.contracts) {
       const { strike, right } = entry.contract;
@@ -438,8 +453,73 @@ export class Desk {
       row[right] = entry;
       rows.set(strike, row);
     }
-    this.chain = [...rows.values()].sort((a, b) => a.strike - b.strike);
+    this.chainErrors.delete(keyId(key));
+    this.chains.set(
+      keyId(key),
+      [...rows.values()].sort((a, b) => a.strike - b.strike),
+    );
     this.underlying ??= data.underlyingQuote;
+    for (const [id, target] of this.moves) {
+      if (sameKey(target, key)) this.applyMove(id, target);
+    }
+  }
+
+  /** The next expiry that a leg or the strategy dialog needs. The active one is polled apart. */
+  private missingChain(tried: Set<string>): ExpirationKey | undefined {
+    if (!this.health || !this.expirations) return undefined;
+    const keys = this.legs.flatMap((leg) => {
+      const target = this.moves.get(leg.id);
+      return [leg.contract.expiration.key, ...(target ? [target] : [])];
+    });
+    return [...keys, ...this.wantedChains].find((key) => {
+      const id = keyId(key);
+      return !sameKey(key, this.activeExpiry) && !this.chains.has(id) && !tried.has(id);
+    });
+  }
+
+  private async pollLegChains(): Promise<void> {
+    if (this.legChainBusy) return;
+    this.legChainBusy = true;
+    // One that fails waits for the next poll; the active chain is unaffected.
+    const tried = new Set<string>();
+    for (let key = this.missingChain(tried); key; key = this.missingChain(tried)) {
+      const epoch = this.chainEpoch;
+      tried.add(keyId(key));
+      let data: OptionChainResponse | null = null;
+      let failure = "";
+      try {
+        data = await this.api.get<OptionChainResponse>(routes.OPTION_CHAIN, {
+          symbol: this.symbol,
+          ...key,
+        });
+      } catch (error) {
+        failure = message(error);
+      }
+      if (epoch !== this.chainEpoch) {
+        tried.clear();
+        continue;
+      }
+      if (data) this.applyChain(key, data);
+      else this.chainErrors.set(keyId(key), failure);
+      this.changed();
+    }
+    this.legChainBusy = false;
+  }
+
+  /** Keeps these expiries' strikes loaded besides the legs' and the active one's. */
+  wantChains(keys: ExpirationKey[]): void {
+    this.wantedChains = keys;
+    void this.pollLegChains();
+  }
+
+  hasChain(key: ExpirationKey): boolean {
+    return this.chains.has(keyId(key));
+  }
+
+  /** Why an expiry's strikes last failed to load, while they are missing. */
+  chainError(key: ExpirationKey): string | null {
+    if (sameKey(key, this.activeExpiry)) return this.marketError;
+    return this.chainErrors.get(keyId(key)) ?? null;
   }
 
   private async pollQuotes(): Promise<void> {
@@ -470,48 +550,24 @@ export class Desk {
     if (again) await this.pollQuotes();
   }
 
-  private async pollPortfolio(): Promise<void> {
-    if (!this.health || this.tableBusy) return;
-    this.tableBusy = true;
-    const tab = this.tab;
+  /** Follows the sent order while the ticket shows it. */
+  private async pollResult(): Promise<void> {
+    if (!this.health || this.resultBusy || this.ticket.kind !== "result") return;
+    this.resultBusy = true;
     const generation = this.accountGeneration;
-    const current = () => generation === this.accountGeneration;
     try {
-      if (tab === "positions") {
-        const data = await this.api.get<PositionsResponse>(routes.POSITIONS);
-        if (current()) {
-          this.positions = data.positions;
-          const ids = new Set(data.positions.map((position) => position.positionId));
-          this.selectedPositions = new Set([...this.selectedPositions].filter((id) => ids.has(id)));
-        }
-      } else if (tab === "groups") {
-        const data = await this.api.get<StrategyGroupsResponse>(routes.STRATEGY_GROUPS);
-        if (current()) this.groups = data.groups;
-      } else if (tab === "open") {
-        const data = await this.api.get<OpenOrdersResponse>(routes.OPEN_ORDERS);
-        if (current()) {
-          this.openOrders = data.orders;
-          this.updateResult(data.orders);
-        }
-      } else {
-        const data = await this.api.get<OrderHistoryResponse>(routes.ORDER_HISTORY, { limit: 100 });
-        if (current()) {
-          this.history = data.orders;
-          this.updateResult(data.orders);
-        }
-      }
-      if (this.tab === tab && current()) this.tableError = null;
-    } catch (error) {
-      if (this.tab === tab && current()) this.tableError = message(error);
-    } finally {
-      this.tableBusy = false;
-      this.changed();
+      const data = await this.api.get<OrderHistoryResponse>(routes.ORDER_HISTORY, { limit: 100 });
+      if (generation === this.accountGeneration) this.updateResult(data.orders);
+    } catch {
+      // The status shown is the last one known; the next poll tries again.
     }
-    if (this.tab !== tab || !current()) await this.pollPortfolio();
+    this.resultBusy = false;
+    this.changed();
   }
 
-  get tableLoading(): boolean {
-    return this.tableBusy;
+  /** An analysis is running or due. */
+  get analysisWaiting(): boolean {
+    return this.analysisBusy || this.analysisDue !== null;
   }
 
   get marketLoading(): boolean {
@@ -522,7 +578,10 @@ export class Desk {
     if (this.ticket.kind !== "result") return;
     const { order, idempotencyKey } = this.ticket;
     const next = orders.find((candidate) => candidate.orderId === order.orderId);
-    if (next) this.showResult(next, idempotencyKey);
+    if (!next) return;
+    this.showResult(next, idempotencyKey);
+    // The question says the order is open.
+    if (this.confirmation?.kind === "leaveOrder" && !isOpen(next)) this.confirmation = null;
   }
 
   // Market selection
@@ -538,6 +597,27 @@ export class Desk {
 
   get tradingFeed(): boolean {
     return this.feed === "live" || this.feed === "delayed";
+  }
+
+  /** The active expiry's strike rows. */
+  get chain(): StrikeRow[] {
+    return this.chainFor(this.activeExpiry);
+  }
+
+  chainFor(key: ExpirationKey | null): StrikeRow[] {
+    return (key && this.chains.get(keyId(key))) || [];
+  }
+
+  get includedLegs(): Leg[] {
+    return this.legs.filter((leg) => !leg.excluded);
+  }
+
+  get shown(): Shown | null {
+    return this.kept && { analysis: this.kept, pending: this.analysis === null };
+  }
+
+  legIndex(id: number): number {
+    return this.legs.findIndex((leg) => leg.id === id);
   }
 
   get builderLocked(): boolean {
@@ -567,8 +647,11 @@ export class Desk {
     if (this.builderLocked) return;
     const symbol = this.symbolInput.trim();
     if (!symbol) return;
-    const same = (other: string) => other.toUpperCase() === symbol.toUpperCase();
+    // An index is one symbol, however it is typed.
+    const same = (other: string) => symbolName(other) === symbolName(symbol);
     if (same(this.symbol) || same(this.enteredSymbol)) {
+      this.symbolInput = symbolName(symbol);
+      this.changed();
       void this.poll();
     } else if (this.legs.length === 0) {
       this.changeSymbol(symbol);
@@ -579,12 +662,15 @@ export class Desk {
   }
 
   private changeSymbol(symbol: string): void {
-    this.enteredSymbol = this.symbol = this.symbolInput = symbol;
+    this.enteredSymbol = this.symbol = symbol;
+    this.symbolInput = symbolName(symbol);
     this.expirations = null;
     this.activeExpiry = null;
     this.resetMarket();
+    this.clearShown();
     this.legs = [];
     this.selectedLeg = null;
+    this.pickingExpiry = false;
     this.scenario = { date: null, range: null, iv: null };
     this.manualEffect = null;
     this.limitText = "";
@@ -593,18 +679,66 @@ export class Desk {
     void this.pollQuotes();
   }
 
+  /** Moves the selected leg there, and makes it the expiry for new legs. */
   selectExpiry(key: ExpirationKey): void {
-    if (this.builderLocked || sameKey(this.activeExpiry, key)) return;
     const index = this.selectedLeg;
     const leg = index === null ? undefined : this.legs[index];
-    this.activeExpiry = key;
-    this.resetChain();
-    if (index !== null && leg && !sameKey(leg.contract.expiration.key, key)) {
-      this.moveLeg = { index, contract: leg.contract };
+    const moving = leg && !sameKey(leg.contract.expiration.key, key) ? leg : null;
+    // A second choice for the leg replaces the first.
+    if (leg && !this.builderLocked) this.moves.delete(leg.id);
+    const picked = this.pickingExpiry;
+    this.pickingExpiry = false;
+    if (this.builderLocked || (!moving && sameKey(this.activeExpiry, key))) {
+      if (picked) this.changed();
+      return;
+    }
+    if (!sameKey(this.activeExpiry, key)) {
+      this.activeExpiry = key;
+      this.resetChain();
+      this.forgetChainQuotes(key);
+    }
+    if (moving) {
+      if (this.chains.has(keyId(key))) this.applyMove(moving.id, key);
+      else this.moves.set(moving.id, key);
     }
     this.checkReview();
     this.changed();
     void this.pollMarket();
+  }
+
+  /** A leg is waiting for the chain of its new expiry. */
+  private get moving(): boolean {
+    return this.legs.some((leg) => this.moves.has(leg.id));
+  }
+
+  /** Keeps the strike and type the leg has now, which may have changed meanwhile. */
+  private applyMove(id: number, key: ExpirationKey): void {
+    this.moves.delete(id);
+    const index = this.legIndex(id);
+    const leg = this.legs[index];
+    if (!leg || this.ticket.kind === "sending") return;
+    const { strike, right } = leg.contract;
+    const row = this.chainFor(key).find((each) => each.strike === strike);
+    const target = row?.[right]?.contract;
+    if (!target) {
+      this.notice = "That strike is unavailable for the selected expiration.";
+    } else if (this.changeContract(index, target, "The leg expiration changed.")) {
+      void this.pollQuotes();
+    }
+  }
+
+  /** Asks for the next expiry click to move this leg. */
+  startExpiryPick(index: number): void {
+    if (this.builderLocked || !this.legs[index]) return;
+    this.selectedLeg = index;
+    this.pickingExpiry = true;
+    this.changed();
+  }
+
+  cancelExpiryPick(): void {
+    this.pickingExpiry = false;
+    this.selectedLeg = null;
+    this.changed();
   }
 
   stepExpiry(by: -1 | 1): void {
@@ -614,38 +748,106 @@ export class Desk {
     if (next) this.selectExpiry(next.key);
   }
 
-  setView(view: "chain" | "ruler"): void {
+  setView(view: View): void {
     this.view = view;
+    this.pickingExpiry = false;
+    this.refreshAnalysis();
     this.changed();
+  }
+
+  setPayoffMode(mode: PayoffMode): void {
+    this.payoffMode = mode;
+    this.refreshAnalysis();
+    this.changed();
+  }
+
+  setMeasure(measure: Measure): void {
+    this.measure = measure;
+    this.changed();
+  }
+
+  /** The size the payoff table has room for. */
+  setTableSize(size: TableSize): void {
+    if (this.tableSize?.rows === size.rows && this.tableSize.columns === size.columns) return;
+    this.tableSize = size;
+    if (this.payoffMode === "table") this.refreshAnalysis();
   }
 
   // Legs
 
+  /** `legs` with one more, which joins a leg of the same contract and side. */
+  private withLeg(legs: Leg[], { contract, instruction, quantity }: Pick): Leg[] {
+    const { symbol } = contract;
+    const existing = legs.findIndex(
+      (leg) => leg.order.symbol === symbol && leg.order.instruction === instruction,
+    );
+    if (existing < 0) {
+      return [...legs, { id: this.nextLegId++, contract, order: { symbol, quantity, instruction } }];
+    }
+    return legs.map((leg, index) => {
+      if (index !== existing) return leg;
+      // The contract just chosen is this one, not the one the leg was to become.
+      this.moves.delete(leg.id);
+      const held = leg.excluded ? 0 : leg.order.quantity;
+      return { ...leg, excluded: false, order: { ...leg.order, quantity: held + quantity } };
+    });
+  }
+
+  /** Why these cannot join the legs already there, or null. */
+  addRefusal(picks: Pick[]): string | null {
+    const opposed = picks.some(({ contract, instruction }) =>
+      this.includedLegs.some(
+        ({ order }) => order.symbol === contract.symbol && order.instruction !== instruction,
+      ),
+    );
+    if (opposed) return "A current leg has the other side of the same contract.";
+    const added = picks.filter(
+      ({ contract, instruction }) =>
+        !this.legs.some(
+          ({ order }) => order.symbol === contract.symbol && order.instruction === instruction,
+        ),
+    );
+    return this.legs.length + added.length > MAX_LEGS ? "The ticket holds up to four legs." : null;
+  }
+
+  /** Adds a strategy's legs, or puts them in place of the current ones. */
+  addStrategy(picks: Pick[], replace: boolean): boolean {
+    if (this.builderLocked || !this.health || picks.length === 0) return false;
+    if (!replace && this.addRefusal(picks)) return false;
+    if (replace) {
+      // The scenario and ticket inputs were for the earlier legs.
+      this.scenario = { date: null, range: null, iv: null };
+      this.manualEffect = null;
+      this.quantityText = "1";
+      this.clearShown();
+    }
+    this.legs = picks.reduce((legs, pick) => this.withLeg(legs, pick), replace ? [] : this.legs);
+    this.selectedLeg = null;
+    this.pickingExpiry = false;
+    this.view = "builder";
+    this.legsChanged("The legs changed.");
+    const [front] = picks.map((pick) => pick.contract.expiration.key).sort(compareKeys);
+    if (front) this.selectExpiry(front);
+    void this.pollQuotes();
+    void this.pollLegChains();
+    return true;
+  }
+
   addLeg(contract: OptionContract, instruction: Instruction): void {
     if (this.builderLocked || !this.health) return;
-    const existing = this.legs.findIndex(
-      (leg) => leg.order.symbol === contract.symbol && leg.order.instruction === instruction,
-    );
-    if (existing >= 0) {
-      this.legs = this.legs.map((leg, index) =>
-        index === existing
-          ? { ...leg, order: { ...leg.order, quantity: leg.order.quantity + 1 } }
-          : leg,
-      );
-    } else if (this.legs.length < 4) {
-      this.legs = [
-        ...this.legs,
-        { contract, order: { symbol: contract.symbol, quantity: 1, instruction } },
-      ];
-    } else {
-      this.notice = "The ticket already has four legs.";
+    const pick = { contract, instruction, quantity: 1 };
+    const refusal = this.addRefusal([pick]);
+    if (refusal) {
+      this.notice = refusal;
       this.changed();
       return;
     }
+    this.legs = this.withLeg(this.legs, pick);
     this.selectedLeg = null;
-    this.moveLeg = null;
+    this.pickingExpiry = false;
     this.legsChanged("The legs changed.");
     void this.pollQuotes();
+    void this.pollLegChains();
   }
 
   private editLeg(index: number, order: Partial<OrderLeg>, reason: string): void {
@@ -656,17 +858,70 @@ export class Desk {
     this.legsChanged(reason);
   }
 
-  private replaceContract(index: number, contract: OptionContract): void {
-    this.legs = this.legs.map((leg, at) =>
-      at === index ? { contract, order: { ...leg.order, symbol: contract.symbol } } : leg,
+  /** Whether another leg already trades `symbol` with `instruction`. */
+  private duplicate(index: number, symbol: string, instruction: Instruction): boolean {
+    const taken = this.legs.some(
+      (leg, at) =>
+        at !== index && leg.order.symbol === symbol && leg.order.instruction === instruction,
     );
+    if (taken) {
+      this.notice = DUPLICATE;
+      this.changed();
+    }
+    return taken;
+  }
+
+  private changeContract(index: number, contract: OptionContract, reason: string): boolean {
+    const leg = this.legs[index];
+    if (!leg || this.duplicate(index, contract.symbol, leg.order.instruction)) return false;
+    this.legs = this.legs.map((each, at) =>
+      at === index
+        ? { ...each, contract, order: { ...each.order, symbol: contract.symbol } }
+        : each,
+    );
+    this.legsChanged(reason);
+    return true;
   }
 
   flipSide(index: number): void {
     const leg = this.legs[index];
-    if (leg) {
-      this.editLeg(index, { instruction: flipped[leg.order.instruction] }, "The leg side changed.");
+    if (this.builderLocked || !leg) return;
+    const instruction = flipped[leg.order.instruction];
+    if (!this.duplicate(index, leg.order.symbol, instruction)) {
+      this.editLeg(index, { instruction }, "The leg side changed.");
     }
+  }
+
+  setLegQuantity(index: number, quantity: number): void {
+    const leg = this.legs[index];
+    if (!leg || !Number.isSafeInteger(quantity) || quantity < 1) return;
+    if (quantity !== leg.order.quantity) {
+      this.editLeg(index, { quantity }, "The leg quantity changed.");
+    }
+  }
+
+  toggleExcluded(index: number): void {
+    if (this.builderLocked || !this.legs[index]) return;
+    this.legs = this.legs.map((leg, at) =>
+      at === index ? { ...leg, excluded: !leg.excluded } : leg,
+    );
+    this.legsChanged(this.legs[index]!.excluded ? "A leg was excluded." : "A leg was included.");
+  }
+
+  /** The other right at the same strike and expiry, where listed. */
+  otherRight(index: number): OptionContract | undefined {
+    const leg = this.legs[index];
+    if (!leg) return undefined;
+    const row = this.chainFor(leg.contract.expiration.key).find(
+      (each) => each.strike === leg.contract.strike,
+    );
+    return row?.[leg.contract.right === "call" ? "put" : "call"]?.contract;
+  }
+
+  switchRight(index: number): void {
+    const target = this.otherRight(index);
+    if (this.builderLocked || !target) return;
+    if (this.changeContract(index, target, "The leg type changed.")) void this.pollQuotes();
   }
 
   /** Moves a leg to another listed strike of its own expiry. */
@@ -676,19 +931,17 @@ export class Desk {
       this.builderLocked ||
       !leg ||
       leg.order.symbol === contract.symbol ||
-      !sameKey(this.activeExpiry, leg.contract.expiration.key) ||
       !sameKey(contract.expiration.key, leg.contract.expiration.key)
     ) {
       return;
     }
-    this.replaceContract(index, contract);
-    this.legsChanged("The strike changed.");
-    void this.pollQuotes();
+    if (this.changeContract(index, contract, "The strike changed.")) void this.pollQuotes();
   }
 
   selectLeg(index: number | null): void {
     if (this.builderLocked) return;
     this.selectedLeg = index;
+    this.pickingExpiry = false;
     this.changed();
   }
 
@@ -696,7 +949,7 @@ export class Desk {
     if (this.builderLocked || !this.legs[index]) return;
     this.legs = this.legs.filter((_, at) => at !== index);
     this.selectedLeg = null;
-    this.moveLeg = null;
+    this.pickingExpiry = false;
     this.legsChanged("The legs changed.");
   }
 
@@ -704,11 +957,39 @@ export class Desk {
     if (this.builderLocked) return;
     this.legs = [];
     this.selectedLeg = null;
-    this.moveLeg = null;
+    this.pickingExpiry = false;
     this.legsChanged("The legs were cleared.");
   }
 
+  /** `contractName` of the leg waiting for an expiry. */
+  get pickingName(): string | null {
+    const leg = this.pickingExpiry ? this.legs[this.selectedLeg ?? -1] : undefined;
+    return leg ? contractName(leg.contract) : null;
+  }
+
   // Analysis
+
+  /** Analyzes legs that are not in the builder; returns why it could not as text. */
+  async estimate(picks: Pick[]): Promise<AnalyzeResponse | string> {
+    const request: AnalyzeRequest = {
+      symbol: this.symbol,
+      legs: picks.map(({ contract, instruction, quantity }) => ({
+        symbol: contract.symbol,
+        quantity,
+        instruction,
+      })),
+      quantity: 1,
+      limit: null,
+      valuationAt: null,
+      ivMultiplier: null,
+      range: null,
+    };
+    try {
+      return await this.api.post<AnalyzeResponse>(routes.ANALYZE, request);
+    } catch (error) {
+      return message(error);
+    }
+  }
 
   setScenario(change: Partial<Scenario>): void {
     this.scenario = { ...this.scenario, ...change };
@@ -724,29 +1005,51 @@ export class Desk {
     this.analysisGeneration += 1;
     this.analysis = null;
     this.analysisError = null;
-    this.analysisDue =
-      this.legs.length === 0
-        ? null
-        : (this.analysisDue ?? this.clock.monotonic() + ANALYSIS_DEBOUNCE_MS);
+    const idle = this.includedLegs.length === 0;
+    if (idle) this.clearShown();
+    this.analysisDue = idle
+      ? null
+      : (this.analysisDue ?? this.clock.monotonic() + ANALYSIS_DEBOUNCE_MS);
+  }
+
+  private clearShown(): void {
+    this.kept = null;
+    this.displayEpoch += 1;
+  }
+
+  /** Runs the analysis again without making the current one outdated. */
+  private refreshAnalysis(): void {
+    if (this.includedLegs.length > 0) {
+      this.analysisDue ??= this.clock.monotonic() + ANALYSIS_DEBOUNCE_MS;
+    }
   }
 
   private async pollAnalysis(): Promise<void> {
-    if (!this.health || this.analysisBusy || this.legs.length === 0) return;
+    const legs = this.includedLegs;
+    if (!this.health || this.analysisBusy || legs.length === 0) return;
     this.analysisDue = null;
     const quantity = parseQuantity(this.quantityText);
-    if (quantity === null) return;
+    if (quantity === null) {
+      // Nothing is on its way, so the last figures are not merely pending.
+      this.clearShown();
+      this.changed();
+      return;
+    }
     const generation = this.analysisGeneration;
+    const epoch = this.displayEpoch;
     const { date, range, iv } = this.scenario;
+    const table = this.view === "builder" && this.payoffMode === "table" ? this.tableSize : null;
     const request: AnalyzeRequest = {
       symbol: this.symbol,
-      legs: this.legs.map((leg) => leg.order),
+      legs: legs.map((leg) => leg.order),
       quantity,
       limit: this.manualEffect === null ? null : this.orderLimit,
       valuationAt: null,
       ivMultiplier: iv,
       range: null,
-      datePercent: date ?? (iv === null ? null : 100),
+      datePercent: date ?? 100,
       rangePercent: range,
+      ...(table && { table }),
     };
     this.analysisBusy = true;
     let data: AnalyzeResponse | null = null;
@@ -757,8 +1060,16 @@ export class Desk {
       failure = message(error);
     }
     this.analysisBusy = false;
-    if (this.analysisGeneration !== generation) return;
+    if (this.analysisGeneration !== generation) {
+      // Too old to inform the ticket, but it keeps the chart moving during a drag.
+      if (data && epoch === this.displayEpoch) {
+        this.kept = data;
+        this.changed();
+      }
+      return;
+    }
     this.analysis = data;
+    this.kept = data;
     this.analysisError = failure;
     if (this.ticket.kind === "editing") {
       this.packageMarket = data?.market ?? null;
@@ -792,7 +1103,7 @@ export class Desk {
     if (quantity === null || limit === null) return null;
     return {
       symbol: this.symbol,
-      legs: this.legs.map((leg) => leg.order),
+      legs: this.includedLegs.map((leg) => leg.order),
       quantity,
       limit,
       timeInForce: this.timeInForce,
@@ -802,8 +1113,9 @@ export class Desk {
   get reviewReason(): string | null {
     if (!this.health) return "Reconnect to the local host.";
     if (this.legs.length === 0) return "Add at least one leg.";
+    if (this.includedLegs.length === 0) return "Include at least one leg.";
     if (!this.tradingFeed) return "Wait for current quotes.";
-    if (this.moveLeg) return "Wait for the leg expiration to load.";
+    if (this.moving) return "Wait for the leg expiration to load.";
     if (!this.orderTicket) return "Enter a positive quantity and a limit price.";
     return null;
   }
@@ -862,7 +1174,7 @@ export class Desk {
     const { preview, requested, received } = this.ticket;
     const window = preview.reviewExpiresAt - preview.createdAt;
     let reason: string;
-    if (this.moveLeg) {
+    if (this.moving) {
       reason = "The leg expiration changed.";
     } else if (!this.tradingFeed) {
       reason = "Quotes are unavailable. Review the order again when they return.";
@@ -933,7 +1245,7 @@ export class Desk {
       }
     }
     this.changed();
-    void this.pollPortfolio();
+    void this.pollResult();
   }
 
   private showResult(order: OrderSummary, idempotencyKey: string): void {
@@ -949,111 +1261,34 @@ export class Desk {
 
   editAfterResult(): void {
     if (this.ticket.kind !== "result" || isUncertain(this.ticket.order)) return;
-    this.ticket = { kind: "editing" };
+    const { order } = this.ticket;
+    if (isOpen(order)) this.confirmation = { kind: "leaveOrder", orderId: order.orderId };
+    else this.ticket = { kind: "editing" };
     this.changed();
   }
 
-  // Portfolio
-
-  setTab(tab: Tab): void {
-    if (this.tab !== tab) this.sort = null;
-    this.tab = tab;
-    this.tableError = null;
-    this.panelCollapsed = false;
-    this.changed();
-    void this.pollPortfolio();
-  }
-
-  togglePanel(): void {
-    this.panelCollapsed = !this.panelCollapsed;
-    this.changed();
-  }
-
-  sortBy(column: number): void {
-    const ascending = !(this.sort?.column === column && this.sort.ascending);
-    this.sort = { column, ascending };
-    this.changed();
-  }
-
-  togglePosition(id: string): void {
-    if (!this.selectedPositions.delete(id)) this.selectedPositions.add(id);
-    this.changed();
-  }
-
-  toggleExpanded(id: string): void {
-    if (!this.expanded.delete(id)) this.expanded.add(id);
-    this.changed();
-  }
-
-  requestLoad(symbol: string, positions: Position[], close: boolean): void {
-    if (this.builderLocked) return;
-    if (this.legs.length === 0) {
-      this.loadPositions(symbol, positions, close);
-    } else {
-      this.confirmation = { kind: "load", symbol, positions, close };
-      this.changed();
-    }
-  }
-
-  private loadPositions(symbol: string, positions: Position[], close: boolean): void {
-    const legs: Leg[] = [];
-    for (const position of positions) {
-      const order = close ? position.closingLeg : position.openingLeg;
-      if (order) legs.push({ contract: position.contract, order });
-    }
-    if (legs.length === 0 || legs.length > 4 || legs.length !== positions.length) {
-      this.notice = "These positions could not be loaded into a four-leg ticket.";
-      this.changed();
-      return;
-    }
-    this.changeSymbol(symbol);
-    this.legs = legs;
-    if (!close) this.view = "ruler";
-    this.quantityText = "1";
-    this.legsChanged("The builder legs changed.");
-  }
+  // Sent order
 
   canCancel(order: OrderSummary): boolean {
-    return this.health !== null && !this.accountMutation && order.cancelable;
+    return this.health !== null && !this.canceling && order.cancelable;
   }
 
   private async cancel(orderId: string): Promise<void> {
-    const order = this.openOrders?.find((candidate) => candidate.orderId === orderId);
-    if (!order || !this.canCancel(order)) return;
-    this.accountMutation = true;
+    const order = this.ticket.kind === "result" ? this.ticket.order : null;
+    if (order?.orderId !== orderId || !this.canCancel(order)) return;
+    this.canceling = true;
     this.changed();
     try {
       const data = await this.api.post<CancelOrderResponse>(routes.CANCEL_ORDER, { orderId });
       this.notice = `Cancel ${title(data.cancellationState)} · ${data.order.orderId}`;
-      if (!data.order.cancelable) {
-        this.openOrders =
-          this.openOrders?.map((entry) =>
-            entry.orderId === data.order.orderId ? data.order : entry,
-          ) ?? null;
-      }
+      this.updateResult([data.order]);
     } catch (error) {
       this.notice =
         error instanceof HostError && error.rejected ? error.message : UNKNOWN_CANCEL;
     }
-    this.accountMutation = false;
+    this.canceling = false;
     this.changed();
-    void this.pollPortfolio();
-  }
-
-  private async changeGroups(route: string, body: unknown): Promise<void> {
-    if (!this.health || this.accountMutation) return;
-    this.accountMutation = true;
-    this.changed();
-    try {
-      await this.api.post(route, body);
-      this.selectedPositions.clear();
-      this.accountMutation = false;
-      this.setTab("groups");
-    } catch (error) {
-      this.accountMutation = false;
-      this.notice = message(error);
-      this.changed();
-    }
+    void this.pollResult();
   }
 
   // Confirmations
@@ -1064,7 +1299,7 @@ export class Desk {
   }
 
   dismissConfirmation(): void {
-    if (this.confirmation?.kind === "symbol") this.symbolInput = this.symbol;
+    if (this.confirmation?.kind === "symbol") this.symbolInput = symbolName(this.symbol);
     this.confirmation = null;
     this.changed();
   }
@@ -1073,10 +1308,8 @@ export class Desk {
   confirm(input = ""): void {
     const confirmation = this.confirmation;
     if (!confirmation) return;
-    const name = input.trim();
-    const needsName = confirmation.kind === "group" || confirmation.kind === "rename";
     const quantity = confirmation.kind === "legQuantity" ? parseQuantity(input) : null;
-    if ((needsName && !name) || (confirmation.kind === "legQuantity" && quantity === null)) return;
+    if (confirmation.kind === "legQuantity" && quantity === null) return;
     this.confirmation = null;
     switch (confirmation.kind) {
       case "symbol":
@@ -1085,21 +1318,6 @@ export class Desk {
       case "cancel":
         void this.cancel(confirmation.orderId);
         break;
-      case "group":
-        void this.changeGroups(routes.STRATEGY_GROUPS, {
-          name,
-          positionIds: confirmation.positionIds,
-        });
-        break;
-      case "rename":
-        void this.changeGroups(routes.RENAME_STRATEGY_GROUP, {
-          groupId: confirmation.groupId,
-          name,
-        });
-        break;
-      case "ungroup":
-        void this.changeGroups(routes.UNGROUP_STRATEGY, { groupId: confirmation.groupId });
-        break;
       case "legQuantity":
         this.editLeg(confirmation.index, { quantity: quantity! }, "The leg quantity changed.");
         break;
@@ -1107,8 +1325,10 @@ export class Desk {
         for (const key of this.pendingSends()) this.storage.removeItem(key);
         this.ticket = { kind: "editing" };
         break;
-      case "load":
-        this.loadPositions(confirmation.symbol, confirmation.positions, confirmation.close);
+      case "leaveOrder":
+        if (this.ticket.kind === "result" && !isUncertain(this.ticket.order)) {
+          this.ticket = { kind: "editing" };
+        }
         break;
     }
     this.changed();
@@ -1119,6 +1339,10 @@ export class Desk {
     this.changed();
   }
 }
+
+/** Still working, or not yet known to have been canceled. */
+export const isOpen = (order: OrderSummary): boolean =>
+  order.cancelable || order.status === "pendingCancel";
 
 export const isUncertain = (order: OrderSummary): boolean =>
   order.submissionState === "pending" || order.submissionState === "unknown";

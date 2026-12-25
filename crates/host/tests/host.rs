@@ -19,6 +19,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use griddle_api as api;
 use griddle_host::{Access, Assets, Host, load_token, local_listener};
+use griddle_pricing as pricing;
 use griddle_schwab::{ClientConfig, TokenGrant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -78,6 +79,8 @@ struct Mock {
     cancel_ack_only: AtomicBool,
     early_close: AtomicBool,
     chain_spx_only: AtomicBool,
+    /// Lists a whole SPXW chain, slowly, priced at [`CARRY`] and [`skew`].
+    chain_priced: AtomicBool,
     hours_unavailable: AtomicBool,
     reject_send: AtomicBool,
     cancel_failure: AtomicUsize,
@@ -328,7 +331,7 @@ async fn quotes(State(mock): State<Arc<Mock>>) -> Response {
     mock.quote_reads.fetch_add(1, Ordering::SeqCst);
     let mut data = json!({
         "$SPX":{"symbol":"$SPX","realtime":true,"quote":{"lastPrice":5000.0,"quoteTime":1}},
-        SYMBOL:{"symbol":SYMBOL,"realtime":false,"quote":{"bidPrice":9.0,"askPrice":11.0,"volatility":20.0,"delta":-999.0}},
+        SYMBOL:{"symbol":SYMBOL,"realtime":false,"quote":{"bidPrice":9.0,"askPrice":11.0,"volatility":20.0,"delta":-999.0,"gamma":-999.0,"vega":1.5,"totalVolume":12,"openInterest":-1}},
         "SPXW  300125C05000000":{"symbol":"SPXW  300125C05000000","realtime":false,"quote":{"bidPrice":11.0,"askPrice":13.0,"volatility":22.0}}
     });
     match *mock.quote_mode.lock().unwrap() {
@@ -363,8 +366,68 @@ async fn expirations() -> Json<Value> {
     ]}))
 }
 
-async fn chains(State(mock): State<Arc<Mock>>) -> Json<Value> {
+const CARRY: pricing::Rates = pricing::Rates {
+    risk_free: 0.045,
+    dividend: 0.0,
+};
+/// 2030-01-18 and 2030-01-25 at 16:00 ET.
+const NEAR_CLOSE: i64 = 1_895_000_400_000;
+const FAR_CLOSE: i64 = NEAR_CLOSE + 7 * 86_400_000;
+
+fn skew(strike: f64) -> f64 {
+    0.2 - (strike - 5000.0) * 0.000_02
+}
+
+fn priced_chain(date: &str) -> Value {
+    let close = if date == "2030-01-18" {
+        NEAR_CLOSE
+    } else {
+        FAR_CLOSE
+    };
+    let code = date[2..].replace('-', "");
+    let key = format!("{date}:30");
+    let years = pricing::years_to_expiry(Utc::now().timestamp_millis(), close);
+    let side = |letter: char, right: &str, side: pricing::Side| {
+        (2000..=10_000)
+            .step_by(50)
+            .map(|strike| {
+                let price = pricing::black_scholes(
+                    pricing::Valuation {
+                        side,
+                        spot: 5000.0,
+                        strike: f64::from(strike),
+                        years,
+                        rates: CARRY,
+                    },
+                    skew(f64::from(strike)),
+                )
+                .unwrap() as f64
+                    / pricing::POINT_SCALE as f64;
+                let row = json!({
+                    "symbol":format!("SPXW  {code}{letter}{:08}", strike * 1000), "optionRoot":"SPXW",
+                    "putCall":right,"strikePrice":strike,"expirationDate":date,
+                    "settlementType":"P","multiplier":100,"bid":price - 0.05,"ask":price + 0.05
+                });
+                (strike.to_string(), json!([row]))
+            })
+            .collect::<serde_json::Map<_, _>>()
+    };
+    json!({
+        "symbol":"$SPX","status":"SUCCESS","underlyingPrice":5000.0,
+        "callExpDateMap":{&key:side('C', "CALL", pricing::Side::Call)},
+        "putExpDateMap":{&key:side('P', "PUT", pricing::Side::Put)}
+    })
+}
+
+async fn chains(
+    State(mock): State<Arc<Mock>>,
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
+) -> Json<Value> {
     mock.chain_reads.fetch_add(1, Ordering::SeqCst);
+    if mock.chain_priced.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        return Json(priced_chain(&query["fromDate"]));
+    }
     let row = |root: &str, right: &str, side: char, settlement: &str| {
         json!({
             "symbol":format!("{root:6}300118{side}05000000"), "optionRoot":root,
@@ -1474,6 +1537,10 @@ async fn market_payoff_positions_and_groups_use_the_v1_contract() {
     assert_eq!(quotes["quotes"][0]["feed"], "stale");
     assert_eq!(quotes["quotes"][1]["feed"], "delayed");
     assert!(quotes["quotes"][1]["delta"].is_null());
+    assert!(quotes["quotes"][1]["gamma"].is_null());
+    assert_eq!(quotes["quotes"][1]["vega"], 1.5);
+    assert_eq!(quotes["quotes"][1]["volume"], 12);
+    assert!(quotes["quotes"][1]["openInterest"].is_null());
     let (_, expirations) = request(&app, fixture.request("/v1/expirations?symbol=SPX", None)).await;
     let keys: Vec<_> = expirations["expirations"]
         .as_array()
@@ -1515,7 +1582,65 @@ async fn market_payoff_positions_and_groups_use_the_v1_contract() {
     assert_eq!(exact["maxProfit"], json!({"kind":"unbounded"}));
     assert_eq!(exact["breakevens"][0]["spot"], 50_100_000);
     assert_eq!(exact["estimated"], false);
-    assert_eq!(exact["averageIvBps"], 2000);
+    // What its mark of 10 gives, not the quoted 20%.
+    assert_eq!(exact["averageIvBps"], 29);
+    assert_eq!(exact["rangePercent"], 1.0);
+    assert!(exact["table"].is_null());
+    let chance = exact["chanceOfProfit"].as_f64().unwrap();
+    assert!(chance > 0.0 && chance < 1.0, "{chance}");
+    assert!(exact["greeks"]["delta"].as_f64().unwrap() > 0.0);
+    assert!(exact["greeks"]["gamma"].as_f64().unwrap() > 0.0);
+    assert!(exact["greeks"]["theta"].as_f64().unwrap() < 0.0);
+    let mut request_with = analysis.clone();
+    request_with["table"] = json!({"rows":5,"columns":8});
+    let (status, body) = request(
+        &app,
+        fixture.request(api::routes::ANALYZE, Some(request_with.clone())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let table = &body["table"];
+    let dates = table["dates"].as_array().unwrap();
+    assert_eq!(dates.len(), 8);
+    assert_eq!(dates[0], body["asOf"]);
+    assert_eq!(dates[7], body["frontExpiryAt"]);
+    let rows = table["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["spot"], 50_500_000);
+    assert_eq!(rows[2]["spot"], 50_000_000);
+    assert_eq!(rows[4]["spot"], 49_500_000);
+    let expiry = body["curves"][2]["points"].as_array().unwrap();
+    for row in [&rows[0], &rows[2], &rows[4]] {
+        let point = expiry
+            .iter()
+            .find(|point| point["spot"] == row["spot"])
+            .unwrap();
+        assert_eq!(row["profitLossCents"][7], point["profitLossCents"]);
+    }
+    request_with["range"] = json!({"low":49_000_000,"high":51_000_000});
+    let (_, bounded) = request(
+        &app,
+        fixture.request(api::routes::ANALYZE, Some(request_with)),
+    )
+    .await;
+    assert!(bounded["rangePercent"].is_null());
+    assert!(bounded["table"].is_null());
+    for (field, value) in [
+        ("table", json!({"rows":3,"columns":8})),
+        ("table", json!({"rows":6,"columns":8})),
+        ("table", json!({"rows":43,"columns":8})),
+        ("table", json!({"rows":5,"columns":1})),
+        ("table", json!({"rows":5,"columns":17})),
+        ("ivMultiplier", json!(3.1)),
+        ("ivMultiplier", json!(0.05)),
+    ] {
+        let mut invalid = analysis.clone();
+        invalid[field] = value;
+        let (status, body) =
+            request(&app, fixture.request(api::routes::ANALYZE, Some(invalid))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "invalidRequest", "{body}");
+    }
     analysis["legs"].as_array_mut().unwrap().push(json!({
         "symbol":"SPXW  300125C05000000","quantity":1,"instruction":"sellToOpen"
     }));
@@ -1523,7 +1648,7 @@ async fn market_payoff_positions_and_groups_use_the_v1_contract() {
         request(&app, fixture.request(api::routes::ANALYZE, Some(analysis))).await;
     assert_eq!(status, StatusCode::OK, "{mixed}");
     assert_eq!(mixed["estimated"], true);
-    assert_eq!(mixed["averageIvBps"], 2100);
+    assert_eq!(mixed["averageIvBps"], 31);
     assert!(mixed["maxProfit"].is_object());
     let (_, positions) = request(&app, fixture.request(api::routes::POSITIONS, None)).await;
     assert_eq!(positions["positions"][0]["profitLossCents"], 0);
@@ -1563,4 +1688,117 @@ async fn market_payoff_positions_and_groups_use_the_v1_contract() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(body.is_null());
+}
+
+/// One calendar's legs are too few to show the carry or the smile.
+#[tokio::test]
+async fn a_calendar_takes_its_carry_and_smile_from_the_front_chain() {
+    let fixture = Fixture::new().await;
+    fixture.mock.chain_priced.store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host(false).await);
+    let mut calendar = ticket();
+    calendar.as_object_mut().unwrap().remove("timeInForce");
+    calendar["legs"] = json!([
+        {"symbol":SYMBOL,"quantity":1,"instruction":"sellToOpen"},
+        {"symbol":"SPXW  300125C05000000","quantity":1,"instruction":"buyToOpen"}
+    ]);
+    calendar["limit"] = json!({"effect":"debit","price":20_000});
+    calendar["rangePercent"] = json!(20.0);
+    let send = || fixture.request(api::routes::ANALYZE, Some(calendar.clone()));
+    // The page reads another chain at the same time, and neither is refused.
+    let page = fixture.request(
+        "/v1/chain?symbol=SPX&date=2030-01-25&root=SPXW&settlement=pm",
+        None,
+    );
+    let ((status, body), (page_status, page_body)) =
+        tokio::join!(request(&app, send()), request(&app, page));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(page_status, StatusCode::OK, "{page_body}");
+    assert_eq!(body["frontExpiryAt"], NEAR_CLOSE);
+
+    let as_of = body["asOf"].as_i64().unwrap();
+    let years = pricing::years_to_expiry(as_of, NEAR_CLOSE);
+    // Far above the strike, only a week's interest on it is left of the value.
+    let curves = body["curves"].as_array().unwrap();
+    let expiry = curves
+        .iter()
+        .find(|curve| curve["kind"] == "frontExpiry")
+        .unwrap();
+    let highest = expiry["points"].as_array().unwrap().last().unwrap();
+    assert_eq!(highest["spot"], 60_000_000);
+    let week = pricing::years_to_expiry(NEAR_CLOSE, FAR_CLOSE);
+    let interest = 5000.0 * (1.0 - (-CARRY.risk_free * week).exp());
+    let expected = 300.0 * (interest - 2.0) * 100.0;
+    let actual = highest["profitLossCents"].as_f64().unwrap();
+    assert!((actual - expected).abs() < 500.0, "{actual} {expected}");
+
+    let unit = |settles: i64, iv: f64| {
+        pricing::greeks(
+            pricing::Valuation {
+                side: pricing::Side::Call,
+                spot: 5000.0,
+                strike: 5000.0,
+                years: pricing::years_to_expiry(as_of, settles),
+                rates: CARRY,
+            },
+            iv,
+        )
+        .unwrap()
+    };
+    let (near, far) = (unit(NEAR_CLOSE, 0.20), unit(FAR_CLOSE, 0.22));
+    for (name, expected) in [
+        ("delta", far.delta - near.delta),
+        ("gamma", far.gamma - near.gamma),
+        ("theta", far.theta - near.theta),
+        ("vega", far.vega - near.vega),
+        ("rho", far.rho - near.rho),
+    ] {
+        let expected = 300.0 * expected;
+        let actual = body["greeks"][name].as_f64().unwrap();
+        assert!(
+            (actual - expected).abs() <= 1e-3 * expected.abs().max(1.0),
+            "{name}: {actual} {expected}"
+        );
+    }
+
+    let bands: Vec<_> = match body["breakevens"].as_array().unwrap().as_slice() {
+        [only] => vec![(only["spot"].as_f64().unwrap() / 10_000.0, None)],
+        other => panic!("{other:?}"),
+    };
+    let chance = |smile: &[(f64, f64)]| {
+        pricing::profit_probability(&bands, 5000.0, years, CARRY, smile).unwrap()
+    };
+    let smile: Vec<_> = (2000..=10_000)
+        .step_by(50)
+        .map(|strike| (f64::from(strike), skew(f64::from(strike))))
+        .collect();
+    let (expected, from_legs) = (chance(&smile), chance(&[(5000.0, 0.2)]));
+    let actual = body["chanceOfProfit"].as_f64().unwrap();
+    assert!((actual - expected).abs() < 0.002, "{actual} {expected}");
+    assert!((actual - from_legs).abs() > 0.02, "{actual} {from_legs}");
+
+    // Kept for the next analysis, and not needed by a same-expiry preview.
+    let (status, _) = request(&app, send()).await;
+    assert_eq!(status, StatusCode::OK);
+    preview(&app, &fixture).await;
+    assert_eq!(fixture.mock.chain_reads.load(Ordering::SeqCst), 2);
+
+    // It is used while another chain is still being read.
+    let page = fixture.request(
+        "/v1/chain?symbol=SPX&date=2030-01-25&root=SPXW&settlement=pm",
+        None,
+    );
+    let mut reading = std::pin::pin!(request(&app, page));
+    tokio::select! {
+        _ = &mut reading => panic!("the read was not slow enough"),
+        () = async {
+            while fixture.mock.chain_reads.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let (status, body) = request(&app, send()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!((body["chanceOfProfit"].as_f64().unwrap() - expected).abs() < 0.002);
+        } => {}
+    }
+    assert_eq!(reading.await.0, StatusCode::OK);
 }

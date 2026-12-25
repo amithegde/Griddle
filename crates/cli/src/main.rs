@@ -192,6 +192,7 @@ async fn execute(host: &Host, command: Command) -> Result<Report, Failure> {
                     .map(|(low, high)| SpotRange { low, high }),
                 date_percent: None,
                 range_percent: None,
+                table: None,
             };
             (host.post(ANALYZE, &request).await?, None)
         }

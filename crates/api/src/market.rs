@@ -129,6 +129,16 @@ pub struct Quote {
     pub implied_volatility: Option<f64>,
     pub delta: Option<f64>,
     pub theta: Option<f64>,
+    #[serde(default)]
+    pub gamma: Option<f64>,
+    #[serde(default)]
+    pub vega: Option<f64>,
+    #[serde(default)]
+    pub rho: Option<f64>,
+    #[serde(default)]
+    pub volume: Option<u64>,
+    #[serde(default)]
+    pub open_interest: Option<u64>,
     pub quote_at: Option<UnixMillis>,
     pub feed: FeedStatus,
 }

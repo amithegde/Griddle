@@ -2,7 +2,8 @@ import type { RefObject } from "react";
 
 import type { FeedStatus, TokenStatus } from "../api.gen";
 import type { Desk } from "../desk";
-import { duration, known, price, signed } from "../format";
+import { duration, known, price, signed, time } from "../format";
+import { Icon } from "./Icons";
 import { ModeBadge } from "./ModeBadge";
 
 const feeds: Record<FeedStatus, [string, string]> = {
@@ -59,14 +60,23 @@ export function tokenSummary(token: TokenStatus | null, now: number): [string, s
   return [token.refreshIssuedAt === null ? access : "Sign-in expired", "neg"];
 }
 
+/** When the quotes are from, or why there are none. */
+function feedDetail(desk: Desk): string {
+  if (!desk.health) return desk.connectionError ?? "Connecting to the local host…";
+  const at = desk.underlying?.quoteAt ?? desk.health.stream.lastQuoteAt;
+  return `Quotes ${time(at)}`;
+}
+
 export function Header({
   desk,
   symbolInput,
   openAccount,
+  openStrategies,
 }: {
   desk: Desk;
   symbolInput: RefObject<HTMLInputElement | null>;
   openAccount: () => void;
+  openStrategies: () => void;
 }) {
   const [feed, feedTone] = feeds[desk.feed];
   const [token, tokenTone] = tokenSummary(desk.tokenUnknown ? null : desk.token, desk.now());
@@ -100,7 +110,16 @@ export function Header({
         {known(quote?.change, (change) => signed(change / 10_000, 2))}{" "}
         {known(quote?.changePercent, (percent) => `${signed(percent, 2)}%`)}
       </span>
-      <span className={`badge ${feedTone}`}>{feed}</span>
+      <span className={`badge ${feedTone}`} title={feedDetail(desk)}>
+        {feed}
+      </span>
+      <button
+        className="button add-strategy"
+        disabled={desk.builderLocked || !desk.health || !desk.expirations}
+        onClick={openStrategies}
+      >
+        <Icon name="plus" /> Add strategy
+      </button>
       <span className="spacer" />
       <ModeBadge live={desk.health?.liveOrders ?? null} />
       <button className="button account" aria-label="Schwab connection" onClick={openAccount}>

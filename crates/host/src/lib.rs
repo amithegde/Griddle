@@ -8,6 +8,8 @@ mod positions;
 mod session;
 mod sign_in;
 mod storage;
+mod strip;
+mod table;
 
 use std::{
     io,

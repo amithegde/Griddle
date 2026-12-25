@@ -1,5 +1,5 @@
 import type { OrderPreviewResponse, OrderSummary } from "../api.gen";
-import { isBuy, isUncertain, type Desk, type Leg } from "../desk";
+import { isBuy, isOpen, isUncertain, type Desk, type Leg } from "../desk";
 import {
   bound,
   contractName,
@@ -7,18 +7,22 @@ import {
   expiry,
   instructionName,
   known,
+  legTitle,
   limitPrice,
   money,
   price,
+  symbolName,
   tifName,
   title,
   UNKNOWN,
 } from "../format";
+import { Icon } from "./Icons";
 import { ModeBadge } from "./ModeBadge";
 
 export function SidePanel({ desk }: { desk: Desk }) {
   return (
     <aside className="side">
+      <div className="legs-card panel">
       <div className="side-head">
         <span className="label">LEGS ({desk.legs.length})</span>
         <button
@@ -30,12 +34,13 @@ export function SidePanel({ desk }: { desk: Desk }) {
         </button>
       </div>
       <ul className="legs">
-        {desk.legs.length === 0 && <li className="muted">Add a leg from the chain.</li>}
+        {desk.legs.length === 0 && <li className="muted">Add a leg from the strikes or the chain.</li>}
         {desk.legs.map((leg, index) => (
-          <LegRow key={`${leg.order.symbol} ${leg.order.instruction}`} desk={desk} leg={leg} index={index} />
+          <LegRow key={leg.id} desk={desk} leg={leg} index={index} />
         ))}
       </ul>
-      <div className="ticket">
+      </div>
+      <div className="ticket panel">
         <div className="side-title">
           <span className="label">ORDER</span>
           <ModeBadge live={desk.health?.liveOrders ?? null} />
@@ -53,7 +58,7 @@ function LegRow({ desk, leg, index }: { desk: Desk; leg: Leg; index: number }) {
   const selected = desk.selectedLeg === index;
   return (
     <li
-      className={`leg ${selected ? "selected" : ""}`}
+      className={`leg ${selected ? "selected" : ""} ${leg.excluded ? "excluded" : ""}`}
       aria-current={selected}
       onClick={() => desk.selectLeg(selected ? null : index)}
     >
@@ -81,7 +86,20 @@ function LegRow({ desk, leg, index }: { desk: Desk; leg: Leg; index: number }) {
       <span className="leg-name">{contractName(leg.contract)}</span>
       <span>{known(desk.quote(leg.order.symbol)?.mark, price)}</span>
       <button
-        className="button"
+        className="icon-button"
+        aria-label={`${leg.excluded ? "Include" : "Exclude"} leg ${index + 1}`}
+        title={leg.excluded ? "Include" : "Exclude"}
+        aria-pressed={leg.excluded === true}
+        disabled={locked}
+        onClick={(event) => {
+          event.stopPropagation();
+          desk.toggleExcluded(index);
+        }}
+      >
+        <Icon name={leg.excluded ? "eyeOff" : "eye"} />
+      </button>
+      <button
+        className="icon-button"
         aria-label={`Remove leg ${index + 1}`}
         disabled={locked}
         onClick={(event) => {
@@ -89,7 +107,7 @@ function LegRow({ desk, leg, index }: { desk: Desk; leg: Leg; index: number }) {
           desk.removeLeg(index);
         }}
       >
-        ×
+        <Icon name="close" />
       </button>
     </li>
   );
@@ -112,12 +130,9 @@ function Ticket({ desk }: { desk: Desk }) {
       return (
         <div className="ticket-body">
           <p className="warn" role="alert">
-            Status unknown. Check Open orders before resubmitting.
+            Status unknown. Check your orders at Schwab before resubmitting.
           </p>
           <div className="actions">
-            <button className="button" onClick={() => desk.setTab("open")}>
-              Open orders
-            </button>
             <button
               className="button"
               disabled={!desk.health}
@@ -213,6 +228,12 @@ function Edit({ desk }: { desk: Desk }) {
   );
 }
 
+/** A review only shows contracts that are in the builder. */
+function legName(desk: Desk, symbol: string): string {
+  const leg = desk.legs.find((each) => each.order.symbol === symbol);
+  return leg ? legTitle(leg.contract) : symbol;
+}
+
 function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewResponse }) {
   const ticket = preview.ticket;
   return (
@@ -243,11 +264,11 @@ function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewResponse }
         </button>
       </div>
       {ticket.legs.map((leg) => (
-        <p key={`${leg.symbol} ${leg.instruction}`}>
-          {instructionName[leg.instruction]} {leg.quantity} · {leg.symbol}
+        <p key={`${leg.symbol} ${leg.instruction}`} title={leg.symbol}>
+          {instructionName[leg.instruction]} {leg.quantity} · {legName(desk, leg.symbol)}
         </p>
       ))}
-      <Detail name="Symbol" value={ticket.symbol} />
+      <Detail name="Symbol" value={symbolName(ticket.symbol)} />
       <Detail name="Strategy units" value={String(ticket.quantity)} />
       <Detail
         name="Limit per unit"
@@ -276,14 +297,20 @@ function Result({ desk, order }: { desk: Desk; order: OrderSummary }) {
       <p className="break">{order.orderId}</p>
       {order.statusMessage && <p role="alert">{order.statusMessage}</p>}
       {uncertain && (
-        <p className="warn">Status unresolved. Check Open orders before resubmitting.</p>
+        <p className="warn">Status unresolved. Check your orders at Schwab before resubmitting.</p>
       )}
       <div className="actions">
-        <button className="button" onClick={() => desk.setTab("open")}>
-          View order
-        </button>
+        {isOpen(order) && (
+          <button
+            className="button"
+            disabled={!desk.canCancel(order)}
+            onClick={() => desk.ask({ kind: "cancel", orderId: order.orderId })}
+          >
+            {order.status === "pendingCancel" ? "Cancel requested" : "Cancel order"}
+          </button>
+        )}
         <button className="button" disabled={uncertain} onClick={() => desk.editAfterResult()}>
-          Edit
+          New order
         </button>
       </div>
     </div>

@@ -144,7 +144,7 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
               ? "Schwab rejected the access token."
               : "The access token expired."}{" "}
             The sign-in lasts {duration(signInLeft)} more, until{" "}
-            {time(status.refreshExpiresAt, "day")}.{" "}
+            {time(status.refreshExpiresAt)}.{" "}
             {status.appCredentials === "entered" || status.appCredentials === "saved"
               ? "Schwab refused to renew it: check the app key and secret, then Renew."
               : "Add the app key and secret below and Renew."}
@@ -299,7 +299,7 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
 
 function Status({ token, now }: { token: TokenStatus | null; now: number }) {
   const [summary, tone] = tokenSummary(token, now);
-  const when = (value: number | null | undefined) => time(value, "day");
+  const when = (value: number | null | undefined) => time(value);
   const connected = token?.connected === true;
   // Green while it works, red when it does not, yellow while that is unknown. An
   // access token past its expiry is neither while the host can still renew it.

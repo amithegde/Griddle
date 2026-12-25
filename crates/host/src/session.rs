@@ -14,7 +14,7 @@ use griddle_schwab::{
 };
 use uuid::Uuid;
 
-use crate::{Body, Failure, Host, Result, market, sign_in, valid_account};
+use crate::{Body, Failure, Host, Result, market, sign_in, strip, valid_account};
 
 const ACCESS_WARNING_MS: i64 = 5 * 60 * 1_000;
 const REFRESH_WARNING_MS: i64 = 24 * 60 * 60 * 1_000;
@@ -33,6 +33,7 @@ pub(crate) struct Session {
     pub rest_quotes: tokio::sync::Mutex<market::RestQuotes>,
     account_cache: PollingCache<String>,
     pub positions_cache: PollingCache<(String, Vec<Position>)>,
+    pub chains: strip::Chains,
 }
 
 impl Session {
@@ -51,6 +52,7 @@ impl Session {
             rest_quotes: Default::default(),
             account_cache: Default::default(),
             positions_cache: Default::default(),
+            chains: Default::default(),
         }))
     }
 

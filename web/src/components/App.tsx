@@ -1,46 +1,45 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
-import type { Desk, Tab } from "../desk";
-import { ExpiryStrip } from "./ExpiryStrip";
+import type { Desk } from "../desk";
+import { Expirations } from "./Expirations";
 import { Chain } from "./Chain";
 import { Dialog } from "./Dialog";
 import { Header } from "./Header";
 import { Payoff } from "./Payoff";
-import { Portfolio } from "./Portfolio";
-import { Ruler } from "./Ruler";
+import { Strikes } from "./Strikes";
 import { SidePanel } from "./SidePanel";
 import { Stats } from "./Stats";
-import { StatusBar } from "./StatusBar";
+import { StrategyModal } from "./StrategyModal";
 import { TokenModal } from "./TokenModal";
-
-const TABS: Record<string, Tab> = { "1": "positions", "2": "groups", "3": "open", "4": "history" };
 
 export function App({ desk }: { desk: Desk }) {
   useSyncExternalStore(desk.subscribe, desk.getVersion);
   const [account, setAccount] = useState(false);
+  const [strategies, setStrategies] = useState(false);
   const symbol = useRef<HTMLInputElement>(null);
+  // Each symbol's strike scroll, kept while the chain view hides the line.
+  const [places] = useState(() => new Map<string, number>());
   const closeAccount = useCallback(() => setAccount(false), []);
+  const closeStrategies = useCallback(() => setStrategies(false), []);
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         if (account) setAccount(false);
+        else if (strategies) setStrategies(false);
         else if (desk.confirmation) desk.dismissConfirmation();
-        else desk.invalidateReview("Review closed.");
+        else if (desk.pickingExpiry) desk.cancelExpiryPick();
+        else if (desk.ticket.kind === "review" || desk.ticket.kind === "previewing") {
+          desk.invalidateReview("Review closed.");
+        } else if (desk.selectedLeg !== null) desk.selectLeg(null);
         return;
       }
-      if (account || desk.confirmation || event.altKey) return;
-      if (event.ctrlKey || event.metaKey) {
-        const tab = TABS[event.key];
-        if (tab) desk.setTab(tab);
-        else if (event.key.toLowerCase() === "j") desk.togglePanel();
-        else return;
-      } else if (isTyping(event.target)) {
-        return;
-      } else if (event.key === "/") {
+      if (account || strategies || desk.confirmation) return;
+      if (event.altKey || event.ctrlKey || event.metaKey || isTyping(event.target)) return;
+      if (event.key === "/") {
         symbol.current?.focus();
       } else if (event.key.toLowerCase() === "c") {
-        desk.setView(desk.view === "chain" ? "ruler" : "chain");
+        desk.setView(desk.view === "chain" ? "builder" : "chain");
       } else if (event.key === "Delete" && desk.selectedLeg !== null) {
         desk.removeLeg(desk.selectedLeg);
       } else if (event.key === "[" || event.key === "]") {
@@ -52,7 +51,7 @@ export function App({ desk }: { desk: Desk }) {
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  }, [desk, account]);
+  }, [desk, account, strategies]);
 
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
@@ -64,35 +63,28 @@ export function App({ desk }: { desk: Desk }) {
 
   return (
     <div className="workspace">
-      <Header desk={desk} symbolInput={symbol} openAccount={() => setAccount(true)} />
+      <Header
+        desk={desk}
+        symbolInput={symbol}
+        openAccount={() => setAccount(true)}
+        openStrategies={() => setStrategies(true)}
+      />
       {desk.token && !desk.token.connected && (
         <div className="first-run" role="status">
           Not connected to Schwab. Sign in or paste your token JSON using the user icon at the top right.
         </div>
       )}
       <div className="middle">
-        <section className={`builder view-${desk.view}`}>
-          <ExpiryStrip desk={desk} />
-          <div className="views">
-            {(["ruler", "chain"] as const).map((view) => (
-              <button
-                key={view}
-                className="button"
-                aria-pressed={desk.view === view}
-                onClick={() => desk.setView(view)}
-              >
-                {view === "ruler" ? "Ruler" : "Chain"}
-              </button>
-            ))}
+        <main className="builder">
+          <div className="market panel">
+            <Expirations desk={desk} />
+            {desk.view === "builder" && <Strikes desk={desk} places={places} />}
           </div>
-          {desk.view === "ruler" && <Ruler desk={desk} key={desk.marketView} />}
           <Stats desk={desk} />
           {desk.view === "chain" ? <Chain desk={desk} /> : <Payoff desk={desk} />}
-        </section>
+        </main>
         <SidePanel desk={desk} />
       </div>
-      <Portfolio desk={desk} />
-      <StatusBar desk={desk} />
       {desk.notice && (
         <div className="notice" role="alert">
           <span>{desk.notice}</span>
@@ -102,6 +94,7 @@ export function App({ desk }: { desk: Desk }) {
         </div>
       )}
       {desk.confirmation && <Dialog desk={desk} />}
+      {strategies && <StrategyModal key={desk.symbol} desk={desk} close={closeStrategies} />}
       {account && <TokenModal desk={desk} close={closeAccount} />}
     </div>
   );

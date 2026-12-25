@@ -51,7 +51,7 @@ fn quote_poll_distinguishes_zero_bid_from_missing_ask() {
     let quote = json!({
         "symbol": "SPXW  270115P06900000", "bid": 0, "ask": null, "last": null,
         "mark": 10000, "price": 10000, "change": null, "changePercent": null, "impliedVolatility": 0.125,
-        "delta": null, "theta": null, "quoteAt": 1798808400000_i64, "feed": "delayed"
+        "delta": null, "theta": null, "gamma": null, "vega": null, "rho": null, "volume": 12, "openInterest": null, "quoteAt": 1798808400000_i64, "feed": "delayed"
     });
     let response = round_trip::<QuotesResponse>(json!({
         "capturedAt": 1798808400000_i64,
@@ -74,7 +74,7 @@ fn chain_preserves_contract_metadata_and_underlying_quote() {
         "underlyingQuote": {
             "symbol": "$SPX", "bid": null, "ask": null, "last": 69_000_000,
             "mark": null, "price": 69_000_000, "change": null, "changePercent": null, "impliedVolatility": null,
-            "delta": null, "theta": null, "quoteAt": 1798808400000_i64, "feed": "live"
+            "delta": null, "theta": null, "gamma": null, "vega": null, "rho": null, "volume": 12, "openInterest": null, "quoteAt": 1798808400000_i64, "feed": "live"
         },
         "contracts": [{
             "contract": {
@@ -97,12 +97,20 @@ fn payoff_distinguishes_finite_unbounded_and_unknown_values() {
         "limit": {"effect": "credit", "price": 30000},
         "valuationAt": null,
         "ivMultiplier": 1.5,
-        "range": {"low": 68_000_000, "high": 70_000_000}
+        "range": {"low": 68_000_000, "high": 70_000_000},
+        "table": {"rows": 21, "columns": 12}
     }));
     let response = round_trip::<AnalyzeResponse>(json!({
         "averageIvBps": 1130,
         "market": null,
         "limitVsMid": -5000,
+        "chanceOfProfit": 0.625,
+        "greeks": {"delta": -1.5, "gamma": 0.25, "theta": 90.5, "vega": 12.0, "rho": 0.5},
+        "rangePercent": 1.5,
+        "table": {
+            "dates": [1798808400000_i64],
+            "rows": [{"spot": 69_000_000, "profitLossCents": [null]}]
+        },
         "asOf": 1798808400000_i64,
         "frontExpiryAt": null,
         "netDebitCents": -60000,

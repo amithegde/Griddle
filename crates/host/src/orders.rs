@@ -202,7 +202,19 @@ pub(crate) async fn preview(
     } else {
         None
     };
-    let result = analysis::evaluate(&session, &ticket, true, None, 1.0, None, false).await?;
+    let result = analysis::evaluate(
+        &session,
+        &ticket,
+        analysis::Options {
+            priced: true,
+            date: None,
+            iv_multiplier: 1.0,
+            span: None,
+            table: None,
+            chart: false,
+        },
+    )
+    .await?;
     let created_at = now();
     let front = result.front_expiry_at.ok_or_else(Failure::internal)?;
     if front <= created_at {

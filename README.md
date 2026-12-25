@@ -3,7 +3,8 @@
 Griddle is a Windows options trading app: a Rust backend with a TypeScript web
 UI served on this machine. It uses Schwab for streaming quotes, option chains,
 and order tracking, and includes a payoff chart with date and IV controls,
-order entry, legs, order history, and strategy groups. Orders are dry run by
+order entry, and legs. Its CLI also lists positions, order history, and
+strategy groups. Orders are dry run by
 default.
 
 | Path | Role |
