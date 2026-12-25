@@ -80,14 +80,15 @@ is stale.
 ### Sign-in
 
 - `POST /v1/schwab/sign-in` starts one pending attempt and returns Schwab's
-  authorization URL, which carries the app key. The web app opens it in a tab
-  with no opener.
+  authorization URL, which carries the app key. The web app opens it in a small
+  window with no opener.
 - While the attempt is pending, a TLS listener on `127.0.0.1` at the callback
   port accepts only `GET` for the callback path with the exact `Host`, and
   only with the attempt's `state`. Without one, its page asks the user to paste
   the address, and the attempt stays pending. It
   closes when the attempt succeeds, fails, is cancelled, or after five
-  minutes. Another program holding the port is reported.
+  minutes. Another program holding the port is reported. Its success page runs
+  one script, pinned by hash, that closes the window.
 - The callback URL is a canonical `https://127.0.0.1` or `https://localhost`
   URL without query or trailing slash. Schwab receives it exactly as entered.
 - The listener presents a self-signed certificate, saved encrypted and reused

@@ -54,14 +54,16 @@ Vertical budget, center column: expiry 56, ruler 112, stats 56, chart flex, slid
 | Over | `Sign-in expired` or `Access token expired` |
 | Other | `Not connected`, or `Token –` while the status is unknown |
 
+A working token is `pos`; `Not connected` and every failed state are `neg`. It is `warn` near expiry and after a renewal that got no answer.
+
 ### Schwab connection
 - App key and App secret, `Remember on this computer (encrypted)` (off by default), and `Forget saved credentials` when some are saved.
 - Callback URL, default `https://127.0.0.1:8182`, with a note to register it exactly and to expect a certificate warning. The browser remembers an edited one.
-- `Connect with Schwab` opens Schwab's page in a new tab. While pending: a waiting note, a link to Schwab's page in case no tab opened, and a field for the redirected address with `Finish sign-in`. The dialog and header update by themselves.
+- `Connect with Schwab` opens Schwab's page in a small popup window centred on the monitor, which the callback page closes once connected. While pending: a waiting note, a link to Schwab's page in case no window opened, and a field for the redirected address with `Finish sign-in`. The dialog and header update by themselves.
 - Paste box for the token JSON with `Connect token`.
 - When the access token is down and the sign-in is not over: what happened, how long the sign-in remains, and `Renew` with the app key and secret.
 - Secret fields are masked, have no autocomplete, and are cleared on submit. No secret is kept in the page or browser storage.
-- Status: access token issued and expiry, refresh grant issued and expiry (7 days), whether automatic refresh is possible (without app credentials, "Validity ends at access expiry"), last refresh result.
+- Status: access token issued and expiry, refresh grant issued and expiry (7 days), whether automatic refresh is possible (without app credentials, "Validity ends at access expiry"), last refresh result. Expiries, automatic refresh and the last result are `pos` when they work and `neg` when they do not. App credentials held only for this run are noted as reusable.
 - `Invalidate token` asks first and says Schwab accepts the token until it expires.
 - While disconnected, a banner tells the user to sign in or paste a token with the user icon.
 

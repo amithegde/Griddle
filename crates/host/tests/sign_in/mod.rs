@@ -133,14 +133,18 @@ fn parameters(started: &Value) -> std::collections::BTreeMap<String, String> {
 
 async fn visit(browser: reqwest::Client, address: String) -> (StatusCode, String) {
     let response = browser.get(address).send().await.unwrap();
+    // Only the connected page may run a script, the one that closes its window.
+    let policy = if response.status() == StatusCode::OK {
+        "default-src 'none'; frame-ancestors 'none'; \
+         script-src 'sha256-jqxtvDkBbRAl9Hpqv68WdNOieepg8tJSYu1xIy7zT34='"
+    } else {
+        "default-src 'none'; frame-ancestors 'none'"
+    };
     for (name, value) in [
         ("cache-control", "no-store"),
         ("referrer-policy", "no-referrer"),
         ("x-content-type-options", "nosniff"),
-        (
-            "content-security-policy",
-            "default-src 'none'; frame-ancestors 'none'",
-        ),
+        ("content-security-policy", policy),
     ] {
         assert_eq!(response.headers()[name], value, "{name}");
     }
@@ -182,6 +186,7 @@ async fn signing_in_connects_saves_on_request_and_reuses_the_certificate() {
     let (status, page) = visit(sign_in.browser(), address).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert!(page.contains("Connected"), "{page}");
+    assert!(page.contains("<script>window.close()</script>"), "{page}");
     assert!(!page.contains(CODE), "{page}");
 
     let form = sign_in.fixture.mock.token_form.lock().unwrap().clone();

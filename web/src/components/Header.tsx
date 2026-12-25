@@ -27,6 +27,13 @@ export function renewable(token: TokenStatus, now: number): number | null {
   return left > 0 ? left : null;
 }
 
+/**
+ * The last renewal got no usable answer, so the sign-in may be fine while no
+ * access token works.
+ */
+export const renewalUnanswered = (token: TokenStatus) =>
+  token.refreshAvailable && token.lastRefresh?.outcome === "failed";
+
 const accessOver = (token: TokenStatus, now: number) =>
   token.accessExpiresAt === null || token.accessExpiresAt <= now;
 
@@ -36,11 +43,11 @@ const accessOver = (token: TokenStatus, now: number) =>
  */
 export function tokenSummary(token: TokenStatus | null, now: number): [string, string] {
   if (!token) return ["Token –", "muted"];
-  if (!token.connected) return ["Not connected", "warn"];
+  if (!token.connected) return ["Not connected", "neg"];
   if (token.validUntil !== null && token.validUntil > now) {
     const soon = token.warnAt !== null && now >= token.warnAt;
     const what = token.refreshAvailable ? "Sign-in" : "Token";
-    return [`${what} ${duration(token.validUntil - now)}`, soon ? "warn" : "secondary"];
+    return [`${what} ${duration(token.validUntil - now)}`, soon || renewalUnanswered(token) ? "warn" : "pos"];
   }
   const signIn = renewable(token, now);
   const access = accessOver(token, now) ? "Access token expired" : "Access token rejected";

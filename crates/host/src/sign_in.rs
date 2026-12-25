@@ -39,12 +39,18 @@ const EXCHANGE_FAILED: &str =
 const SAVE_FAILED: &str = "Connected, but the app credentials could not be saved on this computer.";
 
 const CONNECTED_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Griddle</title>\
-<h1>Connected</h1><p>Close this tab and return to Griddle.</p>";
+<h1>Connected</h1><p>Close this window and return to Griddle.</p><script>window.close()</script>";
 const PASTE_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Griddle</title>\
 <h1>Not connected yet</h1><p>If Schwab just sent you here, copy this page's address and paste it \
 into Griddle to finish.</p>";
 const FAILED_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Griddle</title>\
-<h1>Not connected</h1><p>Close this tab and check Griddle.</p>";
+<h1>Not connected</h1><p>Close this window and check Griddle.</p>";
+
+const PAGE_POLICY: &str = "default-src 'none'; frame-ancestors 'none'";
+/// Also runs `CONNECTED_PAGE`'s script, named by its SHA-256. The page closes its
+/// own window because Schwab's pages may cut the app off from the one it opened.
+const CONNECTED_POLICY: &str = "default-src 'none'; frame-ancestors 'none'; \
+script-src 'sha256-jqxtvDkBbRAl9Hpqv68WdNOieepg8tJSYu1xIy7zT34='";
 
 #[derive(Default)]
 pub(crate) struct SignIns {
@@ -523,6 +529,11 @@ async fn answer(
             (StatusCode::BAD_REQUEST, FAILED_PAGE)
         }
     };
+    let policy = if status == StatusCode::OK {
+        CONNECTED_POLICY
+    } else {
+        PAGE_POLICY
+    };
     let mut response = Response::new(page.to_owned());
     *response.status_mut() = status;
     let headers = response.headers_mut();
@@ -531,10 +542,7 @@ async fn answer(
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; frame-ancestors 'none'",
-        ),
+        (header::CONTENT_SECURITY_POLICY, policy),
     ] {
         headers.insert(name, header::HeaderValue::from_static(value));
     }

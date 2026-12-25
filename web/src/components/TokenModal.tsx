@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { DEFAULT_CALLBACK_URL, type AppCredentialsSource, type TokenStatus } from "../api.gen";
 import type { Desk } from "../desk";
 import { duration, time, title, UNKNOWN } from "../format";
-import { renewable, tokenSummary } from "./Header";
+import { renewable, renewalUnanswered, tokenSummary } from "./Header";
 
 /** Fields are masked by style; a browser without it gets password inputs. */
 const masks =
@@ -11,6 +11,19 @@ const masks =
 
 /** The chosen callback URL is not a secret, so this browser remembers it. */
 const CALLBACK_KEY = "griddle.callback";
+
+/** Schwab's page gets a small window, centred on this monitor, rather than a tab. */
+function signInWindow(): string {
+  const width = 600;
+  const height = 700;
+  // The monitor's own origin is missing from the DOM types.
+  const screen = window.screen as Screen & { availLeft?: number; availTop?: number };
+  const centred = (origin: number | undefined, space: number, size: number) =>
+    (origin ?? 0) + Math.max(0, Math.round((space - size) / 2));
+  const left = centred(screen.availLeft, screen.availWidth, width);
+  const top = centred(screen.availTop, screen.availHeight, height);
+  return `popup,width=${width},height=${height},left=${left},top=${top}`;
+}
 
 const sources: Record<AppCredentialsSource, string> = {
   none: "no app credentials",
@@ -65,16 +78,16 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
     const callbackUrl = callback.current?.value.trim() ?? "";
     const request = { ...takeApp(), callbackUrl };
     // Opened now, while the click still allows it, and cut off from this page.
-    const tab = window.open("about:blank", "_blank");
-    if (tab) tab.opener = null;
+    const opened = window.open("about:blank", "_blank", signInWindow());
+    if (opened) opened.opener = null;
     void run(async () => {
       const started = await desk.signIn(request);
       if ("error" in started) {
-        tab?.close();
+        opened?.close();
         return started.error;
       }
       window.localStorage.setItem(CALLBACK_KEY, callbackUrl);
-      tab?.location.replace(started.url);
+      opened?.location.replace(started.url);
       return null;
     });
   };
@@ -165,9 +178,19 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
               The saved app credentials cannot be read. Enter them again, or forget them.
             </p>
           )}
+          {status?.appCredentials === "entered" && signInLeft === null ? (
+            <p className="pos small">
+              The app key and secret are held in the host's memory. Connect with Schwab reuses them
+              when these are empty.
+            </p>
+          ) : (
+            status?.appCredentials === "saved" &&
+            signInLeft === null && (
+              <p className="muted small">Saved credentials are used when these are empty.</p>
+            )
+          )}
           {saved && (
             <>
-              <p className="muted small">Saved credentials are used when these are empty.</p>
               <button
                 type="button"
                 className="button"
@@ -206,7 +229,7 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
             <p role="status">Waiting for Schwab. Finish signing in on its page.</p>
             {desk.signInPage && (
               <p className="small">
-                No new tab?{" "}
+                No sign-in window?{" "}
                 <a href={desk.signInPage} target="_blank" rel="noopener noreferrer">
                   Open Schwab's sign-in page
                 </a>
@@ -278,11 +301,30 @@ function Status({ token, now }: { token: TokenStatus | null; now: number }) {
   const [summary, tone] = tokenSummary(token, now);
   const when = (value: number | null | undefined) => time(value, "day");
   const connected = token?.connected === true;
-  const rows: [string, string][] = [
+  // Green while it works, red when it does not, yellow while that is unknown. An
+  // access token past its expiry is neither while the host can still renew it.
+  const down = !token?.validUntil || token.validUntil <= now;
+  const unanswered = connected && renewalUnanswered(token);
+  const access = !connected
+    ? ""
+    : down
+      ? "neg"
+      : unanswered
+        ? "warn"
+        : (token.accessExpiresAt ?? 0) > now
+          ? "pos"
+          : "";
+  const grant =
+    !connected || token.refreshExpiresAt === null
+      ? ""
+      : token.refreshExpiresAt > now
+        ? "pos"
+        : "neg";
+  const rows: [string, string, string?][] = [
     ["Access token issued", when(token?.accessIssuedAt)],
-    ["Access token expires", when(token?.accessExpiresAt)],
+    ["Access token expires", when(token?.accessExpiresAt), access],
     ["Refresh grant issued", when(token?.refreshIssuedAt)],
-    ["Refresh grant expires (7 days)", when(token?.refreshExpiresAt)],
+    ["Refresh grant expires (7 days)", when(token?.refreshExpiresAt), grant],
     [
       "Automatic refresh",
       !connected
@@ -290,12 +332,14 @@ function Status({ token, now }: { token: TokenStatus | null; now: number }) {
         : token.refreshAvailable
           ? `Yes, with ${sources[token.appCredentials]}`
           : "No. Validity ends at access expiry.",
+      !connected ? "" : !token.refreshAvailable || down ? "neg" : unanswered ? "warn" : "pos",
     ],
     [
       "Last refresh",
       token?.lastRefresh
         ? `${title(token.lastRefresh.outcome)} · ${when(token.lastRefresh.at)}`
         : UNKNOWN,
+      token?.lastRefresh ? (token.lastRefresh.outcome === "succeeded" ? "pos" : "neg") : "",
     ],
   ];
   return (
@@ -304,10 +348,10 @@ function Status({ token, now }: { token: TokenStatus | null; now: number }) {
         <dt>Status</dt>
         <dd className={tone}>{summary}</dd>
       </div>
-      {rows.map(([name, value]) => (
+      {rows.map(([name, value, rowTone]) => (
         <div key={name}>
           <dt>{name}</dt>
-          <dd>{value}</dd>
+          <dd className={rowTone}>{value}</dd>
         </div>
       ))}
     </dl>

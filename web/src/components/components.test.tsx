@@ -18,6 +18,7 @@ const mounted: (() => void)[] = [];
 afterEach(() => {
   for (const unmount of mounted.splice(0)) act(unmount);
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   window.localStorage.clear();
 });
 
@@ -68,7 +69,7 @@ function paste(host: HTMLElement) {
   return [token, ...fillApp(host)];
 }
 
-/** Stands in for the tab a browser opens. */
+/** Stands in for the window a browser opens. */
 function openedTab() {
   const tab = { opener: window as Window | null, location: { replace: vi.fn() }, close: vi.fn() };
   const open = vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
@@ -88,6 +89,8 @@ describe("sign in with Schwab", () => {
   it("opens Schwab's page from the click, without an opener, and keeps no secret", async () => {
     const { api, desk, storage } = workspace();
     const { tab, open } = openedTab();
+    // A second monitor, to the right of the first.
+    vi.stubGlobal("screen", { availLeft: 1920, availTop: 0, availWidth: 1920, availHeight: 1040 });
     let openedBeforeReply = false;
     api.on("POST", routes.SIGN_IN, () => {
       openedBeforeReply = open.mock.calls.length === 1 && tab.opener === null;
@@ -99,7 +102,11 @@ describe("sign in with Schwab", () => {
     await click(host, "Connect with Schwab");
 
     expect(openedBeforeReply).toBe(true);
-    expect(open).toHaveBeenCalledWith("about:blank", "_blank");
+    expect(open).toHaveBeenCalledWith(
+      "about:blank",
+      "_blank",
+      "popup,width=600,height=700,left=2580,top=170",
+    );
     expect(tab.location.replace).toHaveBeenCalledWith(SCHWAB);
     expect(api.sent("POST", routes.SIGN_IN)).toEqual([
       {
@@ -155,7 +162,7 @@ describe("sign in with Schwab", () => {
     expect(link()).toBeNull();
   });
 
-  it("closes the blank tab and says why when the host will not start", async () => {
+  it("closes the blank window and says why when the host will not start", async () => {
     const { api, desk } = workspace();
     const { tab } = openedTab();
     api.on("POST", routes.SIGN_IN, () => {
@@ -196,6 +203,29 @@ describe("sign in with Schwab", () => {
     expect(host.textContent).toContain("It expired.");
   });
 
+  it("colours what works and says the entered app key is still held", () => {
+    const { desk } = workspace();
+    desk.applyToken(tokenStatus({ refreshAvailable: true, appCredentials: "entered" }));
+    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const tones = () => [...host.querySelectorAll(".token-status dd")].map((dd) => dd.className);
+    expect(tones()).toEqual(["pos", "", "pos", "", "pos", "pos", ""]);
+    expect(host.textContent).toContain("held in the host's memory.");
+  });
+
+  it("shows no green for access that a renewal could not restore", () => {
+    const { desk } = workspace();
+    const unanswered = tokenStatus({
+      refreshAvailable: true,
+      appCredentials: "entered",
+      lastRefresh: { at: NOW, outcome: "failed" },
+    });
+    desk.applyToken(unanswered);
+    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const tones = [...host.querySelectorAll(".token-status dd")].map((dd) => dd.className);
+    expect(tones).toEqual(["warn", "", "warn", "", "pos", "warn", "neg"]);
+    expect(tokenSummary(unanswered, NOW)[1]).toBe("warn");
+  });
+
   it("forgets saved credentials", async () => {
     const { api, desk } = workspace();
     desk.applyToken(tokenStatus({ savedCredentials: true, appCredentials: "saved" }));
@@ -216,6 +246,28 @@ const EXPIRED = tokenStatus({
 });
 
 describe("an expired access token", () => {
+  it("shows red and promises no reuse once a renewal is refused", () => {
+    const { desk } = workspace();
+    desk.applyToken({
+      ...EXPIRED,
+      refreshAvailable: true,
+      appCredentials: "entered",
+      savedCredentials: true,
+      lastRefresh: { at: NOW, outcome: "rejected" },
+    });
+    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const tones = () => [...host.querySelectorAll(".token-status dd")].map((dd) => dd.className);
+    expect(tones()).toEqual(["neg", "", "neg", "", "pos", "neg", "neg"]);
+    expect(host.textContent).not.toContain("held in the host's memory. Connect");
+    expect(host.textContent).not.toContain("are used when these are empty");
+
+    const gone = workspace().desk;
+    gone.applyToken(tokenStatus({ connected: false, validUntil: null }));
+    const other = render(<TokenModal desk={gone} close={() => {}} />);
+    const rows = [...other.querySelectorAll(".token-status dd")].map((dd) => dd.className);
+    expect(rows).toEqual(["neg", "", "", "", "", "", ""]);
+  });
+
   it("says how long the sign-in remains and that the app key renews it", async () => {
     const { api, desk, storage } = workspace();
     desk.applyToken(EXPIRED);
@@ -262,7 +314,7 @@ describe("header token", () => {
       refreshAvailable: true,
       appCredentials: "saved",
     });
-    expect(tokenSummary(refreshing, NOW)).toEqual(["Sign-in 3d 0h", "secondary"]);
+    expect(tokenSummary(refreshing, NOW)).toEqual(["Sign-in 3d 0h", "pos"]);
   });
 });
 
@@ -335,7 +387,7 @@ describe("token modal", () => {
 describe("header token", () => {
   it("counts down, warns near expiry and names the missing states", () => {
     expect(tokenSummary(null, NOW)).toEqual(["Token –", "muted"]);
-    expect(tokenSummary(tokenStatus(), NOW)).toEqual(["Token 30:00", "secondary"]);
+    expect(tokenSummary(tokenStatus(), NOW)).toEqual(["Token 30:00", "pos"]);
     expect(tokenSummary(tokenStatus(), NOW + 1_500_000)).toEqual(["Token 5:00", "warn"]);
     expect(tokenSummary(tokenStatus({ refreshIssuedAt: null, refreshExpiresAt: null }), NOW + 1_800_000)).toEqual([
       "Access token expired",
@@ -343,7 +395,7 @@ describe("header token", () => {
     ]);
     expect(tokenSummary(tokenStatus({ connected: false }), NOW)).toEqual([
       "Not connected",
-      "warn",
+      "neg",
     ]);
   });
 });

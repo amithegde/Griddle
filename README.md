@@ -47,7 +47,7 @@ The page signs in with a single-use link. If it says it has no session, run
 The host starts disconnected. Register `https://127.0.0.1:8182` as a callback
 URL on your Schwab developer app, then click the user icon at the top right,
 enter the app key and app secret, and click **Connect with Schwab**. Sign in on
-the page that opens in a new tab.
+the page that opens in a small window, which closes once you are connected.
 
 - Schwab returns to a page Griddle serves on this computer with a certificate
   it made itself. The browser warns about it once: continue to the page. The
