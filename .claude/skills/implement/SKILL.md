@@ -5,7 +5,9 @@ description: Coordinates implementation and acceptance across work lanes. Use be
 
 # Implement
 
-1. Define the outcome, acceptance checks, and file ownership. Ask early for
+1. Define the outcome, its test scenarios
+   ([write-tests](../write-tests/SKILL.md)), acceptance checks, and file
+   ownership. Ask early for
    values only the user has. Keep bounded edits with the coordinator. Assign
    each delegated lane one implementer: Codex gpt-6.2-sol, or a Claude Sonnet
    subagent when Codex is unavailable or out of tokens. Give it exclusive write

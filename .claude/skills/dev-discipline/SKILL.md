@@ -5,6 +5,12 @@ description: Preserves invariants and verifies changes on the intended candidate
 
 # Development discipline
 
+## Before code
+
+- Follow [write-tests](../write-tests/SKILL.md): list the scenarios the change
+  can reach and the test for each, then write code. Bug fixes start with a
+  failing test. Hand the list to the reviewer with the change.
+
 ## Code
 
 - Trace a reachable input before adding a guard or knob. Search existing code,
@@ -49,8 +55,8 @@ description: Preserves invariants and verifies changes on the intended candidate
   Pass a check once per candidate, then rerun only what a later edit affects.
 - Run long commands only when their result can change the next step. Never
   build or prove into a new empty directory.
-- Prove a test fails without its guard only for order, auth, secret, and proof
-  guards. Run that one test, restore the guard, and rerun it. Use
+- Apart from bug fixes, prove a test fails without its guard only for order,
+  auth, secret, and proof guards. Run that one test, restore the guard, and rerun it. Use
   `verus-verification` for proof changes.
 - Check the build exit before using a test command that skips compilation.
   Ensure restored files get fresh modification times. Keep commands attached

@@ -6,8 +6,8 @@
 - Keep `griddle-core` pure and Verus-verified. Route floating-point pricing
   through `griddle-pricing`.
 - Keep secrets out of the repository and logs, and the Schwab token in host
-  memory only. Exercise order flows in dry run unless the user authorizes live
-  execution.
+  memory only, except for the export the user asks for. Exercise order flows in
+  dry run unless the user authorizes live execution.
 - Review the final candidate before declaring implementation complete.
   Publish only with user authorization.
 - Use `git grep` for tracked source. Use `rg` when untracked files matter.
@@ -22,7 +22,9 @@ Read the canonical skill before the corresponding work.
 | Creating or editing agent guidance | [write-guidance](.claude/skills/write-guidance/SKILL.md) |
 | Using the `griddle` CLI to drive the host | [griddle-cli](.claude/skills/griddle-cli/SKILL.md) |
 | Implementing a scoped change | [implement](.claude/skills/implement/SKILL.md) |
+| Adding, changing or reviewing anything visible in `web/` | [ux-design](.claude/skills/ux-design/SKILL.md) |
 | Editing code or running its checks | [dev-discipline](.claude/skills/dev-discipline/SKILL.md) |
+| Planning, writing or changing tests | [write-tests](.claude/skills/write-tests/SKILL.md) |
 | Reviewing or accepting implementation | [perform-code-review](.claude/skills/perform-code-review/SKILL.md) |
 | Reviewing a boundary crossing | [code-review-focus-areas](.claude/skills/code-review-focus-areas/SKILL.md) |
 | Changing verified code, specs, proofs, or trust | [verus-verification](.claude/skills/verus-verification/SKILL.md) |
