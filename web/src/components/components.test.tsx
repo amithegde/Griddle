@@ -165,7 +165,7 @@ describe("sign in with Schwab", () => {
     api.on("POST", routes.SIGN_IN, () => ({ authorizeUrl: SCHWAB, expiresAt: NOW + 300_000 }));
     const host = render(<SchwabSettings desk={desk} />);
     expect(host.textContent).toContain("App key and secret are saved on this computer.");
-    for (const name of ["App key", "App secret", "Remember"]) {
+    for (const name of ["App key", "App secret"]) {
       expect(() => field(host, name)).toThrow(`No field ${name}`);
     }
     await click(host, "Connect with Schwab");
@@ -174,11 +174,16 @@ describe("sign in with Schwab", () => {
       appKey: null, appSecret: null, remember: false, callbackUrl: "https://127.0.0.1:8182",
     }]);
 
+    act(() => field(host, "Remember this connection").click());
+    await click(host, "Connect with Schwab");
+    expect(api.sent("POST", routes.SIGN_IN)[1]).toMatchObject({
+      appKey: null, appSecret: null, remember: true,
+    });
+
     await click(host, "Change app credentials");
     const fields = fillApp(host);
-    field(host, "Remember").checked = true;
     await click(host, "Connect with Schwab");
-    expect(api.sent("POST", routes.SIGN_IN)[1]).toEqual({
+    expect(api.sent("POST", routes.SIGN_IN)[2]).toEqual({
       appKey: "fake-key", appSecret: "fake-secret", remember: true, callbackUrl: "https://127.0.0.1:8182",
     });
     expect(fields.map((input) => input.value)).toEqual(["", ""]);

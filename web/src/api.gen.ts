@@ -514,7 +514,7 @@ token: SecretText,
  */
 appKey: SecretText | null, appSecret: SecretText | null,
 /**
- * Save the app key and secret on this computer, encrypted.
+ * Save the connection and app credentials on this computer after Schwab accepts them.
  */
 remember: boolean, };
 
@@ -528,7 +528,7 @@ export type SignInRequest = {
  */
 appKey: SecretText | null, appSecret: SecretText | null,
 /**
- * Save them once Schwab has accepted them.
+ * Save the connection and app credentials once Schwab has accepted them.
  */
 remember: boolean,
 /**
@@ -574,7 +574,7 @@ export type TokenStatus = {
  */
 connectionId: string,
 /**
- * A pasted token is held in host memory.
+ * A Schwab token is held in host memory.
  */
 connected: boolean, accessIssuedAt: number | null, accessExpiresAt: number | null, refreshIssuedAt: number | null, refreshExpiresAt: number | null,
 /**
@@ -592,7 +592,15 @@ refreshAvailable: boolean, appCredentials: AppCredentialsSource,
 /**
  * App credentials are saved on this computer.
  */
-savedCredentials: boolean, lastRefresh: RefreshAttempt | null,
+savedCredentials: boolean,
+/**
+ * The current grant was saved in the user's encrypted store.
+ */
+savedSession: boolean,
+/**
+ * A saved token could not be deleted. Retry before restarting.
+ */
+savedSessionCleanupPending: boolean, lastRefresh: RefreshAttempt | null,
 /**
  * A pending sign-in expires at this time.
  */

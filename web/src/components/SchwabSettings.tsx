@@ -18,6 +18,7 @@ const masks =
 
 /** The chosen callback URL is not a secret, so this browser remembers it. */
 const CALLBACK_KEY = "griddle.callback";
+const REMEMBER_KEY = "griddle.schwab.remember";
 
 /** How long the button says it has copied. */
 const COPIED_MS = 2_000;
@@ -54,6 +55,10 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [editingApp, setEditingApp] = useState(false);
+  const [rememberChoice, setRememberChoice] = useState<boolean | null>(() => {
+    const saved = window.localStorage.getItem(REMEMBER_KEY);
+    return saved === null ? null : saved === "true";
+  });
   const [confirming, setConfirming] = useState(false);
   const [copied, setCopied] = useState(false);
   const open = useRef(true);
@@ -82,6 +87,11 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
     appSecret: take(appSecret.current),
     remember: remember.current?.checked ?? false,
   });
+
+  const chooseRemember = (enabled: boolean) => {
+    setRememberChoice(enabled);
+    window.localStorage.setItem(REMEMBER_KEY, String(enabled));
+  };
 
   const run = async (change: () => Promise<string | null>) => {
     setBusy(true);
@@ -211,8 +221,8 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
               (confirming ? (
                 <Callout tone="warn">
                   <p>
-                    Griddle will forget the token. Schwab is not told and accepts it until it
-                    expires.
+                    Griddle will remove the token from memory and this computer. Schwab accepts
+                    it until it expires.
                   </p>
                   <div className="flex gap-2">
                     <Button autoFocus onClick={() => setConfirming(false)}>
@@ -222,6 +232,7 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
                       disabled={busy}
                       onClick={() => {
                         setConfirming(false);
+                        chooseRemember(false);
                         void run(() => desk.invalidateToken());
                       }}
                     >
@@ -238,6 +249,18 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
                   Invalidate token…
                 </Button>
               ))}
+            {!desk.token?.connected && status?.savedSessionCleanupPending && (
+              <Button
+                className="self-start"
+                disabled={busy}
+                onClick={() => {
+                  chooseRemember(false);
+                  void run(() => desk.invalidateToken());
+                }}
+              >
+                Retry removing saved token
+              </Button>
+            )}
           </section>
           <section aria-label="Sign in">
             <form className={FORM} onSubmit={signIn} autoComplete="off">
@@ -270,8 +293,16 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
                   <Field label="App secret">
                     <Input ref={appSecret} {...hidden} />
                   </Field>
-                  <Checkbox ref={remember} label="Remember on this computer (encrypted)" />
                 </>
+              )}
+              <Checkbox
+                ref={remember}
+                label="Remember this connection (encrypted)"
+                checked={rememberChoice ?? (status?.savedSession === true)}
+                onChange={(event) => chooseRemember(event.target.checked)}
+              />
+              {status?.savedSession && (
+                <p className="text-sm text-muted">This connection is saved for the next restart.</p>
               )}
               <Checkbox
                 label="Refresh the access token automatically"
@@ -306,7 +337,10 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
                     <Button
                       type="button"
                       disabled={busy}
-                      onClick={() => void run(() => desk.forgetCredentials())}
+                      onClick={() => {
+                        chooseRemember(false);
+                        void run(() => desk.forgetCredentials());
+                      }}
                     >
                       Forget saved credentials
                     </Button>
@@ -373,8 +407,8 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
                 <p className="text-sm text-warn">This browser shows the pasted token as text.</p>
               )}
               <p className="text-xs text-muted">
-                The token stays in the host's memory and is lost when the host stops. Without an app
-                key and secret it cannot be refreshed.
+                To restore an imported token after a restart, enable Remember this connection
+                and provide a refresh token and the Schwab app credentials.
               </p>
               <Button className="self-start" disabled={busy}>
                 Import token

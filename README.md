@@ -44,7 +44,7 @@ The page signs in with a single-use link. If it says it has no session, run
 
 ## Connect to Schwab
 
-The host starts disconnected. Register `https://127.0.0.1:8182` as a callback
+To connect for the first time, register `https://127.0.0.1:8182` as a callback
 URL on your Schwab developer app, then click `Schwab` at the bottom left,
 enter the app key and app secret, and click **Connect with Schwab**. Sign in on
 the page that opens in a small window, which closes once you are connected.
@@ -57,12 +57,13 @@ the page that opens in a small window, which closes once you are connected.
 - Another callback URL works if it is `https://127.0.0.1` or
   `https://localhost`, has no trailing slash, and is registered exactly as
   entered.
-- **Remember on this computer** saves the app key and secret encrypted for your
-  Windows user. Afterwards, connecting takes only the button.
+- **Remember this connection (encrypted)** saves the app credentials and token
+  grant for your Windows user after Schwab accepts them. Griddle restores a
+  usable saved connection when the host starts.
 
-The token stays in the host's memory, so sign in again after a restart. Access
-tokens last 30 minutes and the sign-in lasts seven days. The host renews the
-access token when it has the app key and secret.
+The host renews the access token when Schwab data is requested and the access
+token is near expiry, including after a restart. Sign in again when the saved
+Schwab authorization ends.
 
 You can instead import a token JSON, for example from `schwab-tool`:
 

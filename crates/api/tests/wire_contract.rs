@@ -218,7 +218,7 @@ fn token_messages_redact_secrets_and_never_report_them() {
         "refreshIssuedAt": 1000, "refreshExpiresAt": null,
         "validUntil": 2000, "warnAt": 1700,
         "refreshAvailable": false, "appCredentials": "none",
-        "savedCredentials": true,
+        "savedCredentials": true, "savedSession": false, "savedSessionCleanupPending": false,
         "lastRefresh": {"at": 1500, "outcome": "authorizationRequired"},
         "signInExpiresAt": 3000, "signInError": null, "autoRefresh": true,
         "autoRefreshSeconds": 1500

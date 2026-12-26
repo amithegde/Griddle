@@ -70,7 +70,7 @@ pub struct SetTokenRequest {
     /// Enables refresh. Give both or neither.
     pub app_key: Option<SecretText>,
     pub app_secret: Option<SecretText>,
-    /// Save the app key and secret on this computer, encrypted.
+    /// Save the connection and app credentials on this computer after Schwab accepts them.
     #[serde(default)]
     pub remember: bool,
 }
@@ -93,7 +93,7 @@ pub struct SignInRequest {
     /// Give both, or neither to use the ones the host holds or has saved.
     pub app_key: Option<SecretText>,
     pub app_secret: Option<SecretText>,
-    /// Save them once Schwab has accepted them.
+    /// Save the connection and app credentials once Schwab has accepted them.
     #[serde(default)]
     pub remember: bool,
     /// Exactly as registered on the Schwab app: loopback https, no trailing slash.
@@ -143,7 +143,7 @@ pub struct AutoRefreshRequest {
 pub struct TokenStatus {
     /// Changes whenever a token is set or removed.
     pub connection_id: String,
-    /// A pasted token is held in host memory.
+    /// A Schwab token is held in host memory.
     pub connected: bool,
     pub access_issued_at: Option<UnixMillis>,
     pub access_expires_at: Option<UnixMillis>,
@@ -158,6 +158,12 @@ pub struct TokenStatus {
     pub app_credentials: AppCredentialsSource,
     /// App credentials are saved on this computer.
     pub saved_credentials: bool,
+    /// The current grant was saved in the user's encrypted store.
+    #[serde(default)]
+    pub saved_session: bool,
+    /// A saved token could not be deleted. Retry before restarting.
+    #[serde(default)]
+    pub saved_session_cleanup_pending: bool,
     pub last_refresh: Option<RefreshAttempt>,
     /// A pending sign-in expires at this time.
     pub sign_in_expires_at: Option<UnixMillis>,

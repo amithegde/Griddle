@@ -6,9 +6,9 @@
   [architecture.md](docs/architecture.md).
 - Keep `griddle-core` pure and Verus-verified. Route floating-point pricing
   through `griddle-pricing`.
-- Keep secrets out of the repository and logs, and the Schwab token in host
-  memory only, except for the export the user asks for. Exercise order flows with
-  Paper or a mock broker unless the user authorizes live execution.
+- Keep secrets out of the repository and logs. Follow the Schwab token
+  [storage and export rules](docs/architecture.md#schwab-token). Exercise order
+  flows with Paper or a mock broker unless the user authorizes live execution.
 - Review the final candidate before declaring implementation complete.
   Publish only with user authorization.
 - Use `git grep` for tracked source. Use `rg` when untracked files matter.

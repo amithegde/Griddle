@@ -49,8 +49,7 @@ is stale.
   exchanges the code for a session token, and keeps that in `localStorage`.
   Minting a code requires the API token. Sessions are bounded in number and
   end when the host stops. No cookies.
-- Keep the Schwab token in host memory only, unless the user exports it. See
-  [token handling](#schwab-token).
+- Follow the Schwab [storage and export rules](#schwab-token).
 - Show every time a person reads in America/New_York and label it ET: the web
   app, CLI tables, and `schwab-tool` diagnostics. Count days and pick market
   dates on the ET calendar. Storage, the HTTP contract, and CLI JSON use UTC
@@ -59,8 +58,9 @@ is stale.
   broker links, fills, order history, strategy groups, the user's settings, and
   [job history](#background-jobs) locally. `user_version` numbers the schema; the host migrates an earlier one
   at startup and refuses a later one.
-- Keep stored app credentials under `%LOCALAPPDATA%\Griddle\secrets\` encrypted
-  with `CryptProtectData` in current-user scope with no optional entropy. Keep
+- Keep stored Schwab credentials and session grants under
+  `%LOCALAPPDATA%\Griddle\secrets\` encrypted with `CryptProtectData` in
+  current-user scope with no optional entropy. Keep
   plaintext secrets and authorization headers out of repository files and
   logs.
 - Record verified and unverified dependencies in the
@@ -76,26 +76,38 @@ waits for it, and its failure changes nothing else.
 
 ## Schwab token
 
-- The host starts disconnected. A session or API token holder signs in on
-  Schwab's page or pastes a token, reads its status, or removes it through
-  `/v1/token`. Status carries no token text.
+- On startup, the host restores a remembered grant with usable access or
+  refresh and its matching saved app credentials. The first Schwab request
+  refreshes access if needed. A missing, expired, or unreadable saved grant
+  leaves the host disconnected. Sign in on Schwab's page or import a token.
+  Read or remove it through `/v1/token`. Status reports whether the current
+  connection is saved.
 - `POST /v1/token/export` returns the token JSON, without app credentials, so
   that the user can move it to another host. It is the only response that
   carries the token. The web app calls it on a click and passes the text to the
   clipboard without showing or keeping it.
-- Otherwise never write the token to disk, logs, error text, responses, or
-  browser storage, and write app credentials only encrypted, when the user asks to
-  remember them. Wrap both in types that redact `Debug` and zero their memory
-  on drop. Copies made by libraries and the operating system are not
-  controlled.
+- Keep the grant in host memory by default. Remembering it is opt-in and
+  requires a successful Schwab authorization or refresh with the app
+  credentials. The encrypted app and grant files use a matching session ID
+  so a partial write cannot pair them with an earlier connection. Refreshes
+  update the saved grant, including rotated refresh tokens. A failed write
+  leaves the renewed grant usable in memory and reports the storage failure.
+- Keep the token and app secret out of logs, telemetry, error text, browser
+  storage, and responses other than the token export. Wrap secrets in types
+  that redact `Debug` and zero their memory on drop. Copies made by libraries
+  and the operating system are not controlled.
 - Setting or removing a token starts a new broker connection: stop the
   streamer, drop account, position, and quote caches, and refuse previews made
   earlier. A refresh still in flight cannot restore the earlier token.
 - Adding the app key and secret to a connected token keeps the connection and
   renews the access token at once. They are kept or saved only if Schwab
   accepts them.
-- Removing the token only makes Griddle forget it. Griddle calls no Schwab
-  revocation endpoint.
+- Removing the token clears it from memory and deletes the saved grant. If
+  disk cleanup fails, record the pending removal in SQLite, skip restoration
+  on startup, and let the user retry.
+  Forgetting saved app credentials deletes both encrypted files. In-flight
+  refreshes cannot write either back. Griddle calls no Schwab revocation
+  endpoint.
 - A request refreshes an access token about to expire. With the stored setting
   `autoRefresh`, set through `POST /v1/token/auto-refresh` or the job's
   schedule and off by default, a [job](#background-jobs) also refreshes it

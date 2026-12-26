@@ -2,7 +2,7 @@
 //! races between an attempt and other token changes.
 use std::path::PathBuf;
 
-use griddle_schwab::{DpapiStore, TlsIdentity};
+use griddle_schwab::{AppCredentials, DpapiStore, MemoryStore, TlsIdentity};
 use tokio::{net::TcpStream, time::timeout};
 
 use super::{security::*, *};
@@ -202,6 +202,7 @@ async fn signing_in_connects_saves_on_request_and_reuses_the_certificate() {
     assert_eq!(after["refreshAvailable"], true);
     assert_eq!(after["appCredentials"], "entered");
     assert_eq!(after["savedCredentials"], true);
+    assert_eq!(after["savedSession"], true);
     assert_eq!(after["signInExpiresAt"], Value::Null);
     assert_eq!(after["signInError"], Value::Null);
     assert!(!sign_in.listening().await);
@@ -213,7 +214,7 @@ async fn signing_in_connects_saves_on_request_and_reuses_the_certificate() {
     }
     assert_no_secret_on_disk(sign_in.fixture.directory.path());
 
-    // After a restart the saved credentials and certificate are enough.
+    // The current grant is already available after a restart.
     let certificate = sign_in.identity().certificate.clone();
     let browser = sign_in.browser();
     let SignIn {
@@ -231,6 +232,11 @@ async fn signing_in_connects_saves_on_request_and_reuses_the_certificate() {
         app,
         port,
     };
+    let restored = sign_in.status().await;
+    assert_eq!(restored["connected"], true);
+    assert_eq!(restored["savedSession"], true);
+    assert_eq!(restored["appCredentials"], "saved");
+    assert_ne!(restored["connectionId"], after["connectionId"]);
     let (status, started) = sign_in
         .send(api::routes::SIGN_IN, Some(sign_in.body(false, false)))
         .await;
@@ -245,6 +251,12 @@ async fn signing_in_connects_saves_on_request_and_reuses_the_certificate() {
     );
     assert_eq!(visit(browser, address).await.0, StatusCode::OK);
     assert_eq!(sign_in.status().await["appCredentials"], "saved");
+    assert_eq!(sign_in.status().await["savedSession"], false);
+    assert!(
+        !secrets(&sign_in.fixture)
+            .join("schwab-session.dpapi")
+            .exists()
+    );
 
     let (status, forgotten) = request(
         &sign_in.app,
@@ -259,6 +271,141 @@ async fn signing_in_connects_saves_on_request_and_reuses_the_certificate() {
         .send(api::routes::SIGN_IN, Some(sign_in.body(false, false)))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+fn seed_remembered_expired_access(fixture: &Fixture) {
+    let issued = Utc::now() - chrono::Duration::hours(1);
+    let grant = TokenGrant::parse(&pasted(ACCESS, Some(REFRESH), issued)).unwrap();
+    let store = MemoryStore::new(Some(grant), None, Some(DpapiStore::at(secrets(fixture))));
+    store
+        .remember(&AppCredentials::new(APP_KEY, APP_SECRET).unwrap())
+        .unwrap();
+}
+
+fn hold_saved_auth_lock(fixture: &Fixture) -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(secrets(fixture).join("schwab-auth.lock"))
+        .unwrap();
+    file.try_lock().unwrap();
+    file
+}
+
+#[tokio::test]
+async fn disconnect_disables_restore_when_the_saved_token_cannot_be_removed_yet() {
+    let fixture = Fixture::new().await;
+    seed_remembered_expired_access(&fixture);
+    let host = open(&fixture);
+    let app = fixture.router(&host);
+    let lock = hold_saved_auth_lock(&fixture);
+    let stopped = ok(&app, delete(api::routes::TOKEN, &fixture)).await;
+    assert_eq!(stopped["connected"], false);
+    assert_eq!(stopped["savedSessionCleanupPending"], true);
+    assert!(secrets(&fixture).join("schwab-session.dpapi").exists());
+
+    drop((lock, app, host));
+    let app = fixture.router(&open(&fixture));
+    let restarted = ok(&app, fixture.request(api::routes::TOKEN, None)).await;
+    assert_eq!(restarted["connected"], false);
+    assert_eq!(restarted["savedSessionCleanupPending"], true);
+    let cleared = ok(&app, delete(api::routes::TOKEN, &fixture)).await;
+    assert_eq!(cleared["savedSessionCleanupPending"], false);
+    assert!(!secrets(&fixture).join("schwab-session.dpapi").exists());
+}
+
+#[tokio::test]
+async fn a_completed_sign_in_connects_even_when_the_previous_saved_session_is_locked() {
+    let fixture = Fixture::new().await;
+    seed_remembered_expired_access(&fixture);
+    let host = open(&fixture);
+    let app = fixture.router(&host);
+    let sign_in = SignIn {
+        fixture,
+        host,
+        app,
+        port: free_port(),
+    };
+    let before = sign_in.status().await;
+    let state = sign_in.start().await;
+    let lock = hold_saved_auth_lock(&sign_in.fixture);
+    let address = format!("{}/?code={CODE}&state={state}", sign_in.callback());
+    assert_eq!(visit(sign_in.browser(), address).await.0, StatusCode::OK);
+    let after = sign_in.status().await;
+    assert_ne!(after["connectionId"], before["connectionId"]);
+    assert_eq!(after["connected"], true);
+    assert_eq!(after["savedSessionCleanupPending"], true);
+    assert_eq!(after["signInExpiresAt"], Value::Null);
+    assert!(after["signInError"].is_string());
+    drop(lock);
+}
+
+#[tokio::test]
+async fn a_restored_connection_refreshes_on_demand_and_remembers_the_rotated_grant() {
+    let fixture = Fixture::new().await;
+    seed_remembered_expired_access(&fixture);
+    let quotes = format!("{}?symbols=SPX", api::routes::QUOTES);
+    let host = open(&fixture);
+    let app = fixture.router(&host);
+    let before = ok(&app, fixture.request(api::routes::TOKEN, None)).await;
+    assert_eq!(before["savedSession"], true);
+    assert!(before["accessExpiresAt"].as_i64().unwrap() < Utc::now().timestamp_millis());
+    assert_eq!(fixture.mock.refreshes.load(Ordering::SeqCst), 0);
+    let data = ok(&app, fixture.request(&quotes, None)).await;
+    assert_eq!(data["quotes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        fixture.mock.token_form.lock().unwrap()["refresh_token"],
+        REFRESH
+    );
+    let refreshed = ok(&app, fixture.request(api::routes::TOKEN, None)).await;
+    assert_eq!(refreshed["savedSession"], true);
+    assert_eq!(refreshed["lastRefresh"]["outcome"], "succeeded");
+    assert!(refreshed["accessExpiresAt"].as_i64().unwrap() > Utc::now().timestamp_millis());
+    assert_no_secret_on_disk(fixture.directory.path());
+
+    drop((app, host));
+    let host = open(&fixture);
+    let app = fixture.router(&host);
+    let restored = ok(&app, fixture.request(api::routes::TOKEN, None)).await;
+    assert_eq!(restored["savedSession"], true);
+    assert_eq!(restored["accessExpiresAt"], refreshed["accessExpiresAt"]);
+    ok(&app, fixture.request(&quotes, None)).await;
+    assert_eq!(fixture.mock.refreshes.load(Ordering::SeqCst), 1);
+
+    let forgotten = ok(&app, delete(api::routes::TOKEN, &fixture)).await;
+    assert_eq!(forgotten["connected"], false);
+    assert_eq!(forgotten["savedSession"], false);
+    assert_eq!(forgotten["savedCredentials"], true);
+    assert!(!secrets(&fixture).join("schwab-session.dpapi").exists());
+
+    drop((app, host));
+    let app = fixture.router(&open(&fixture));
+    let disconnected = ok(&app, fixture.request(api::routes::TOKEN, None)).await;
+    assert_eq!(disconnected["connected"], false);
+    assert_eq!(disconnected["savedCredentials"], true);
+}
+
+#[tokio::test]
+async fn schwab_revoking_a_remembered_grant_clears_the_restart_token() {
+    let fixture = Fixture::new().await;
+    seed_remembered_expired_access(&fixture);
+    *fixture.mock.token_failure.lock().unwrap() = Some((400, "invalid_grant"));
+    let host = open(&fixture);
+    let app = fixture.router(&host);
+    let quotes = format!("{}?symbols=SPX", api::routes::QUOTES);
+    let (status, error) = request(&app, fixture.request(&quotes, None)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error["code"], "brokerAuthRequired");
+    let rejected = ok(&app, fixture.request(api::routes::TOKEN, None)).await;
+    assert_eq!(rejected["lastRefresh"]["outcome"], "authorizationRequired");
+    assert_eq!(rejected["savedSession"], false);
+    assert!(!secrets(&fixture).join("schwab-session.dpapi").exists());
+
+    drop((app, host));
+    let app = fixture.router(&open(&fixture));
+    let status = ok(&app, fixture.request(api::routes::TOKEN, None)).await;
+    assert_eq!(status["connected"], false);
+    assert_eq!(status["savedCredentials"], true);
 }
 
 #[tokio::test]
@@ -607,14 +754,9 @@ async fn forgetting_during_a_sign_in_keeps_the_credentials_forgotten() {
 #[tokio::test]
 async fn forgetting_during_a_renewal_keeps_the_credentials_forgotten() {
     let fixture = Fixture::new().await;
+    seed_remembered_expired_access(&fixture);
     let host = open(&fixture);
     let app = fixture.router(&host);
-    let issued = Utc::now() - chrono::Duration::days(4);
-    let token = json!({"token": pasted(ACCESS, Some("pasted-refresh-grant"), issued)});
-    assert_eq!(
-        request(&app, paste(&fixture, token)).await.0,
-        StatusCode::OK
-    );
 
     fixture.mock.hold_next_refresh.store(true, Ordering::SeqCst);
     let add = fixture.request(
@@ -628,12 +770,43 @@ async fn forgetting_during_a_renewal_keeps_the_credentials_forgotten() {
     // The answer carries token status, which waits for the renewal.
     let forgetting = app.clone();
     let forgotten = tokio::spawn(async move { request(&forgetting, forget).await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    timeout(Duration::from_secs(3), async {
+        while secrets(&fixture).join("schwab-app.dpapi").exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     fixture.mock.release_refresh.notify_one();
 
     assert_eq!(renewal.await.unwrap().0, StatusCode::OK);
     assert_eq!(forgotten.await.unwrap().0, StatusCode::OK);
     assert!(!secrets(&fixture).join("schwab-app.dpapi").exists());
+    assert!(!secrets(&fixture).join("schwab-session.dpapi").exists());
+}
+
+#[tokio::test]
+async fn remembering_an_import_requires_schwab_to_accept_its_refresh() {
+    let fixture = Fixture::new().await;
+    let host = open(&fixture);
+    let app = fixture.router(&host);
+    let import = || {
+        paste(
+            &fixture,
+            json!({
+                "token": pasted(ACCESS, Some(REFRESH), Utc::now()),
+                "appKey": APP_KEY, "appSecret": APP_SECRET, "remember": true,
+            }),
+        )
+    };
+    fixture.mock.refuse_token.store(true, Ordering::SeqCst);
+    assert_eq!(request(&app, import()).await.0, StatusCode::BAD_REQUEST);
+    assert!(!secrets(&fixture).join("schwab-app.dpapi").exists());
+    assert!(!secrets(&fixture).join("schwab-session.dpapi").exists());
+    fixture.mock.refuse_token.store(false, Ordering::SeqCst);
+    let remembered = ok(&app, import()).await;
+    assert_eq!(remembered["savedSession"], true);
+    assert_eq!(remembered["lastRefresh"]["outcome"], "succeeded");
 }
 
 #[tokio::test]

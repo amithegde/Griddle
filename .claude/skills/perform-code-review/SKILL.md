@@ -33,6 +33,6 @@ description: Reviews a change through evidence-based Rust, Verus, and web lanes.
 | WEB | Review, submit, cancel, stale, and unknown states in `web/`; no pricing, payoff, order, or money rules beyond formatting and chart scaling; generated types current |
 | UX | [ux-design](../ux-design/SKILL.md) for a visible change: shared components, theme tokens, charts, keyboard, empty and unknown states |
 | AUTH | Browser sign-in, session and API token scope, Host and Origin checks, response headers, the Schwab callback listener |
-| SECRET | The Schwab token stays in host memory and leaves only through the export route; app credentials reach disk only encrypted and on request; neither reaches logs, errors, any other response, or browser storage |
+| SECRET | Schwab credentials follow the [storage and export rules](../../../docs/architecture.md#schwab-token), including opt-in encryption and revocation of saved sessions |
 | HYGIENE | Dead paths, duplication, and warnings |
 | GAP | Missing wiring, callers, or acceptance requirements |

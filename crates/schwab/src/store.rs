@@ -216,15 +216,22 @@ pub enum AppSource {
     Unreadable,
 }
 
-/// The token grant, held only in process memory. App credentials entered by the
-/// user take precedence over the saved ones.
+/// The active grant. App credentials entered by the user take precedence over
+/// saved ones. Only a remembered connection writes later grants to disk.
 #[derive(Default)]
 pub struct MemoryStore {
-    grant: Mutex<Option<TokenGrant>>,
+    grant: Mutex<GrantSlot>,
     app: Mutex<Option<AppCredentials>>,
     saved: Option<DpapiStore>,
     locked: Arc<AtomicBool>,
     revoked: AtomicBool,
+}
+
+#[derive(Default)]
+struct GrantSlot {
+    grant: Option<TokenGrant>,
+    session_id: Option<String>,
+    save_failed: bool,
 }
 
 struct MemoryLock(Arc<AtomicBool>);
@@ -244,11 +251,85 @@ impl MemoryStore {
         saved: Option<DpapiStore>,
     ) -> Self {
         Self {
-            grant: Mutex::new(grant),
+            grant: Mutex::new(GrantSlot {
+                grant,
+                ..GrantSlot::default()
+            }),
             app: Mutex::new(app),
             saved,
             ..Self::default()
         }
+    }
+
+    /// Restores only a remembered grant bound to the saved application and
+    /// still usable by access or refresh. An unreadable file cannot stop startup.
+    pub fn restore(saved: Option<DpapiStore>) -> Self {
+        let mut store = Self::new(None, None, saved);
+        match store.saved.as_ref().map(DpapiStore::load_session) {
+            Some(Ok(Some(session))) => {
+                store.grant = Mutex::new(GrantSlot {
+                    grant: Some(session.grant),
+                    session_id: Some(session.id),
+                    save_failed: false,
+                });
+            }
+            Some(Err(_)) => tracing::warn!("Could not restore the saved Schwab connection"),
+            _ => {}
+        }
+        store
+    }
+
+    /// Commits credentials and a grant already accepted by Schwab. Subsequent
+    /// refreshes may update only this saved session.
+    pub fn remember(&self, app: &AppCredentials) -> Result<(), Error> {
+        let mut slot = self.slot();
+        let grant = slot.grant.as_ref().ok_or(Error::AuthorizationRequired)?;
+        let saved = self
+            .saved
+            .as_ref()
+            .ok_or(Error::Store("no protected store"))?;
+        let session = SavedSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            grant: grant.clone(),
+        };
+        let saved = saved.save_session(app, &session);
+        slot.save_failed = saved.is_err();
+        saved?;
+        slot.session_id = Some(session.id);
+        Ok(())
+    }
+
+    /// Deletes the restart token under the same lock used by refresh writers.
+    /// The application's saved key and secret can still be used for a new sign-in.
+    pub fn forget_session(&self) -> Result<(), Error> {
+        let mut slot = self.slot();
+        slot.session_id = None;
+        slot.save_failed = false;
+        if let Some(saved) = &self.saved {
+            saved.forget_session()?;
+        }
+        Ok(())
+    }
+
+    /// Removes the saved application and restart token. The active grant and
+    /// any credentials entered for this process stay in memory.
+    pub fn forget_saved_app(&self) -> Result<(), Error> {
+        let mut slot = self.slot();
+        slot.session_id = None;
+        slot.save_failed = false;
+        if let Some(saved) = &self.saved {
+            saved.forget_app()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the active grant can be restored, and whether saving it failed.
+    pub fn remembered(&self) -> (bool, bool) {
+        let slot = self.slot();
+        (
+            slot.session_id.is_some() && !slot.save_failed,
+            slot.save_failed,
+        )
     }
 
     /// Drops the grant and refuses every later load or save, so work that was
@@ -256,26 +337,27 @@ impl MemoryStore {
     pub fn revoke(&self) {
         let mut grant = self.slot();
         self.revoked.store(true, Ordering::SeqCst);
-        *grant = None;
+        *grant = GrantSlot::default();
     }
 
     /// Uses `app` from now on. A refusal of the earlier credentials no longer
     /// delays a refresh.
     pub fn set_app(&self, app: AppCredentials) {
         *self.entered() = Some(app);
-        if let Some(grant) = self.slot().as_mut() {
+        if let Some(grant) = self.slot().grant.as_mut() {
             grant.refresh_probe_after = None;
         }
     }
 
     pub fn has_grant(&self) -> bool {
-        self.slot().is_some()
+        self.slot().grant.is_some()
     }
 
     /// Whether the sign-in behind the token has not ended, so that app
     /// credentials could renew its access.
     pub fn sign_in_lasts(&self) -> bool {
         self.slot()
+            .grant
             .as_ref()
             .and_then(refresh_expiry)
             .is_some_and(|expiry| expiry > Utc::now())
@@ -296,7 +378,7 @@ impl MemoryStore {
         self.app.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn slot(&self) -> MutexGuard<'_, Option<TokenGrant>> {
+    fn slot(&self) -> MutexGuard<'_, GrantSlot> {
         self.grant.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -311,7 +393,7 @@ impl TokenStore for MemoryStore {
     }
 
     fn load_grant(&self) -> Result<Option<TokenGrant>, Error> {
-        Ok(self.slot().clone())
+        Ok(self.slot().grant.clone())
     }
 
     fn save_grant(&self, grant: &TokenGrant) -> Result<(), Error> {
@@ -319,7 +401,22 @@ impl TokenStore for MemoryStore {
         if self.revoked() {
             return Err(Error::AuthorizationRequired);
         }
-        *slot = Some(grant.clone());
+        if let (Some(id), Some(saved)) = (&slot.session_id, &self.saved) {
+            match saved.update_session(id, grant) {
+                Ok(kept) => {
+                    if !kept {
+                        slot.session_id = None;
+                    }
+                    slot.save_failed = false;
+                }
+                Err(_) => {
+                    // Retain the new access and refresh even when storage is unavailable.
+                    slot.save_failed = true;
+                    tracing::warn!("Could not update the saved Schwab connection");
+                }
+            }
+        }
+        slot.grant = Some(grant.clone());
         Ok(())
     }
 
@@ -365,8 +462,24 @@ impl Drop for TlsIdentity {
     }
 }
 
-/// DPAPI storage for the app key and secret and the callback certificate. Token
-/// grants are never written.
+const APP_FILE: &str = "schwab-app.dpapi";
+const SESSION_FILE: &str = "schwab-session.dpapi";
+
+#[derive(Serialize, Deserialize)]
+struct SavedApp {
+    #[serde(flatten)]
+    app: AppCredentials,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedSession {
+    id: String,
+    grant: TokenGrant,
+}
+
+/// Current-user DPAPI storage for the app, an opted-in grant, and the callback certificate.
 #[derive(Clone)]
 pub struct DpapiStore {
     directory: PathBuf,
@@ -386,11 +499,13 @@ impl DpapiStore {
 
     pub fn save_app(&self, app: &AppCredentials) -> Result<(), Error> {
         app.validate()?;
-        self.save("schwab-app.dpapi", app)
+        let _guard = self.auth_lock()?;
+        self.remove(SESSION_FILE)?;
+        self.save(APP_FILE, app)
     }
 
     pub fn load_app(&self) -> Result<Option<AppCredentials>, Error> {
-        let app: Option<AppCredentials> = self.load("schwab-app.dpapi")?;
+        let app: Option<AppCredentials> = self.load(APP_FILE)?;
         if let Some(app) = &app {
             app.validate()
                 .map_err(|_| Error::Store("invalid encrypted app credentials"))?;
@@ -400,11 +515,99 @@ impl DpapiStore {
 
     /// Whether app credentials are saved, readable or not.
     pub fn has_app(&self) -> bool {
-        self.directory.join("schwab-app.dpapi").exists()
+        self.directory.join(APP_FILE).exists()
     }
 
     pub fn forget_app(&self) -> Result<(), Error> {
-        match fs::remove_file(self.directory.join("schwab-app.dpapi")) {
+        let _guard = self.auth_lock()?;
+        self.remove(SESSION_FILE)?;
+        self.remove(APP_FILE)
+    }
+
+    fn auth_lock(&self) -> Result<Box<dyn GrantLock>, Error> {
+        self.try_named_lock("schwab-auth.lock")?
+            .ok_or(Error::Store("the saved Schwab connection is in use"))
+    }
+
+    fn save_session(&self, app: &AppCredentials, session: &SavedSession) -> Result<(), Error> {
+        app.validate()?;
+        let _guard = self.auth_lock()?;
+        // Publishing the matching ID last makes an interrupted pair unreadable as a session.
+        self.save(SESSION_FILE, session)?;
+        self.save(
+            APP_FILE,
+            &SavedApp {
+                app: app.clone(),
+                session_id: Some(session.id.clone()),
+            },
+        )
+    }
+
+    fn load_session(&self) -> Result<Option<SavedSession>, Error> {
+        // Older installations have just the key and secret.
+        let Some(saved) = self.load::<SavedApp>(APP_FILE)? else {
+            return Ok(None);
+        };
+        let Some(id) = saved.session_id else {
+            return Ok(None);
+        };
+        saved.app.validate()?;
+        let Some(session) = self.load::<SavedSession>(SESSION_FILE)? else {
+            return Ok(None);
+        };
+        if session.id != id {
+            return Ok(None);
+        }
+        let grant = session.grant.validated()?;
+        let now = Utc::now();
+        let usable = [access_expiry(&grant), refresh_expiry(&grant)]
+            .into_iter()
+            .flatten()
+            .any(|until| until > now);
+        Ok(usable.then_some(SavedSession { id, grant }))
+    }
+
+    fn update_session(&self, id: &str, grant: &TokenGrant) -> Result<bool, Error> {
+        let _guard = self.auth_lock()?;
+        if self
+            .load::<SavedApp>(APP_FILE)?
+            .and_then(|saved| saved.session_id)
+            .as_deref()
+            != Some(id)
+        {
+            return Ok(false);
+        }
+        if grant.token_dictionary.access_token.is_blank()
+            && grant.token_dictionary.refresh_token.is_none()
+        {
+            self.remove(SESSION_FILE)?;
+            return Ok(false);
+        }
+        self.save(
+            SESSION_FILE,
+            &SavedSession {
+                id: id.to_owned(),
+                grant: grant.clone(),
+            },
+        )?;
+        Ok(true)
+    }
+
+    fn forget_session(&self) -> Result<(), Error> {
+        if !self
+            .directory
+            .join(SESSION_FILE)
+            .try_exists()
+            .map_err(|_| Error::Store("could not inspect encrypted file"))?
+        {
+            return Ok(());
+        }
+        let _guard = self.auth_lock()?;
+        self.remove(SESSION_FILE)
+    }
+
+    fn remove(&self, name: &str) -> Result<(), Error> {
+        match fs::remove_file(self.directory.join(name)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 Err(Error::Store("could not remove encrypted file"))
             }

@@ -105,7 +105,6 @@ async fn serve(args: Args, directory: &Path, telemetry: Telemetry) -> Outcome {
     host.start_jobs();
     tracing::info!(name: "host.started", "The host started");
     println!("Griddle listening on {address}");
-    println!("Not connected to Schwab. Connect using the Schwab button in the web app.");
     if args.open {
         let url = format!(
             "http://{address}/#code={}",

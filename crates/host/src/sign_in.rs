@@ -37,7 +37,10 @@ const EXPIRED: &str = "The sign-in expired. Start it again.";
 const REFUSED: &str = "Schwab did not approve the sign-in.";
 const EXCHANGE_FAILED: &str =
     "Schwab did not accept the sign-in. Check the app key, secret and callback URL.";
-const SAVE_FAILED: &str = "Connected, but the app credentials could not be saved on this computer.";
+pub(crate) const SAVE_FAILED: &str =
+    "Connected, but the Schwab connection could not be saved on this computer.";
+const CLEANUP_FAILED: &str = "Could not remove the saved Schwab token. Retry removal.";
+pub(crate) const SESSION_CLEANUP: &str = "schwabSessionCleanupPending";
 
 const CONNECTED_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Griddle</title>\
 <h1>Connected</h1><p>Close this window and return to Griddle.</p><script>window.close()</script>";
@@ -61,15 +64,28 @@ pub(crate) struct SignIns {
     identity: Mutex<Option<TlsIdentity>>,
 }
 
+impl SignIns {
+    pub fn new(cleanup_pending: bool) -> Self {
+        Self {
+            state: Mutex::new(SignInState {
+                cleanup_pending,
+                ..SignInState::default()
+            }),
+            ..Self::default()
+        }
+    }
+}
+
 /// Token changes and attempt results are applied while this is locked.
 #[derive(Default)]
 pub(crate) struct SignInState {
     /// Advances on every token change and new attempt.
-    generation: u64,
+    pub(crate) generation: u64,
     pending: Option<Pending>,
     /// A cancelled listener that may still hold the port.
     closing: Option<JoinHandle<()>>,
     error: Option<&'static str>,
+    cleanup_pending: bool,
     /// Advances on every "forget"; nothing entered before one is saved.
     pub(crate) forgotten: u64,
 }
@@ -81,6 +97,11 @@ struct Pending {
 }
 
 impl SignInState {
+    pub(crate) fn remember(&mut self, session: &Session, app: &AppCredentials) -> bool {
+        self.error = session.store.remember(app).err().map(|_| SAVE_FAILED);
+        self.error.is_none()
+    }
+
     /// Cancels the pending attempt, including an exchange already in flight.
     pub fn supersede(&mut self) {
         self.generation += 1;
@@ -182,12 +203,16 @@ impl Host {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// When a pending attempt expires, and why the last one did not connect.
-    pub(crate) fn sign_in_status(&self) -> (Option<i64>, Option<&'static str>) {
+    /// The pending attempt, latest problem, and whether disk cleanup needs retry.
+    pub(crate) fn sign_in_status(&self) -> (Option<i64>, Option<&'static str>, bool) {
         let state = self.sign_ins();
         (
             state.pending.as_ref().map(|pending| pending.expires_at),
-            state.error,
+            state
+                .cleanup_pending
+                .then_some(CLEANUP_FAILED)
+                .or(state.error),
+            state.cleanup_pending,
         )
     }
 
@@ -260,14 +285,11 @@ impl Host {
             if state.generation != attempt.generation {
                 return Err(superseded());
             }
-            state.supersede();
-            if state.forgotten == attempt.forgotten
-                && let (Some(app), Some(saved)) = (&attempt.save, &self.0.saved)
-                && saved.save_app(app).is_err()
-            {
-                state.error = Some(SAVE_FAILED);
-            }
-            self.swap_session(next)
+            let save = attempt
+                .save
+                .as_ref()
+                .filter(|_| state.forgotten == attempt.forgotten);
+            self.replace_session(&mut state, next, save)
         };
         tracing::info!(
             name: "token.connected",
@@ -276,6 +298,37 @@ impl Host {
         );
         previous.retire().await;
         Ok(())
+    }
+
+    /// Changes the session while holding the sign-in lock. The old session
+    /// loses its disk writer before the next owner's grant can be saved.
+    pub(crate) fn replace_session(
+        &self,
+        state: &mut SignInState,
+        next: Arc<Session>,
+        remember: Option<&AppCredentials>,
+    ) -> Arc<Session> {
+        let removal_failed = self.session().store.forget_session().is_err();
+        state.supersede();
+        let saved = remember.is_some_and(|app| state.remember(&next, app));
+        self.record_session_cleanup(state, removal_failed && !saved);
+        self.swap_session(next)
+    }
+
+    /// A failed disk deletion must not revive a replaced or removed grant on restart.
+    pub(crate) fn record_session_cleanup(&self, state: &mut SignInState, pending: bool) {
+        if pending || state.cleanup_pending != pending {
+            state.cleanup_pending = pending;
+            if self
+                .0
+                .db
+                .save_settings(&[(SESSION_CLEANUP, pending.into())])
+                .is_err()
+            {
+                state.cleanup_pending = true;
+                tracing::warn!("Could not record Schwab session cleanup");
+            }
+        }
     }
 }
 
@@ -326,10 +379,11 @@ pub(crate) async fn start(
 ) -> Result<Json<api::SignInResponse>> {
     let callback = Callback::parse(&request.callback_url)?;
     let entered = entered_app(&request.app_key, &request.app_secret)?;
-    if request.remember && entered.is_some() && host.0.saved.is_none() {
-        return Err(Failure::invalid("This computer cannot save credentials"));
+    if request.remember && host.0.saved.is_none() {
+        return Err(Failure::invalid(
+            "This computer cannot save a Schwab connection",
+        ));
     }
-    let save = entered.clone().filter(|_| request.remember);
     let forgotten = host.sign_ins().forgotten;
     let session = host.session();
     let (app, kept) = match entered {
@@ -348,6 +402,7 @@ pub(crate) async fn start(
             (app, kept)
         }
     };
+    let save = request.remember.then(|| app.clone());
 
     let _starting = host.0.sign_ins.starting.lock().await;
     let (generation, closing) = {
@@ -578,9 +633,9 @@ pub(crate) async fn forget_credentials(State(host): State<Host>) -> Result<Json<
         // Locked, so that no exchange or renewal saves them again afterwards.
         let mut sign_ins = host.sign_ins();
         sign_ins.forgotten += 1;
-        if let Some(saved) = &host.0.saved {
-            saved.forget_app()?;
-        }
+        let forgotten = host.session().store.forget_saved_app();
+        host.record_session_cleanup(&mut sign_ins, forgotten.is_err());
+        forgotten?;
     }
     session::status(State(host)).await
 }

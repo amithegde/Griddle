@@ -1251,7 +1251,7 @@ fn dpapi_store_round_trips_app_credentials_and_serializes_the_streamer() {
             .any(|window| window == b"test-app")
     );
 
-    // A grant held by the in-memory store never reaches the directory.
+    // A grant without a remembered connection stays in memory.
     let grant = store(false, 0).load_grant().unwrap().unwrap();
     let memory = MemoryStore::new(None, None, Some(second.clone()));
     assert_eq!(memory.app_source(), AppSource::Saved);
@@ -1266,6 +1266,7 @@ fn dpapi_store_round_trips_app_credentials_and_serializes_the_streamer() {
         [
             "callback-tls.dpapi",
             "schwab-app.dpapi",
+            "schwab-auth.lock",
             "schwab-stream.lock"
         ]
     );
@@ -1278,7 +1279,11 @@ fn dpapi_store_round_trips_app_credentials_and_serializes_the_streamer() {
 
     drop(stream_lease);
     assert!(second.try_lock_stream().unwrap().is_some());
-    for name in ["callback-tls.dpapi", "schwab-stream.lock"] {
+    for name in [
+        "callback-tls.dpapi",
+        "schwab-auth.lock",
+        "schwab-stream.lock",
+    ] {
         std::fs::remove_file(directory.join(name)).unwrap();
     }
     std::fs::remove_dir(directory).unwrap();

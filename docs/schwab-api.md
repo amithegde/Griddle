@@ -28,8 +28,8 @@ untrusted input and keep authentication material and account data out of logs.
   Keep the current refresh token if a refresh response omits it.
 - The token JSON holds UTC `accessTokenIssued`, `refreshTokenIssued`, and a
   `tokenDictionary` with camelCase token fields. Read nullable or absent
-  `idToken` and `expiresIn`. Keep it in
-  [host memory](architecture.md#schwab-token), including refreshed tokens.
+  `idToken` and `expiresIn`. Follow the [host storage rules](architecture.md#schwab-token)
+  for new and refreshed grants.
 - Default access lifetime is 1,800 seconds. Refresh with less than 61 seconds
   left, or [ahead](architecture.md#schwab-token) when the user turns that on. A
   refresh grant lasts seven days and a new authorization renews it.

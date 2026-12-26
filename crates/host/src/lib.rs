@@ -189,7 +189,7 @@ struct Inner {
     db: storage::Store,
     account: Option<String>,
     config: ClientConfig,
-    /// The app credentials and callback certificate saved for this user.
+    /// Protected Schwab connection details and callback certificate for this user.
     saved: Option<DpapiStore>,
     session: RwLock<Arc<Session>>,
     sign_ins: sign_in::SignIns,
@@ -200,7 +200,7 @@ struct Inner {
 }
 
 impl Host {
-    /// Opens the host with no Schwab token.
+    /// Opens the host, restoring a remembered Schwab session when available.
     pub fn open(
         directory: &Path,
         config: ClientConfig,
@@ -213,14 +213,20 @@ impl Host {
         }
         let db = storage::Store::open(directory)?;
         orders::recover_sends(&db).map_err(|_| "Could not recover order intents")?;
-        let session = Session::new(config.clone(), MemoryStore::new(None, None, saved.clone()))?;
+        let cleanup_pending = db.flag(sign_in::SESSION_CLEANUP).unwrap_or(true);
+        let store = if cleanup_pending {
+            MemoryStore::new(None, None, saved.clone())
+        } else {
+            MemoryStore::restore(saved.clone())
+        };
+        let session = Session::new(config.clone(), store)?;
         let host = Self(Arc::new(Inner {
             db,
             account,
             config,
             saved,
             session: RwLock::new(session),
-            sign_ins: Default::default(),
+            sign_ins: sign_in::SignIns::new(cleanup_pending),
             tracking: Default::default(),
             jobs: Default::default(),
             capture_wait: Default::default(),

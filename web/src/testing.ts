@@ -134,6 +134,8 @@ export const tokenStatus = (over: Partial<TokenStatus> = {}): TokenStatus => ({
   refreshAvailable: false,
   appCredentials: "none",
   savedCredentials: false,
+  savedSession: false,
+  savedSessionCleanupPending: false,
   lastRefresh: null,
   signInExpiresAt: null,
   signInError: null,

@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{Json, extract::State};
 use griddle_api as api;
 use griddle_schwab::{
     AccountNumber, AppCredentials, AppSource, ClientConfig, DpapiStore, Error, MemoryStore,
@@ -33,6 +33,7 @@ pub(crate) struct Session {
     pub id: String,
     pub broker: SchwabClient,
     pub store: Arc<MemoryStore>,
+    renewing: tokio::sync::Mutex<()>,
     pub market: Mutex<market::StreamCache>,
     pub rest_quotes: tokio::sync::Mutex<market::RestQuotes>,
     account_cache: PollingCache<Vec<AccountNumber>>,
@@ -47,6 +48,7 @@ impl Session {
             id: Uuid::new_v4().to_string(),
             broker: SchwabClient::with_config(store.clone(), config)?,
             store,
+            renewing: Default::default(),
             market: Default::default(),
             rest_quotes: Default::default(),
             account_cache: Default::default(),
@@ -133,6 +135,8 @@ impl Session {
                 AppSource::Unreadable => api::AppCredentialsSource::Unreadable,
             },
             saved_credentials: false,
+            saved_session: self.store.remembered().0,
+            saved_session_cleanup_pending: false,
             last_refresh,
             sign_in_expires_at: None,
             sign_in_error: None,
@@ -171,29 +175,56 @@ impl Host {
         grant: TokenGrant,
         app: Option<AppCredentials>,
     ) -> std::result::Result<(), Error> {
-        self.install(Some(grant), app).await
+        self.install(Some(grant), app, false).await
     }
 
     /// Forgets the token.
     pub async fn disconnect(&self) -> std::result::Result<(), Error> {
-        self.install(None, None).await
+        self.install(None, None, false).await
     }
 
     async fn install(
         &self,
         grant: Option<TokenGrant>,
         app: Option<AppCredentials>,
+        remember: bool,
     ) -> std::result::Result<(), Error> {
+        let (generation, forgotten) = {
+            let sign_ins = self.sign_ins();
+            (sign_ins.generation, sign_ins.forgotten)
+        };
         let connected = grant.is_some();
         let next = Session::new(
             self.0.config.clone(),
             MemoryStore::new(grant, app, self.0.saved.clone()),
         )?;
+        let saved_app = if remember {
+            if self.0.saved.is_none() {
+                return Err(Error::InvalidInput(
+                    "This computer cannot save a Schwab connection",
+                ));
+            }
+            let app = next.store.load_app()?.ok_or(Error::InvalidInput(
+                "Enter the Schwab app key and secret to remember this connection",
+            ))?;
+            // Pasted grants and credentials are saved only after Schwab accepts them together.
+            next.broker.renew(&app).await?;
+            Some(app)
+        } else {
+            None
+        };
         let id = next.id.clone();
         let previous = {
             let mut sign_ins = self.sign_ins();
-            sign_ins.supersede();
-            self.swap_session(next)
+            if remember && sign_ins.generation != generation {
+                return Err(Error::InvalidInput(
+                    "The Schwab connection changed during import",
+                ));
+            }
+            let save = saved_app
+                .as_ref()
+                .filter(|_| sign_ins.forgotten == forgotten);
+            self.replace_session(&mut sign_ins, next, save)
         };
         if connected {
             tracing::info!(
@@ -337,29 +368,19 @@ impl Host {
             },
         }
     }
-
-    fn save_app(&self, app: &AppCredentials) -> Result<()> {
-        let saved = self
-            .0
-            .saved
-            .as_ref()
-            .ok_or_else(|| Failure::invalid("This computer cannot save credentials"))?;
-        saved.save_app(app).map_err(|_| {
-            Failure(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                api::ErrorCode::Internal,
-                "The app credentials could not be saved on this computer",
-            )
-        })
-    }
 }
 
 pub(crate) async fn status(State(host): State<Host>) -> Result<Json<api::TokenStatus>> {
-    let mut status = host.session().token_status().await?;
+    let session = host.session();
+    let mut status = session.token_status().await?;
     status.saved_credentials = host.0.saved.as_ref().is_some_and(DpapiStore::has_app);
-    let (expires_at, error) = host.sign_in_status();
+    let (expires_at, error, cleanup_pending) = host.sign_in_status();
+    status.saved_session_cleanup_pending = cleanup_pending;
+    status.saved_session &= !cleanup_pending;
     status.sign_in_expires_at = expires_at;
-    status.sign_in_error = error.map(str::to_owned);
+    status.sign_in_error = error
+        .or_else(|| session.store.remembered().1.then_some(sign_in::SAVE_FAILED))
+        .map(str::to_owned);
     status.auto_refresh = host.0.db.flag(AUTO_REFRESH)?;
     status.auto_refresh_seconds = host.refresh_seconds()?;
     Ok(Json(status))
@@ -384,12 +405,9 @@ pub(crate) async fn set(
     let grant = TokenGrant::parse(request.token.expose())
         .map_err(|_| Failure::invalid("The token JSON was not recognized"))?;
     let app = sign_in::entered_app(&request.app_key, &request.app_secret)?;
-    if request.remember
-        && let Some(app) = &app
-    {
-        host.save_app(app)?;
-    }
-    host.connect(grant, app).await?;
+    host.install(Some(grant), app, request.remember)
+        .await
+        .map_err(renewal_failure)?;
     status(State(host)).await
 }
 
@@ -421,27 +439,40 @@ pub(crate) async fn add_app(
         return Err(Failure::conflict("Paste a token first"));
     }
     let forgotten = host.sign_ins().forgotten;
-    session
-        .broker
-        .renew(&app)
-        .await
-        .map_err(|error| match error {
-            Error::AuthorizationRequired => {
-                Failure::invalid("The Schwab sign-in has ended. Connect with Schwab again.")
-            }
-            Error::RefreshRejected => Failure::invalid("Schwab refused the app key and secret"),
-            other => other.into(),
-        })?;
-    session.store.set_app(app.clone());
-    host.refresh_soon();
-    if request.remember {
-        // Locked, so that credentials forgotten meanwhile stay forgotten.
-        let sign_ins = host.sign_ins();
-        if sign_ins.forgotten == forgotten {
-            host.save_app(&app)?;
+    let _renewing = session.renewing.lock().await;
+    session.broker.renew(&app).await.map_err(renewal_failure)?;
+    {
+        let mut sign_ins = host.sign_ins();
+        if host.session().id != session.id {
+            return Err(Failure::conflict(
+                "The Schwab connection changed during renewal",
+            ));
         }
+        if sign_ins.forgotten == forgotten {
+            if request.remember {
+                if sign_ins.remember(&session, &app) {
+                    host.record_session_cleanup(&mut sign_ins, false);
+                }
+            } else {
+                let cleanup_pending = session.store.forget_session().is_err();
+                host.record_session_cleanup(&mut sign_ins, cleanup_pending);
+            }
+        }
+        session.store.set_app(app);
     }
+    host.refresh_soon();
     status(State(host)).await
+}
+
+fn renewal_failure(error: Error) -> Failure {
+    match error {
+        Error::AuthorizationRequired => {
+            Failure::invalid("The Schwab sign-in has ended. Connect with Schwab again.")
+        }
+        Error::RefreshRejected => Failure::invalid("Schwab refused the app key and secret"),
+        Error::InvalidInput(message) => Failure::invalid(message),
+        other => other.into(),
+    }
 }
 
 pub(crate) async fn delete(State(host): State<Host>) -> Result<Json<api::TokenStatus>> {
