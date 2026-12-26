@@ -11,8 +11,8 @@ description: Coordinates implementation and acceptance across work lanes. Use be
    values only the user has. Keep bounded edits with the coordinator. Assign
    each delegated lane one implementer: Codex gpt-6.2-sol, or a Claude Sonnet
    subagent when Codex is unavailable or out of tokens. Give it exclusive write
-   access, and its own worktree when lanes run concurrently. Serialize edits to
-   shared files. Delegate one level deep.
+   access to a task worktree ([new-worktree](../new-worktree/SKILL.md)), one per
+   concurrent lane. Serialize edits to shared files. Delegate one level deep.
 2. Brief each implementer with its outcome, checks, worktree, base
    and target SHAs, owned files, and required skills. Do not hold implementation
    for research it does not need. If a delegate shows no activity after a few
@@ -27,6 +27,6 @@ description: Coordinates implementation and acceptance across work lanes. Use be
 
 4. Route all findings to the implementer in one batch. The coordinator reads
    small fix diffs; do not start another review round for them.
-5. Run `.\check.cmd --full` after the last edit. Do not repeat a check that
+5. Run `.\check.cmd --full --base main` after the last edit. Do not repeat a check that
    already passed on the same candidate. The coordinator owns scope, acceptance,
-   integration, and authorized landing.
+   integration, and authorized [landing](../land-branch/SKILL.md).

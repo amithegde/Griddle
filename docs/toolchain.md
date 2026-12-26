@@ -68,15 +68,15 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_k
 | Stage | Run |
 | --- | --- |
 | While editing | `.\check.cmd`: unit tests for changed crates, web types and tests. After changing order, auth, or secret behavior, also `cargo test -p <crate>`. For `griddle-core`, `cargo verus focus`. |
-| Before review or commit | `.\check.cmd --full`, which also runs the next two rows as needed |
+| Before review or commit | `.\check.cmd --full --base main`, which also runs the next two rows as needed. [Landing](../.claude/skills/land-branch/SKILL.md) runs it too |
 | Add when `web/` or generated types changed | `npm run typecheck`, `npm run lint`, `npm test`, `npm run build` |
 | Add when `crates/core`, its `vstd` pin, or Verus changed | `cargo verus fmt --check`, `cargo verus verify -p griddle-core` |
 | Add when web dependencies changed | `npm audit` |
 | Add when sign-in, the run script, or serving changed | One headless smoke test through `run.cmd --no-open` |
 
 - Skip the Rust rows when only `web/` or docs changed.
-- Do not build into a new empty directory: it repeats every dependency build and
-  proof. If a running host locks `target/debug`, use `--target-dir target/agent`
+- Apart from a task worktree's own `target/`, do not build into a new empty
+  directory: it repeats every dependency build and proof. If a running host locks `target/debug`, use `--target-dir target/agent`
   and keep it between rounds.
 - Run web commands from a path with an uppercase drive letter. Vitest finds no
   tests under `c:\`. If PowerShell blocks `npm.ps1`, call `npm.cmd`.

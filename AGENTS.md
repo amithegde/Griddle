@@ -13,6 +13,16 @@
 - Use `git grep` for tracked source. Use `rg` when untracked files matter.
   Scope reads and filter output at the source.
 
+## Worktrees
+
+- Change code only in a task worktree under `.claude/worktrees/`. The primary
+  checkout takes Markdown changes and trivial ones: at most 10 uncommitted
+  lines of code in total.
+- Leave uncommitted work in the primary checkout as it is: it may be another
+  agent's.
+- Land on local `main` with `scripts/land-branch.ps1`, never with a merge
+  commit.
+
 ## Skill gates
 
 Read the canonical skill before the corresponding work.
@@ -22,6 +32,8 @@ Read the canonical skill before the corresponding work.
 | Creating or editing agent guidance | [write-guidance](.claude/skills/write-guidance/SKILL.md) |
 | Using the `griddle` CLI to drive the host | [griddle-cli](.claude/skills/griddle-cli/SKILL.md) |
 | Implementing a scoped change | [implement](.claude/skills/implement/SKILL.md) |
+| Changing code | [new-worktree](.claude/skills/new-worktree/SKILL.md) |
+| Merging finished work into `main` | [land-branch](.claude/skills/land-branch/SKILL.md) |
 | Adding, changing or reviewing anything visible in `web/` | [ux-design](.claude/skills/ux-design/SKILL.md) |
 | Editing code or running its checks | [dev-discipline](.claude/skills/dev-discipline/SKILL.md) |
 | Writing or changing a business rule, state transition, or shared function | [write-contracts](.claude/skills/write-contracts/SKILL.md) |

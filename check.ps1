@@ -1,6 +1,7 @@
 # Checks the work in progress.
-# Usage: .\check.cmd [--full]
+# Usage: .\check.cmd [--full] [--base <ref>]
 # Default: unit tests for what has uncommitted changes. --full: the pre-commit gate.
+# --base: also count what is committed since <ref>, for a task branch.
 
 # Cargo and npm report progress on stderr, so exit codes are checked instead.
 $ErrorActionPreference = 'Continue'
@@ -19,10 +20,15 @@ function Invoke-Step([string]$Name, [scriptblock]$Command) {
 }
 
 $full = $false
-foreach ($argument in $args) {
-    switch -CaseSensitive ($argument) {
+$base = $null
+for ($i = 0; $i -lt $args.Count; $i++) {
+    switch -CaseSensitive ($args[$i]) {
         '--full' { $full = $true }
-        default { Stop-Check "unknown option '$argument'. Use --full." }
+        '--base' {
+            $base = $args[++$i]
+            if (-not $base) { Stop-Check '--base needs a ref.' }
+        }
+        default { Stop-Check "unknown option '$($args[$i])'. Use --full or --base <ref>." }
     }
 }
 
@@ -36,6 +42,10 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 
 $changed = @(git status --porcelain --untracked-files=all --no-renames | ForEach-Object { $_.Substring(3).Trim('"') })
 if ($LASTEXITCODE -ne 0) { Stop-Check 'git status failed.' }
+if ($base) {
+    $changed += @(git diff --name-only --no-renames "$base...HEAD" --)
+    if ($LASTEXITCODE -ne 0) { Stop-Check "git diff against '$base' failed." }
+}
 
 # Each crate and the crates that depend on it.
 $affects = @{

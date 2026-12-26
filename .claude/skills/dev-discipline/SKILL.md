@@ -7,6 +7,7 @@ description: Preserves invariants and verifies changes on the intended candidate
 
 ## Before code
 
+- Work in a task worktree ([new-worktree](../new-worktree/SKILL.md)).
 - For a business rule, state transition, or function others call, follow
   [write-contracts](../write-contracts/SKILL.md): state what it promises, then
   choose the type, proof, check, or test that enforces it.
@@ -53,11 +54,12 @@ description: Preserves invariants and verifies changes on the intended candidate
 
 ## Checks
 
-- Run `.\check.cmd` while editing and `.\check.cmd --full` before review or
-  commit. [toolchain.md](../../../docs/toolchain.md) lists the extra checks.
+- Run `.\check.cmd` while editing and `.\check.cmd --full --base main` before
+  review or commit; `--base` also counts what the branch has committed. [toolchain.md](../../../docs/toolchain.md) lists the extra checks.
   Pass a check once per candidate, then rerun only what a later edit affects.
-- Run long commands only when their result can change the next step. Never
-  build or prove into a new empty directory.
+- Run long commands only when their result can change the next step. Apart
+  from a task worktree's own `target/`, never build or prove into a new empty
+  directory.
 - Apart from bug fixes, prove a test fails without its guard only for order,
   auth, secret, and proof guards. Run that one test, restore the guard, and rerun it. Use
   `verus-verification` for proof changes.

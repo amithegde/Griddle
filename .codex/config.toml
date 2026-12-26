@@ -1,0 +1,12 @@
+[features]
+hooks = true
+
+[[hooks.PreToolUse]]
+matcher = "^(apply_patch|Edit|Write)$"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = 'node "$(git rev-parse --show-toplevel)/.claude/hooks/enforce-worktree.js"'
+command_windows = "powershell -NoProfile -Command \"node (Join-Path (git rev-parse --show-toplevel) '.claude\\hooks\\enforce-worktree.js')\""
+timeout = 10
+statusMessage = "Checking worktree isolation"

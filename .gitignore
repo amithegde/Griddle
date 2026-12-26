@@ -43,6 +43,12 @@ tokens.json
 *_tokens.json
 credentials.json
 
+# Task worktrees and per-task agent state
+/.claude/worktrees/
+/.claude/agent-coordination/
+.claude/settings.local.json
+.agent/
+
 # IDE and OS
 .idea/
 .vscode/
