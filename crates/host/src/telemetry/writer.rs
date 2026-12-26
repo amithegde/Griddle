@@ -89,13 +89,12 @@ pub(super) fn offer(sender: &SyncSender<Message>, stats: &Stats, message: Messag
 
 pub(super) fn start(
     directory: PathBuf,
-    live: bool,
     messages: Receiver<Message>,
     stats: Arc<Stats>,
 ) -> io::Result<()> {
     thread::Builder::new()
         .name("griddle-telemetry".into())
-        .spawn(move || run(Database::new(directory, live, stats), messages))
+        .spawn(move || run(Database::new(directory, stats), messages))
         .map(drop)
 }
 
@@ -171,7 +170,6 @@ fn run(mut database: Database, messages: Receiver<Message>) {
 
 struct Database {
     directory: PathBuf,
-    live: bool,
     connection: Option<Connection>,
     /// The series of this run, by name and attributes.
     series: HashMap<(String, String), i64>,
@@ -182,10 +180,9 @@ struct Database {
 }
 
 impl Database {
-    fn new(directory: PathBuf, live: bool, stats: Arc<Stats>) -> Self {
+    fn new(directory: PathBuf, stats: Arc<Stats>) -> Self {
         Self {
             directory,
-            live,
             connection: None,
             series: HashMap::new(),
             retry_at: Instant::now(),
@@ -196,10 +193,10 @@ impl Database {
 
     fn open(&mut self) {
         let path = self.directory.join(DATABASE);
-        let mut opened = connect(&path, self.live);
+        let mut opened = connect(&path);
         if opened.as_ref().is_err_and(unreadable) {
             self.set_aside();
-            opened = connect(&path, self.live);
+            opened = connect(&path);
         }
         match opened {
             Ok(Some((connection, run))) => {
@@ -290,7 +287,7 @@ fn unreadable(error: &rusqlite::Error) -> bool {
 }
 
 /// The database ready for this run, and the run's ID; none if it is newer.
-fn connect(path: &Path, live: bool) -> rusqlite::Result<Option<(Connection, i64)>> {
+fn connect(path: &Path) -> rusqlite::Result<Option<(Connection, i64)>> {
     let mut connection = Connection::open(path)?;
     connection.busy_timeout(BUSY)?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -318,7 +315,6 @@ fn connect(path: &Path, live: bool) -> rusqlite::Result<Option<(Connection, i64)
         "service.version": env!("CARGO_PKG_VERSION"),
         "service.instance.id": uuid::Uuid::new_v4().to_string(),
         "process.pid": std::process::id(),
-        "griddle.live_orders": live,
     });
     transaction.execute(
         "INSERT INTO runs(started_unix_nano, resource) VALUES(?1, ?2)",

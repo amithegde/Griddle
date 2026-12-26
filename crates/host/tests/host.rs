@@ -173,14 +173,14 @@ impl Fixture {
     }
 
     /// A host with no token, as it starts.
-    fn open(&self, live: bool, config: ClientConfig) -> Host {
+    fn open(&self, config: ClientConfig) -> Host {
         let off = Telemetry::off();
-        Host::open(self.directory.path(), config, None, live, None, off).unwrap()
+        Host::open(self.directory.path(), config, None, None, off).unwrap()
     }
 
     /// A host holding a fresh token that cannot be refreshed.
-    async fn host(&self, live: bool) -> Host {
-        let host = self.open(live, self.config.clone());
+    async fn host(&self) -> Host {
+        let host = self.open(self.config.clone());
         host.connect(grant(Utc::now()), None).await.unwrap();
         host
     }
@@ -553,15 +553,41 @@ async fn request(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
     (status, body)
 }
 
+async fn ok(app: &Router, req: Request<Body>) -> Value {
+    let (status, body) = request(app, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
 fn ticket() -> Value {
     json!({"symbol":"SPX","legs":[{"symbol":SYMBOL,"quantity":1,"instruction":"buyToOpen"}],
         "quantity":3,"limit":{"effect":"debit","price":100_000},"timeInForce":"day"})
 }
 
 async fn preview(app: &Router, fixture: &Fixture) -> String {
+    preview_mode(app, fixture, "live").await
+}
+
+async fn preview_mode(app: &Router, fixture: &Fixture, mode: &str) -> String {
+    let mut trade = json!({"mode": mode});
+    if mode == "paper" {
+        let (status, strategy) = request(
+            app,
+            fixture.request(
+                api::routes::STRATEGIES,
+                Some(json!({"name":format!("Paper {}", uuid::Uuid::new_v4())})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{strategy}");
+        trade["strategyId"] = strategy["strategyId"].clone();
+    }
     let (status, body) = request(
         app,
-        fixture.request(api::routes::ORDER_PREVIEW, Some(json!({"ticket":ticket()}))),
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({"ticket":ticket(),"trade":trade})),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -580,7 +606,7 @@ fn submit(fixture: &Fixture, preview: &str, key: &str) -> Request<Body> {
 #[tokio::test]
 async fn auth_host_and_body_limits_apply_at_ingress() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.host(false).await);
+    let app = fixture.router(&fixture.host().await);
     for (authority, bearer, expected) in [
         (None, Some(fixture.token.as_str()), "invalidHost"),
         (
@@ -643,7 +669,7 @@ async fn auth_host_and_body_limits_apply_at_ingress() {
 #[tokio::test]
 async fn concurrent_submits_claim_once_and_bind_the_key() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let first = preview(&app, &fixture).await;
     let second = preview(&app, &fixture).await;
     let (left, right) = tokio::join!(
@@ -665,15 +691,34 @@ async fn concurrent_submits_claim_once_and_bind_the_key() {
 }
 
 #[tokio::test]
-async fn dry_run_survives_live_restart_without_broker_requests() {
+async fn paper_replay_survives_restart_without_broker_requests() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.host(false).await);
-    let frozen = preview(&app, &fixture).await;
-    let other = preview(&app, &fixture).await;
+    let app = fixture.router(&fixture.host().await);
+    let (status, refusal) = request(
+        &app,
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({"ticket":ticket(),"trade":{"mode":"paper"}})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+    assert_eq!(
+        refusal["message"],
+        "Select a strategy or position for the paper order"
+    );
+    let frozen = preview_mode(&app, &fixture, "paper").await;
+    let other = preview_mode(&app, &fixture, "paper").await;
     let (_, first) = request(&app, submit(&fixture, &frozen, "dry-key")).await;
-    assert_eq!(first["order"]["submissionState"], "dryRun");
+    assert_eq!(first["order"]["submissionState"], "paper");
+    assert_eq!(first["order"]["tradeMode"], "paper");
+    assert_eq!(first["order"]["filledQuantity"], 3);
+    assert_eq!(first["order"]["brokerOrderId"], Value::Null);
+    assert!(first["positionId"].as_str().unwrap().starts_with("pos_"));
+    assert_eq!(first["order"]["positionId"], first["positionId"]);
+    assert_eq!(first["order"]["orderRole"], "opening");
     drop(app);
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let (_, replayed) = request(&app, submit(&fixture, &frozen, "dry-key")).await;
     assert_eq!(first, replayed);
     // A preview from the earlier run is bound to a token that is gone.
@@ -694,15 +739,508 @@ async fn dry_run_survives_live_restart_without_broker_requests() {
 }
 
 #[tokio::test]
+async fn paper_position_keeps_strategy_identity_and_closes_across_multiple_orders() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host().await);
+    let (_, strategy) = request(
+        &app,
+        fixture.request(
+            api::routes::STRATEGIES,
+            Some(json!({"name": "Index hedges"})),
+        ),
+    )
+    .await;
+    let strategy_id = strategy["strategyId"].as_str().unwrap();
+    assert!(strategy_id.starts_with("strat_"));
+    let (status, empty) = request(&app, fixture.request(api::routes::TRACKED_POSITIONS,
+        Some(json!({"name":"Index position","symbol":"SPX","mode":"paper","strategyId":strategy_id})))).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    let position_id = empty["positionId"].as_str().unwrap();
+    assert!(position_id.starts_with("pos_"));
+    assert_eq!(empty["orders"], json!([]));
+    let (_, opening) = request(
+        &app,
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({"ticket":ticket(), "trade":{"mode":"paper","positionId":position_id}})),
+        ),
+    )
+    .await;
+    assert_eq!(opening["trade"]["role"], "opening");
+    assert_eq!(opening["trade"]["strategyId"], strategy_id);
+    let (_, recorded) = request(
+        &app,
+        submit(&fixture, opening["previewId"].as_str().unwrap(), "open"),
+    )
+    .await;
+    assert_eq!(recorded["positionId"], position_id);
+    let change_strategy = |strategy: Option<&str>| {
+        fixture.request(
+            api::routes::POSITION_STRATEGY,
+            Some(json!({"positionId": position_id, "strategyId": strategy})),
+        )
+    };
+    ok(&app, change_strategy(None)).await;
+    let review = |strategy: Option<&str>| {
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({
+                "ticket": ticket(),
+                "trade": {"mode": "paper", "positionId": position_id, "strategyId": strategy}
+            })),
+        )
+    };
+    assert_eq!(
+        request(&app, review(Some(strategy_id))).await.0,
+        StatusCode::CONFLICT
+    );
+    let preview_without_strategy = ok(&app, review(None)).await;
+    ok(&app, change_strategy(Some(strategy_id))).await;
+    let (status, _) = request(
+        &app,
+        submit(
+            &fixture,
+            preview_without_strategy["previewId"].as_str().unwrap(),
+            "stale-strategy",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, renamed) = request(
+        &app,
+        fixture.request(
+            api::routes::STRATEGIES,
+            Some(json!({"strategyId":strategy_id,"name":"Index protection"})),
+        ),
+    )
+    .await;
+    assert_eq!(renamed["strategyId"], strategy_id);
+    assert_eq!(renamed["name"], "Index protection");
+
+    let mut closing = ticket();
+    closing["legs"][0]["instruction"] = json!("sellToClose");
+    closing["limit"]["effect"] = json!("credit");
+    for (key, quantity, remaining) in [("close-one", 1, 2), ("close-two", 2, 0)] {
+        closing["quantity"] = json!(quantity);
+        let (status, preview) = request(&app, fixture.request(api::routes::ORDER_PREVIEW,
+            Some(json!({"ticket":closing, "trade":{"mode":"paper","role":"closing","positionId":position_id}})))).await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        let (status, closed) = request(
+            &app,
+            submit(&fixture, preview["previewId"].as_str().unwrap(), key),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+        assert_eq!(closed["positionId"], position_id);
+        let (_, positions) =
+            request(&app, fixture.request(api::routes::TRACKED_POSITIONS, None)).await;
+        let position = &positions[0];
+        assert_eq!(position["strategyId"], strategy_id);
+        if remaining == 0 {
+            assert_eq!(position["state"], "closed");
+            assert_eq!(position["contracts"], json!([]));
+            assert_eq!(position["orders"].as_array().unwrap().len(), 3);
+        } else {
+            assert_eq!(position["state"], "open");
+            assert_eq!(position["contracts"][0]["quantity"], remaining);
+        }
+    }
+    let (status, _) = request(&app, fixture.request(api::routes::ORDER_PREVIEW,
+        Some(json!({"ticket":closing, "trade":{"mode":"paper","role":"closing","positionId":position_id}})))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_live_order_keeps_its_optional_strategy_and_role_until_it_is_assigned() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host().await);
+    let (_, strategy) = request(
+        &app,
+        fixture.request(
+            api::routes::STRATEGIES,
+            Some(json!({"name": "Later assignment"})),
+        ),
+    )
+    .await;
+    let strategy_id = &strategy["strategyId"];
+    let (status, reviewed) = request(&app, fixture.request(api::routes::ORDER_PREVIEW,
+        Some(json!({"ticket":ticket(),"trade":{"mode":"live","role":"adjustment","strategyId":strategy_id}})))).await;
+    assert_eq!(status, StatusCode::OK, "{reviewed}");
+    assert_eq!(reviewed["trade"]["positionId"], Value::Null);
+    let (status, result) = request(
+        &app,
+        submit(
+            &fixture,
+            reviewed["previewId"].as_str().unwrap(),
+            "standalone",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["positionId"], Value::Null);
+    assert_eq!(&result["order"]["strategyId"], strategy_id);
+    assert_eq!(result["order"]["orderRole"], "adjustment");
+    let (_, before_assignment) =
+        request(&app, fixture.request(api::routes::TRACKED_POSITIONS, None)).await;
+    assert_eq!(before_assignment, json!([]));
+
+    let (_, empty) = request(&app, fixture.request(api::routes::TRACKED_POSITIONS,
+        Some(json!({"name":"Tracked later","symbol":"SPX","mode":"live","strategyId":strategy_id})))).await;
+    let (status, assigned) = request(
+        &app,
+        fixture.request(
+            api::routes::ASSIGN_ORDER,
+            Some(json!({"positionId":empty["positionId"],"orderId":result["order"]["orderId"]})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{assigned}");
+    assert_eq!(assigned["orders"][0]["role"], "adjustment");
+    assert_eq!(
+        assigned["orders"][0]["order"]["positionId"],
+        empty["positionId"]
+    );
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn imported_child_spread_is_deduplicated_and_can_be_assigned_to_a_live_position() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host().await);
+    fixture.mock.show_order.store(true, Ordering::SeqCst);
+    let entered = Utc::now() - chrono::Duration::minutes(1);
+    *fixture.mock.extra_history_order.lock().unwrap() = Some(json!({
+        "orderId":91,"status":"FILLED","enteredTime":entered,
+        "childOrderStrategies":[{
+            "orderId":92,"status":"FILLED","enteredTime":entered,
+            "orderType":"NET_DEBIT","price":1.05,"duration":"DAY",
+            "complexOrderStrategyType":"VERTICAL","quantity":2,"filledQuantity":2,"remainingQuantity":0,
+            "orderLegCollection":[
+                {"quantity":2,"instruction":"BUY_TO_OPEN","instrument":{"assetType":"OPTION","symbol":SYMBOL}},
+                {"quantity":2,"instruction":"SELL_TO_OPEN","instrument":{"assetType":"OPTION","symbol":"SPXW  300118C05100000"}}
+            ]
+        }]
+    }));
+    let from = entered
+        .with_timezone(&chrono_tz::America::New_York)
+        .format("%Y-%m-%d")
+        .to_string();
+    let import = || fixture.request(api::routes::IMPORT_ORDERS, Some(json!({"from":from})));
+    let (status, first) = request(&app, import()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["orders"].as_array().unwrap().len(), 1);
+    let order = &first["orders"][0];
+    assert_eq!(order["brokerOrderId"], "92");
+    assert_eq!(order["filledQuantity"], 2);
+    assert_eq!(order["schwabStrategyType"], "VERTICAL");
+    assert_eq!(order["brokerPrice"], 10_500);
+    assert_eq!(order["imported"], true);
+    let (status, position) = request(
+        &app,
+        fixture.request(
+            api::routes::TRACKED_POSITIONS,
+            Some(json!({"name":"Imported vertical","symbol":"SPX","mode":"live"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{position}");
+    let (status, mapped) = request(&app, fixture.request(api::routes::ASSIGN_ORDER,
+        Some(json!({"positionId":position["positionId"],"orderId":order["orderId"],"role":"opening"})))).await;
+    assert_eq!(status, StatusCode::OK, "{mapped}");
+    assert_eq!(mapped["state"], "open");
+    assert_eq!(mapped["contracts"].as_array().unwrap().len(), 2);
+    let (status, repeated) = request(&app, import()).await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    let mut assigned_order = first;
+    assigned_order["orders"][0]["positionId"] = position["positionId"].clone();
+    assigned_order["orders"][0]["orderRole"] = json!("opening");
+    assert_eq!(assigned_order, repeated);
+    let (_, history) = request(&app, fixture.request(api::routes::ORDER_HISTORY, None)).await;
+    assert_eq!(history["orders"].as_array().unwrap().len(), 1);
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn incomplete_terminal_executions_block_close_and_cannot_mark_a_position_closed() {
+    for (opening_fills, closing_units, closing_fills) in [(2, 2, 1), (1, 1, 1)] {
+        let fixture = Fixture::new().await;
+        let app = fixture.router(&fixture.host().await);
+        fixture.mock.show_order.store(true, Ordering::SeqCst);
+        let entered = Utc::now() - chrono::Duration::minutes(1);
+        let broker_order = |id: i64, instruction: &str, filled: u32, observed: u32| {
+            json!({
+                "orderId": id, "status": "FILLED", "enteredTime": entered, "orderType": "LIMIT",
+                "price": 10, "duration": "DAY", "quantity": filled, "filledQuantity": filled,
+                "remainingQuantity": 0,
+                "orderLegCollection": [{
+                    "legId": 1, "quantity": filled, "instruction": instruction,
+                    "instrument": {"assetType": "OPTION", "symbol": SYMBOL}
+                }],
+                "orderActivityCollection": [{
+                    "activityId": id, "executionType": "FILL",
+                    "executionLegs": [{"legId": 1, "quantity": observed, "price": 10}]
+                }]
+            })
+        };
+        *fixture.mock.extra_history_order.lock().unwrap() = Some(json!({
+            "orderId": 90, "status": "FILLED", "childOrderStrategies": [
+                broker_order(91, "BUY_TO_OPEN", 2, opening_fills),
+                broker_order(92, "SELL_TO_CLOSE", closing_units, closing_fills)
+            ]
+        }));
+        let from = entered
+            .with_timezone(&chrono_tz::America::New_York)
+            .format("%Y-%m-%d")
+            .to_string();
+        let (status, imported) = request(
+            &app,
+            fixture.request(api::routes::IMPORT_ORDERS, Some(json!({"from": from}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{imported}");
+        let (_, position) = request(
+            &app,
+            fixture.request(
+                api::routes::TRACKED_POSITIONS,
+                Some(json!({"name": "Incomplete executions", "symbol": "SPX", "mode": "live"})),
+            ),
+        )
+        .await;
+        let mut tracked = position.clone();
+        for (broker_id, role) in [("91", "opening"), ("92", "closing")] {
+            let order = imported["orders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|order| order["brokerOrderId"] == broker_id)
+                .unwrap();
+            let (status, result) = request(&app, fixture.request(api::routes::ASSIGN_ORDER,
+                Some(json!({"positionId": position["positionId"], "orderId": order["orderId"], "role": role})))).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            tracked = result;
+        }
+        assert_eq!(tracked["state"], "unknown");
+        assert_eq!(tracked["contracts"], Value::Null);
+
+        let mut closing = ticket();
+        closing["legs"][0]["instruction"] = json!("sellToClose");
+        closing["limit"]["effect"] = json!("credit");
+        closing["quantity"] = json!(1);
+        let (status, response) = request(&app, fixture.request(api::routes::ORDER_PREVIEW,
+            Some(json!({"ticket":closing, "trade":{"mode":"live","role":"closing","positionId":position["positionId"]}})))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+        assert_eq!(response["message"], "Position fills are incomplete");
+        assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_pending_close_blocks_a_second_submit_and_moving_its_opening_order() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host().await);
+    fixture.mock.show_order.store(true, Ordering::SeqCst);
+    let entered = Utc::now() - chrono::Duration::minutes(1);
+    *fixture.mock.extra_history_order.lock().unwrap() = Some(json!({
+        "orderId": 90, "status": "FILLED", "enteredTime": entered,
+        "orderType": "LIMIT", "price": 10, "duration": "DAY", "quantity": 2,
+        "filledQuantity": 2, "remainingQuantity": 0, "orderLegCollection": [{
+            "quantity": 2, "instruction": "BUY_TO_OPEN",
+            "instrument": {"assetType": "OPTION", "symbol": SYMBOL}
+        }]
+    }));
+    let from = entered
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    let imported = ok(
+        &app,
+        fixture.request(api::routes::IMPORT_ORDERS, Some(json!({"from": from}))),
+    )
+    .await;
+    let opening = &imported["orders"][0]["orderId"];
+    let create = |name, symbol, mode| {
+        fixture.request(
+            api::routes::TRACKED_POSITIONS,
+            Some(json!({"name": name, "symbol": symbol, "mode": mode})),
+        )
+    };
+    let source = ok(&app, create("First position", "SPX", "live")).await;
+    let target = ok(&app, create("Second position", "SPX", "live")).await;
+    let assign = |position: &Value, order: &Value| {
+        fixture.request(
+            api::routes::ASSIGN_ORDER,
+            Some(json!({"positionId": position["positionId"], "orderId": order})),
+        )
+    };
+    for (name, symbol, mode) in [
+        ("Other underlying", "QQQ", "live"),
+        ("Paper", "SPX", "paper"),
+    ] {
+        let mismatched = ok(&app, create(name, symbol, mode)).await;
+        assert_eq!(
+            request(&app, assign(&mismatched, opening)).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    let mismatched = ok(&app, create("Other account", "SPX", "live")).await;
+    database(fixture.directory.path())
+        .execute(
+            "UPDATE tracked_positions SET account='OtherMockAccount' WHERE id=?1",
+            [mismatched["positionId"].as_str().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(
+        request(&app, assign(&mismatched, opening)).await.0,
+        StatusCode::CONFLICT
+    );
+    ok(&app, assign(&target, opening)).await;
+    let position = ok(&app, assign(&source, opening)).await;
+    assert_eq!(position["contracts"][0]["quantity"], 2);
+
+    let review = |quantity, position_id: Value| {
+        let mut closing = ticket();
+        closing["legs"][0]["instruction"] = json!("sellToClose");
+        closing["limit"]["effect"] = json!("credit");
+        closing["quantity"] = json!(quantity);
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({
+                "ticket": closing,
+                "trade": {"mode": "live", "positionId": position_id}
+            })),
+        )
+    };
+    let unassigned = ok(&app, review(2, Value::Null)).await;
+    assert!(
+        unassigned["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("pending orders"))
+    );
+    let (status, _) = request(&app, review(3, source["positionId"].clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let first = ok(&app, review(2, source["positionId"].clone())).await;
+    let second = ok(&app, review(2, source["positionId"].clone())).await;
+    let sent = ok(
+        &app,
+        submit(
+            &fixture,
+            first["previewId"].as_str().unwrap(),
+            "first-close",
+        ),
+    )
+    .await;
+    let (status, rejected) = request(
+        &app,
+        submit(
+            &fixture,
+            second["previewId"].as_str().unwrap(),
+            "second-close",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    let closing = &sent["order"]["orderId"];
+    for order in [opening, closing] {
+        assert_eq!(
+            request(&app, assign(&target, order)).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    {
+        let mut submitted = fixture.mock.submitted.lock().unwrap();
+        let order = submitted.as_mut().unwrap();
+        order["status"] = json!("FILLED");
+        order["filledQuantity"] = json!(2);
+        order["remainingQuantity"] = json!(0);
+        order["orderActivityCollection"][0]["executionLegs"][0]["quantity"] = json!(2);
+    }
+    let positions = ok(&app, fixture.request(api::routes::TRACKED_POSITIONS, None)).await;
+    assert!(positions.as_array().unwrap().iter().any(|position| {
+        position["positionId"] == source["positionId"] && position["state"] == "closed"
+    }));
+    for order in [opening, closing] {
+        assert_eq!(
+            request(&app, assign(&target, order)).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_terminal_order_with_late_executions_is_read_again_until_its_fills_match() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host().await);
+    let position = ok(
+        &app,
+        fixture.request(
+            api::routes::TRACKED_POSITIONS,
+            Some(json!({
+                "name": "Late executions", "symbol": "SPX", "mode": "live"
+            })),
+        ),
+    )
+    .await;
+    let review = ok(
+        &app,
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({
+                "ticket": ticket(), "trade": {"mode": "live", "positionId": position["positionId"]}
+            })),
+        ),
+    )
+    .await;
+    ok(
+        &app,
+        submit(
+            &fixture,
+            review["previewId"].as_str().unwrap(),
+            "opening-late",
+        ),
+    )
+    .await;
+    {
+        let mut submitted = fixture.mock.submitted.lock().unwrap();
+        let order = submitted.as_mut().unwrap();
+        order["status"] = json!("FILLED");
+        order["filledQuantity"] = json!(3);
+        order["remainingQuantity"] = json!(0);
+    }
+    let tracked = || fixture.request(api::routes::TRACKED_POSITIONS, None);
+    let incomplete = ok(&app, tracked()).await;
+    assert_eq!(incomplete[0]["state"], "unknown");
+    {
+        let mut submitted = fixture.mock.submitted.lock().unwrap();
+        submitted.as_mut().unwrap()["orderActivityCollection"][0]["executionLegs"][0]["quantity"] =
+            json!(3);
+    }
+    drop(app);
+    let app = fixture.router(&fixture.host().await);
+    let complete = ok(&app, tracked()).await;
+    assert_eq!(complete[0]["state"], "open");
+    assert_eq!(complete[0]["contracts"][0]["quantity"], 3);
+    drop(app);
+    let app = fixture.router(&fixture.host().await);
+    assert_eq!(ok(&app, tracked()).await, complete);
+    assert_eq!(fixture.mock.order_reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn unknown_gtc_outcome_is_reconciled_and_never_resent() {
     let fixture = Fixture::new().await;
     fixture.mock.missing_location.store(true, Ordering::SeqCst);
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let mut gtc = ticket();
     gtc["timeInForce"] = json!("gtc");
     let (status, preview) = request(
         &app,
-        fixture.request(api::routes::ORDER_PREVIEW, Some(json!({"ticket":gtc}))),
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({"ticket":gtc,"trade":{"mode":"live"}})),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{preview}");
@@ -723,15 +1261,27 @@ async fn unknown_gtc_outcome_is_reconciled_and_never_resent() {
         "GOOD_TILL_CANCEL"
     );
     fixture.mock.show_order.store(true, Ordering::SeqCst);
+    let from = (Utc::now() - chrono::Duration::days(1))
+        .with_timezone(&chrono_tz::America::New_York)
+        .format("%Y-%m-%d")
+        .to_string();
+    let (status, imported) = request(
+        &app,
+        fixture.request(api::routes::IMPORT_ORDERS, Some(json!({"from": from}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(imported["orders"], json!([]));
+    assert_eq!(imported["skipped"], 1);
     drop(app);
     for duration in [Value::Null, json!("DAY")] {
         set_duration(duration);
-        let app = fixture.router(&fixture.host(true).await);
+        let app = fixture.router(&fixture.host().await);
         let (_, open) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
         assert_eq!(open["orders"][0]["submissionState"], "unknown");
     }
     set_duration(json!("GOOD_TILL_CANCEL"));
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let (_, open) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
     let order = &open["orders"][0];
     assert_eq!(order["brokerOrderId"], "71");
@@ -770,7 +1320,7 @@ fn set_unknown_times(fixture: &Fixture, id: &Value, attempted_at: i64, first_abs
 async fn clock_skew_in_the_lookback_cannot_reject_a_working_order() {
     let fixture = Fixture::new().await;
     fixture.mock.missing_location.store(true, Ordering::SeqCst);
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let preview = preview(&app, &fixture).await;
     let (_, result) = request(&app, submit(&fixture, &preview, "clock-skew")).await;
     let now = Utc::now().timestamp_millis();
@@ -800,7 +1350,7 @@ async fn older_unlinked_twins_do_not_block_a_unique_adoption() {
     for use_future_time in [false, true] {
         let fixture = Fixture::new().await;
         fixture.mock.missing_location.store(true, Ordering::SeqCst);
-        let app = fixture.router(&fixture.host(true).await);
+        let app = fixture.router(&fixture.host().await);
         let id = preview(&app, &fixture).await;
         let (_, submitted) = request(&app, submit(&fixture, &id, "new-order")).await;
         let now = Utc::now();
@@ -839,7 +1389,7 @@ async fn history_fallback_can_adopt_but_cannot_prove_absence() {
         .mock
         .reject_future_history
         .store(true, Ordering::SeqCst);
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let id = preview(&app, &fixture).await;
     let (_, submitted) = request(&app, submit(&fixture, &id, "history-fallback")).await;
     let now = Utc::now().timestamp_millis();
@@ -859,7 +1409,7 @@ async fn history_fallback_can_adopt_but_cannot_prove_absence() {
     drop(app);
 
     fixture.mock.show_order.store(true, Ordering::SeqCst);
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let (status, result) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(
@@ -894,7 +1444,7 @@ fn strip_stored(fixture: &Fixture, table: &str, object: Option<&str>, fields: &[
 async fn an_unknown_order_saved_by_an_earlier_version_is_still_listed_and_tracked() {
     let fixture = Fixture::new().await;
     fixture.mock.missing_location.store(true, Ordering::SeqCst);
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let preview = preview(&app, &fixture).await;
     let (_, result) = request(&app, submit(&fixture, &preview, "old-shape")).await;
     assert_eq!(result["order"]["submissionState"], "unknown");
@@ -903,7 +1453,7 @@ async fn an_unknown_order_saved_by_an_earlier_version_is_still_listed_and_tracke
     strip_stored(&fixture, "previews", None, &["session"]);
     strip_stored(&fixture, "order_history", None, &["cancelable"]);
 
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     for path in [api::routes::OPEN_ORDERS, api::routes::ORDER_HISTORY] {
         let (status, body) = request(&app, fixture.request(path, None)).await;
         assert_eq!(status, StatusCode::OK, "{path} {body}");
@@ -911,7 +1461,7 @@ async fn an_unknown_order_saved_by_an_earlier_version_is_still_listed_and_tracke
     }
     drop(app);
     fixture.mock.show_order.store(true, Ordering::SeqCst);
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let (status, open) = request(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
     assert_eq!(status, StatusCode::OK, "{open}");
     assert_eq!(open["orders"][0]["brokerOrderId"], "71");
@@ -922,7 +1472,7 @@ async fn an_unknown_order_saved_by_an_earlier_version_is_still_listed_and_tracke
 async fn history_stays_available_after_the_clock_moves_back() {
     let fixture = Fixture::new().await;
     fixture.mock.missing_location.store(true, Ordering::SeqCst);
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let preview = preview(&app, &fixture).await;
     let (_, result) = request(&app, submit(&fixture, &preview, "clock-back")).await;
     set_unknown_times(
@@ -940,7 +1490,7 @@ async fn history_stays_available_after_the_clock_moves_back() {
 async fn later_identical_order_owned_by_another_intent_cannot_block_absence() {
     let fixture = Fixture::new().await;
     fixture.mock.missing_location.store(true, Ordering::SeqCst);
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let first = preview(&app, &fixture).await;
     let (_, result) = request(&app, submit(&fixture, &first, "unlinked")).await;
     let local = &result["order"]["orderId"];
@@ -966,7 +1516,7 @@ async fn later_identical_order_owned_by_another_intent_cannot_block_absence() {
 #[tokio::test]
 async fn cancel_retries_after_throttling_an_ambiguous_response_and_restart() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let preview = preview(&app, &fixture).await;
     let (_, submitted) = request(&app, submit(&fixture, &preview, "cancel")).await;
     let id = &submitted["order"]["orderId"];
@@ -983,7 +1533,7 @@ async fn cancel_retries_after_throttling_an_ambiguous_response_and_restart() {
             [id.as_str().unwrap()],
         )
         .unwrap();
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let (_, result) = request(&app, cancel()).await;
     assert_eq!(result["cancellationState"], "confirmed");
     let (_, result) = request(&app, cancel()).await;
@@ -994,7 +1544,7 @@ async fn cancel_retries_after_throttling_an_ambiguous_response_and_restart() {
 #[tokio::test]
 async fn a_rejected_repeat_cancel_preserves_broker_pending_cancel() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let preview = preview(&app, &fixture).await;
     let (_, submitted) = request(&app, submit(&fixture, &preview, "cancel-pending")).await;
     let id = &submitted["order"]["orderId"];
@@ -1021,7 +1571,7 @@ async fn a_rejected_repeat_cancel_preserves_broker_pending_cancel() {
 #[tokio::test]
 async fn retry_can_send_while_the_rejected_cancel_is_being_checked() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let id = preview(&app, &fixture).await;
     let (_, submitted) = request(&app, submit(&fixture, &id, "cancel-retry")).await;
     let id = &submitted["order"]["orderId"];
@@ -1069,7 +1619,7 @@ async fn retry_can_send_while_the_rejected_cancel_is_being_checked() {
 async fn broker_rejection_details_are_bounded_redacted_and_persisted() {
     let fixture = Fixture::new().await;
     fixture.mock.reject_send.store(true, Ordering::SeqCst);
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let preview_id = preview(&app, &fixture).await;
     let (_, result) = request(&app, submit(&fixture, &preview_id, "rejected")).await;
     let message = result["order"]["statusMessage"].as_str().unwrap();
@@ -1110,7 +1660,7 @@ async fn broker_rejection_details_are_bounded_redacted_and_persisted() {
 #[tokio::test]
 async fn pre_send_failures_persist_the_reason_for_rejection() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let auth = preview(&app, &fixture).await;
     let invalid = preview(&app, &fixture).await;
     let allowed = preview(&app, &fixture).await;
@@ -1124,7 +1674,7 @@ async fn pre_send_failures_persist_the_reason_for_rejection() {
         )
         .unwrap();
     let host = async |issued, config| {
-        let host = fixture.open(true, config);
+        let host = fixture.open(config);
         host.connect(grant(issued), None).await.unwrap();
         let app = fixture.router(&host);
         // Carry the earlier previews into this session to reach the send itself.
@@ -1187,10 +1737,13 @@ async fn preview_warns_when_a_quote_cannot_supply_the_market_check() {
     let fixture = Fixture::new().await;
     for mode in [QuoteMode::Missing, QuoteMode::Stale, QuoteMode::Unavailable] {
         *fixture.mock.quote_mode.lock().unwrap() = mode;
-        let app = fixture.router(&fixture.host(false).await);
+        let app = fixture.router(&fixture.host().await);
         let (status, preview) = request(
             &app,
-            fixture.request(api::routes::ORDER_PREVIEW, Some(json!({"ticket":ticket()}))),
+            fixture.request(
+                api::routes::ORDER_PREVIEW,
+                Some(json!({"ticket":ticket(),"trade":{"mode":"live"}})),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{preview}");
@@ -1205,7 +1758,7 @@ async fn preview_warns_when_a_quote_cannot_supply_the_market_check() {
 async fn positions_are_marked_by_schwab_when_the_quote_is_stale() {
     let fixture = Fixture::new().await;
     *fixture.mock.quote_mode.lock().unwrap() = QuoteMode::Stale;
-    let app = fixture.router(&fixture.host(false).await);
+    let app = fixture.router(&fixture.host().await);
     let (status, body) = request(&app, fixture.request(api::routes::POSITIONS, None)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // The stale quote's midpoint is 20.00; Schwab values the holding at 10.00.
@@ -1215,7 +1768,7 @@ async fn positions_are_marked_by_schwab_when_the_quote_is_stale() {
 #[tokio::test]
 async fn passed_expiries_are_not_listed_even_from_a_cached_answer() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.host(false).await);
+    let app = fixture.router(&fixture.host().await);
     for _ in 0..2 {
         let (status, body) =
             request(&app, fixture.request("/v1/expirations?symbol=SPX", None)).await;
@@ -1234,7 +1787,7 @@ async fn passed_expiries_are_not_listed_even_from_a_cached_answer() {
 #[tokio::test]
 async fn only_fill_activities_create_or_update_fills() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let preview_id = preview(&app, &fixture).await;
     request(&app, submit(&fixture, &preview_id, "fills-only")).await;
     let mut wire = fixture.mock.submitted.lock().unwrap().take().unwrap();
@@ -1266,7 +1819,7 @@ async fn reduced_single_and_package_units_agree_across_preview_analysis_and_fill
         [("buyToOpen", "debit", 5), ("sellToOpen", "credit", 3)]
     {
         let fixture = Fixture::new().await;
-        let app = fixture.router(&fixture.host(true).await);
+        let app = fixture.router(&fixture.host().await);
         let mut order = ticket();
         order["legs"][0]["instruction"] = json!(instruction);
         order["legs"][0]["quantity"] = json!(leg_quantity);
@@ -1274,7 +1827,10 @@ async fn reduced_single_and_package_units_agree_across_preview_analysis_and_fill
         order["limit"]["effect"] = json!(effect);
         let (status, preview) = request(
             &app,
-            fixture.request(api::routes::ORDER_PREVIEW, Some(json!({"ticket":order}))),
+            fixture.request(
+                api::routes::ORDER_PREVIEW,
+                Some(json!({"ticket":order,"trade":{"mode":"live"}})),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{preview}");
@@ -1305,7 +1861,7 @@ async fn reduced_single_and_package_units_agree_across_preview_analysis_and_fill
     }
 
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let mut order = ticket();
     order["quantity"] = json!(2);
     order["legs"][0]["quantity"] = json!(2);
@@ -1314,7 +1870,10 @@ async fn reduced_single_and_package_units_agree_across_preview_analysis_and_fill
     }));
     let (status, preview) = request(
         &app,
-        fixture.request(api::routes::ORDER_PREVIEW, Some(json!({"ticket":order}))),
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({"ticket":order,"trade":{"mode":"live"}})),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{preview}");
@@ -1401,7 +1960,7 @@ async fn reduced_single_and_package_units_agree_across_preview_analysis_and_fill
 async fn pm_indexes_use_thirteen_hundred_et_on_early_close_and_holiday_is_closed() {
     let fixture = Fixture::new().await;
     fixture.mock.early_close.store(true, Ordering::SeqCst);
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let settlement = chrono::DateTime::parse_from_rfc3339("2030-01-18T13:00:00-05:00")
         .unwrap()
         .timestamp_millis();
@@ -1435,7 +1994,10 @@ async fn pm_indexes_use_thirteen_hundred_et_on_early_close_and_holiday_is_closed
     holiday["legs"][0]["symbol"] = json!("SPXW  300121C05000000");
     let (status, result) = request(
         &app,
-        fixture.request(api::routes::ORDER_PREVIEW, Some(json!({"ticket":holiday}))),
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({"ticket":holiday,"trade":{"mode":"live"}})),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
@@ -1448,7 +2010,7 @@ async fn pm_indexes_use_thirteen_hundred_et_on_early_close_and_holiday_is_closed
 
     let fixture = Fixture::new().await;
     fixture.mock.hours_unavailable.store(true, Ordering::SeqCst);
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let (status, chain) = request(&app, fixture.request(chain_path, None)).await;
     assert_eq!(status, StatusCode::OK, "{chain}");
     assert!(chain["expiration"]["settlementAt"].is_null());
@@ -1457,7 +2019,7 @@ async fn pm_indexes_use_thirteen_hundred_et_on_early_close_and_holiday_is_closed
 #[tokio::test]
 async fn chain_exposes_decimal_iv_without_a_second_percent_conversion() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.host(false).await);
+    let app = fixture.router(&fixture.host().await);
     let chain_path = "/v1/chain?symbol=SPX&date=2030-01-18&root=SPXW&settlement=pm";
     let (status, chain) = request(&app, fixture.request(chain_path, None)).await;
     assert_eq!(status, StatusCode::OK, "{chain}");
@@ -1471,7 +2033,7 @@ async fn chain_exposes_decimal_iv_without_a_second_percent_conversion() {
 #[tokio::test]
 async fn three_second_polling_coalesces_broker_requests() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let preview_id = preview(&app, &fixture).await;
     request(&app, submit(&fixture, &preview_id, "polling")).await;
     let start_requests = fixture.mock.requests.load(Ordering::SeqCst);
@@ -1514,7 +2076,7 @@ async fn three_second_polling_coalesces_broker_requests() {
 async fn startup_recovers_interrupted_send_without_resending() {
     let fixture = Fixture::new().await;
     fixture.mock.missing_location.store(true, Ordering::SeqCst);
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let id = preview(&app, &fixture).await;
     let (_, unknown) = request(&app, submit(&fixture, &id, "restart-key")).await;
     let order = &unknown["order"];
@@ -1534,7 +2096,7 @@ async fn startup_recovers_interrupted_send_without_resending() {
     )
     .unwrap();
     fixture.mock.show_order.store(true, Ordering::SeqCst);
-    let restarted = fixture.host(false).await;
+    let restarted = fixture.host().await;
     let phase = || {
         db.query_row(
             "SELECT phase FROM order_intents WHERE id=?1",
@@ -1562,7 +2124,7 @@ async fn startup_recovers_interrupted_send_without_resending() {
 #[tokio::test]
 async fn market_payoff_positions_and_groups_use_the_v1_contract() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.host(false).await);
+    let app = fixture.router(&fixture.host().await);
     let (_, quotes) = request(
         &app,
         fixture.request("/v1/quotes?symbols=SPX,SPXW300118C05000000", None),
@@ -1747,7 +2309,7 @@ async fn market_payoff_positions_and_groups_use_the_v1_contract() {
 async fn a_calendar_takes_its_carry_and_smile_from_the_front_chain() {
     let fixture = Fixture::new().await;
     fixture.mock.chain_priced.store(true, Ordering::SeqCst);
-    let app = fixture.router(&fixture.host(false).await);
+    let app = fixture.router(&fixture.host().await);
     let mut calendar = ticket();
     calendar.as_object_mut().unwrap().remove("timeInForce");
     calendar["legs"] = json!([

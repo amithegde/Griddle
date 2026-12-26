@@ -24,6 +24,7 @@ import {
   type OrderPreviewResponse,
   type OrderSummary,
   type OrderTicket,
+  type OrderRole,
   type PackageMarket,
   type PriceEffect,
   type Quote,
@@ -35,8 +36,10 @@ import {
   type TableSize,
   type TimeInForce,
   type TokenStatus,
+  type TrackedPosition,
+  type TradeIntent,
 } from "./api.gen";
-import { contractName, legTitle, limitPrice, marketDate, parsePrice, parseQuantity, symbolName, title } from "./format";
+import { legTitle, limitPrice, marketDate, parsePrice, parseQuantity, symbolName, title } from "./format";
 import { JobsBoard } from "./jobs";
 import type { Measure } from "./measure";
 import type { Pick } from "./strategies";
@@ -52,6 +55,9 @@ const CANCEL_TONES: Record<CancellationState, Notice["tone"]> = {
 /** Marks a submission whose outcome this browser has not seen. */
 const SENDING_PREFIX = "griddle.sending.";
 const UNKNOWN_CANCEL = "Cancel status unknown. Check your orders at Schwab.";
+const newTrade = (): TradeIntent => ({
+  mode: "paper", role: null, strategyId: null, positionId: null,
+});
 
 export interface Leg {
   /** Stays with the leg through every change to it. */
@@ -109,7 +115,8 @@ export type Confirmation =
   | { kind: "legQuantity"; index: number }
   | { kind: "reconciled" }
   | { kind: "leaveOrder"; orderId: string }
-  | { kind: "pauseTracking" };
+  | { kind: "pauseTracking" }
+  | { kind: "replaceTicket"; apply: () => void };
 
 export interface Scenario {
   /** Percent of the way to the earliest expiry. null is now. */
@@ -151,6 +158,7 @@ const flipped: Record<Instruction, Instruction> = {
 };
 
 export class Desk {
+  trade = newTrade();
   health: HealthResponse | null = null;
   connectionError: string | null = null;
   token: TokenStatus | null = null;
@@ -183,7 +191,6 @@ export class Desk {
   legs: Leg[] = [];
   private nextLegId = 1;
   /** The next expiry click moves the selected leg. */
-  pickingExpiry = false;
   selectedLeg: number | null = null;
   /** The last sign-in started here. Its page's address is only held in memory. */
   private started: SignInResponse | null = null;
@@ -232,7 +239,7 @@ export class Desk {
   private listeners = new Set<() => void>();
 
   constructor(
-    private readonly api: Api,
+    readonly api: Api,
     private readonly storage: Storage,
     private readonly clock: Clock = systemClock,
   ) {
@@ -702,6 +709,7 @@ export class Desk {
   }
 
   private changeSymbol(symbol: string): void {
+    this.trade = newTrade();
     this.enteredSymbol = this.symbol = symbol;
     this.symbolInput = symbolName(symbol);
     this.expirations = null;
@@ -710,7 +718,6 @@ export class Desk {
     this.clearShown();
     this.legs = [];
     this.selectedLeg = null;
-    this.pickingExpiry = false;
     this.scenario = { date: null, range: null, iv: null };
     this.manualEffect = null;
     this.limitText = "";
@@ -726,12 +733,7 @@ export class Desk {
     const moving = leg && !sameKey(leg.contract.expiration.key, key) ? leg : null;
     // A second choice for the leg replaces the first.
     if (leg && !this.builderLocked) this.moves.delete(leg.id);
-    const picked = this.pickingExpiry;
-    this.pickingExpiry = false;
-    if (this.builderLocked || (!moving && sameKey(this.activeExpiry, key))) {
-      if (picked) this.changed();
-      return;
-    }
+    if (this.builderLocked || (!moving && sameKey(this.activeExpiry, key))) return;
     if (!sameKey(this.activeExpiry, key)) {
       this.activeExpiry = key;
       this.resetChain();
@@ -770,18 +772,11 @@ export class Desk {
     }
   }
 
-  /** Asks for the next expiry click to move this leg. */
-  startExpiryPick(index: number): void {
+  /** Moves the leg chosen in the menu, even if another leg was selected. */
+  selectLegExpiry(index: number, key: ExpirationKey): void {
     if (this.builderLocked || !this.legs[index]) return;
-    this.selectedLeg = index;
-    this.pickingExpiry = true;
-    this.changed();
-  }
-
-  cancelExpiryPick(): void {
-    this.pickingExpiry = false;
-    this.selectedLeg = null;
-    this.changed();
+    this.selectLeg(index);
+    this.selectExpiry(key);
   }
 
   stepExpiry(by: -1 | 1): void {
@@ -793,7 +788,6 @@ export class Desk {
 
   setView(view: View): void {
     this.view = view;
-    this.pickingExpiry = false;
     this.refreshAnalysis();
     this.changed();
   }
@@ -871,7 +865,6 @@ export class Desk {
     }
     this.legs = picks.reduce((legs, pick) => this.withLeg(legs, pick), replace ? [] : this.legs);
     this.selectedLeg = null;
-    this.pickingExpiry = false;
     this.view = "builder";
     this.legsChanged("The legs changed.");
     const [front] = picks.map((pick) => pick.contract.expiration.key).sort(compareKeys);
@@ -892,7 +885,6 @@ export class Desk {
     }
     this.legs = this.withLeg(this.legs, pick);
     this.selectedLeg = null;
-    this.pickingExpiry = false;
     this.legsChanged("The legs changed.");
     void this.pollQuotes();
     void this.pollLegChains();
@@ -937,6 +929,19 @@ export class Desk {
     const instruction = flipped[leg.order.instruction];
     if (!this.duplicate(index, leg.order.symbol, instruction)) {
       this.editLeg(index, { instruction }, "The leg side changed.");
+    }
+  }
+
+  flipLegAction(index: number): void {
+    const leg = this.legs[index];
+    if (!leg || this.builderLocked) return;
+    const action: Record<Instruction, Instruction> = {
+      buyToOpen: "buyToClose", sellToOpen: "sellToClose",
+      buyToClose: "buyToOpen", sellToClose: "sellToOpen",
+    };
+    const instruction = action[leg.order.instruction];
+    if (!this.duplicate(index, leg.order.symbol, instruction)) {
+      this.editLeg(index, { instruction }, "The leg instruction changed.");
     }
   }
 
@@ -989,7 +994,6 @@ export class Desk {
   selectLeg(index: number | null): void {
     if (this.builderLocked) return;
     this.selectedLeg = index;
-    this.pickingExpiry = false;
     this.changed();
   }
 
@@ -997,7 +1001,7 @@ export class Desk {
     if (this.builderLocked || !this.legs[index]) return;
     this.legs = this.legs.filter((_, at) => at !== index);
     this.selectedLeg = null;
-    this.pickingExpiry = false;
+    if (this.legs.length === 0) this.trade = newTrade();
     this.legsChanged("The legs changed.");
   }
 
@@ -1005,14 +1009,8 @@ export class Desk {
     if (this.builderLocked) return;
     this.legs = [];
     this.selectedLeg = null;
-    this.pickingExpiry = false;
+    this.trade = newTrade();
     this.legsChanged("The legs were cleared.");
-  }
-
-  /** `contractName` of the leg waiting for an expiry. */
-  get pickingName(): string | null {
-    const leg = this.pickingExpiry ? this.legs[this.selectedLeg ?? -1] : undefined;
-    return leg ? contractName(leg.contract) : null;
   }
 
   // Analysis
@@ -1165,12 +1163,40 @@ export class Desk {
     if (!this.tradingFeed) return "Wait for current quotes.";
     if (this.moving) return "Wait for the leg expiration to load.";
     if (!this.orderTicket) return "Enter a positive quantity and a limit price.";
+    if (this.trade.mode === "paper" && !this.trade.positionId && !this.trade.strategyId) {
+      return "Select a strategy for the new paper position.";
+    }
     return null;
   }
 
   setQuantity(text: string): void {
     this.quantityText = text;
     this.ticketChanged("The order inputs changed.");
+  }
+
+  setTrade(trade: TradeIntent): void {
+    if (this.builderLocked) return;
+    this.trade = trade;
+    this.invalidateReview("The trade assignment changed.");
+    this.changed();
+  }
+
+  startPositionOrder(position: TrackedPosition, role: OrderRole | null, picks: Pick[]): boolean {
+    if (!this.canStartPositionOrder) return false;
+    this.invalidateReview("The position changed.");
+    this.ticket = { kind: "editing" };
+    this.ticketNote = null;
+    this.changeSymbol(position.symbol);
+    this.view = "builder";
+    this.setTrade({ mode: position.mode, role, positionId: position.positionId, strategyId: position.strategyId });
+    this.quantityText = "1";
+    if (picks.length > 0) this.addStrategy(picks, true);
+    return true;
+  }
+
+  get canStartPositionOrder(): boolean {
+    return !!this.health && !this.builderLocked && this.ticket.kind !== "unknown" &&
+      !(this.ticket.kind === "result" && isUncertain(this.ticket.order));
   }
 
   setLimit(text: string): void {
@@ -1226,14 +1252,12 @@ export class Desk {
       reason = "The leg expiration changed.";
     } else if (!this.tradingFeed) {
       reason = "Quotes are unavailable. Review the order again when they return.";
-    } else if (this.health?.liveOrders !== preview.liveOrders) {
-      reason = "The host's order mode changed.";
     } else if (
       this.clock.monotonic() - received >= window ||
       this.clock.wall() >= preview.reviewExpiresAt
     ) {
       reason = "The review expired. Review the order again.";
-    } else if (JSON.stringify(this.orderTicket) !== requested) {
+    } else if (JSON.stringify({ ticket: this.orderTicket, trade: this.trade }) !== requested) {
       reason = "The order inputs changed.";
     } else {
       return;
@@ -1245,18 +1269,19 @@ export class Desk {
     if (this.ticket.kind !== "editing" || this.reviewReason !== null) return;
     const ticket = this.orderTicket;
     if (!ticket) return;
+    const input = { ticket, trade: this.trade };
     const generation = this.ticketGeneration;
     this.ticket = { kind: "previewing" };
     this.ticketNote = null;
     this.changed();
     const stale = () => generation !== this.ticketGeneration || this.ticket.kind !== "previewing";
     try {
-      const preview = await this.api.post<OrderPreviewResponse>(routes.ORDER_PREVIEW, { ticket });
+      const preview = await this.api.post<OrderPreviewResponse>(routes.ORDER_PREVIEW, input);
       if (stale()) return;
       this.ticket = {
         kind: "review",
         preview,
-        requested: JSON.stringify(ticket),
+        requested: JSON.stringify(input),
         received: this.clock.monotonic(),
         idempotencyKey: crypto.randomUUID(),
       };
@@ -1311,8 +1336,14 @@ export class Desk {
     if (this.ticket.kind !== "result" || isUncertain(this.ticket.order)) return;
     const { order } = this.ticket;
     if (isOpen(order)) this.confirmation = { kind: "leaveOrder", orderId: order.orderId };
-    else this.ticket = { kind: "editing" };
+    else this.startNewTicket();
     this.changed();
+  }
+
+  private startNewTicket(): void {
+    this.trade = newTrade();
+    this.ticket = { kind: "editing" };
+    this.ticketNote = null;
   }
 
   // Sent order
@@ -1376,15 +1407,18 @@ export class Desk {
         break;
       case "reconciled":
         for (const key of this.pendingSends()) this.storage.removeItem(key);
-        this.ticket = { kind: "editing" };
+        this.startNewTicket();
         break;
       case "leaveOrder":
         if (this.ticket.kind === "result" && !isUncertain(this.ticket.order)) {
-          this.ticket = { kind: "editing" };
+          this.startNewTicket();
         }
         break;
       case "pauseTracking":
         void this.jobs.setSchedule("orderTracking", { enabled: false });
+        break;
+      case "replaceTicket":
+        confirmation.apply();
         break;
     }
     this.changed();

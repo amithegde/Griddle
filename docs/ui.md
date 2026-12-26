@@ -8,14 +8,14 @@ A collapsible navigation at the left, and beside it a page: a fixed header over 
 
 ```
 ┌───────────────┬──────────────────────────────────────────────────────────────────────────────┐
-│ Griddle   [◧] │ Builder [SPX] [Load] 6,012.30 +8.10 (Live) [+ Add] [Builder|Chain]  (DRY RUN) │ 44
+│ Griddle   [◧] │ Builder [SPX] [Load] 6,012.30 +8.10 (Live) [+ Add] [Builder|Chain]            │ 44
 │               │┌───────────────────────────────────────────────────┐┌──────────────────────┐ ▲
 │ ▤ Positions   ││ Payoff   [P/L $|P/L %|Value|Risk] [Graph|Table]   ││ Legs 4       [Clear] │ █
 │ ⨯ Builder     ││ graph or table                                    ││ + 1 5950P     12.40  │ █
 │ ▥ Analytics   ││                                                   ││     4/21   Δ · IV    │ █
 │ ◷ Jobs        ││                                                   │└──────────────────────┘ │
 │ ⚙ Settings    ││ Date ━━━●     Range ●━━━     Average IV ━●━━      │┌──────────────────────┐ │
-│               │└───────────────────────────────────────────────────┘│ Order      (DRY RUN) │ │
+│               │└───────────────────────────────────────────────────┘│ Order        [Paper] │ │
 │               │┌───────────────────────────────────────────────────┐│ Quantity        [ 1 ]│ │
 │               ││ Expirations 7d, 14d                               ││ Limit  [Debit][5.90] │ │
 │               ││ ███ Mar ███ ████████ Apr ████████                 ││ Bid / Mid / Ask      │ │
@@ -37,7 +37,10 @@ On the Builder page the legs and ticket column is 320 wide and stays in view whi
 - `Griddle` with its mark, which opens the default page, the pages `Positions`, `Builder`, `Analytics`, `Jobs` and `Settings`, and at the bottom the theme switch and the Schwab button. The current page is marked.
 - The button at the top or `Ctrl+B` collapses it from 216 to 56: the mark and icons, with tooltips. The browser remembers the choice; until then it starts collapsed below a 1280 window.
 - The URL fragment (`#/positions`, `#/builder`, `#/analytics`, `#/jobs`, `#/settings`) names the page, so reload and Back work. Any other fragment opens the default page, `Positions` until [Settings](#settings) names another.
-- `Positions` and `Analytics` are not built yet and say so: they will list and analyze held positions.
+- `Positions` creates empty positions with stable IDs and shows their underlying, status, remaining contracts, and orders by role. Add an order to open the builder for that position. The page also accepts drag-and-drop from its unassigned orders list.
+- `Orders` lists assigned and unassigned orders. Import Schwab option orders by ET date and assign an order to a position with the position and role selectors.
+- `Strategies` creates and renames the strategy names available in the builder and positions page. Position assignments keep the same strategy ID after a rename.
+- `Analytics` is reserved for position analytics.
 - Switching pages keeps the builder's state, strike scroll and ticket. The strategy dialog closes on leaving `Builder`. The not-connected banner, notices and confirmations show on every page.
 - Theme switch: a swatch per [theme](#3-themes), applied on click; collapsed, a menu.
 - Schwab button: opens the Schwab connection dialog. A light says the state, pulsing green while access works, amber, red, or gray when unknown, with the text below beside it, or as its tooltip when collapsed.
@@ -54,7 +57,7 @@ On the Builder page the legs and ticket column is 320 wide and stays in view whi
 A working token is `pos`; `Not connected` and every failed state are `neg`. It is `warn` near expiry and after a renewal that got no answer or was refused while access still works.
 
 ### Page header
-- The page's title, the controls that scope the page, and at the right the environment badge: `DRY RUN` (info color) or `LIVE` (solid). Always visible, repeated on the ticket and its review.
+- The title and controls scope the page. The builder ticket and review show their chosen trade mode.
 - Before that badge, on every page while the connected token gives no access: a solid red button with an icon, `Access token expired`, `Access token rejected`, `Renewal refused` or `Sign-in expired`. It opens the connection dialog. An expired access token the host can still renew does not show it.
 - Builder: symbol input. Enter or `Load` loads the chain. If unsent legs exist, confirm before switching symbol; legs never carry across symbols.
 - An index has one name everywhere, e.g. `SPX` for `$SPX` and `SPXW`; requests and orders keep the exact symbols. The review shows a leg's exact symbol as its tooltip. AM settlement is marked `AM`.
@@ -89,7 +92,7 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 - A bar per month (`Dec`, `Jan '27`) over its day numbers. Suffix `AM` for AM-settled expiries; AM and PM on one date are separate.
 - No scrollbar: drag or turn the wheel to scroll; an end with more beyond it fades. At its end the wheel scrolls the page, as on the strike line.
 - Click: a selected leg moves to that date, otherwise it becomes the active expiry. Every expiry used by a leg is filled with its expiry color; the active one has an accent ring.
-- After a leg menu's `Change expiration` the strip pulses and the label reads `Pick a date for 7405P` until a date or `Esc`.
+- Hovering a date shows the weekday. A leg menu's `Change expiration` expands the scrollable strip in that menu and selects the leg's current date. Choosing a date closes the menu.
 
 ### Strikes
 - A number line in a linear price scale: the usual strike step near spot is 12px. A tick per listed strike of the active expiry, taller and labelled at round strikes at least 56px apart. Ends fade.
@@ -102,7 +105,7 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 ### Leg menu
 - Header `SPX 7405P 12/31/26`. Quantity stepper (fewer/more contracts, side kept, minimum 1) beside the mid or mark.
 - Bid, Ask, Volume, OI, IV, Delta, Theta, Gamma, Vega, Rho from the leg's quote, per contract, the greeks signed for the side held.
-- `Switch to Call/Put` (same strike and expiry; disabled when unlisted), `Switch to Buy/Sell`, `Change expiration`, `Exclude`/`Include`, `Remove`. The menu stays open for quantity changes and quote updates.
+- `Switch to Call/Put` (same strike and expiry; disabled when unlisted), `Switch to Buy/Sell`, open/close instruction, `Change expiration`, `Exclude`/`Include`, `Remove`. The menu stays open for quantity changes and quote updates.
 
 Both menus open below their anchor, or above it, inside the window. Arrows, `Home`, `End` move; `Enter` chooses; `Esc` closes and returns focus. They close on an outside press, when their anchor scrolls, when the builder locks and when the leg is gone.
 
@@ -218,7 +221,7 @@ Values are in `web/src/themes.css`, which sets every token for every theme. A te
 | `primary`, `on-primary` | main action and `LIVE` |
 | `accent` | focus ring, slider fill, active expiry |
 | `pos`, `neg` | gain, buy, working; loss, sell, failed |
-| `warn`, `info` | stale, delayed; breakevens, links, `DRY RUN` |
+| `warn`, `info` | stale or delayed data, trade mode, breakevens, and links |
 | `call`, `put`, `on-chip` | leg chips and chart series |
 | `expiry-1..4`, `on-expiry` | leg expiries, nearest first, cycling |
 | `sidebar*`, `beacon*` | navigation and its status light |
@@ -233,7 +236,7 @@ Alpha: chart fill `pos`/`neg` 32% at the extreme → 3% at zero; heat cells 6% t
 ### Spacing and shape
 - Card gap 4; control gap 8. Buttons and segments are pills, 28 high; inputs 32; the main action 36; chain rows 24.
 - Radius: 0 (cards), 14 (dialogs), 8 (inputs, menus, rows). Borders 1; focus ring 2 `accent`.
-- Shadows only on menus, dialogs, readouts and toasts. Motion only for the date-picking pulse, the connection and spot lights and the navigation's width, off with reduced motion.
+- Shadows only on menus, dialogs, readouts and toasts. Motion only for the connection and spot lights and the navigation's width, off with reduced motion.
 
 ### Number formats
 Prices 2 dp; strikes without trailing zeros; money `$2,850` (cents only under $100); negative `−$120` (U+2212); percent 1 dp (chart, IV), 2 dp (spot change); times in America/New_York, labeled ET.
@@ -252,6 +255,6 @@ Prices 2 dp; strikes without trailing zeros; money `$2,850` (cents only under $1
 - Fill and reject toasts; loading skeletons.
 
 ## 6. Not in v1
-Listing or analyzing positions in the web app · strategy groups, open orders and order history, which the CLI lists with positions · custom themes · candlestick/price chart, indicators, order book, trades tape · expected move, greeks over price · optimizer, historical charts, flow · saved/shared trades · market, stop, bracket, conditional orders · modify-in-place (cancel and re-enter) · >4 legs, stock legs · multi-window, detachable or rearrangeable panels · multiple accounts · watchlists, alerts, social, deposits/transfers · mobile/compact layout · tips and promo popups.
+Position analytics · brokerage holdings and legacy strategy groups, available through the CLI · custom themes · candlestick/price chart, indicators, order book, trades tape · expected move, greeks over price · optimizer, historical charts, flow · saved/shared trades · market, stop, bracket, conditional order entry · modify-in-place (cancel and re-enter) · more than four legs and stock legs in the builder · multi-window, detachable or rearrangeable panels · multiple accounts · watchlists, alerts, social, deposits/transfers · mobile/compact layout · tips and promo popups.
 
-Broker: Schwab. `LIVE` only when `griddle-host` runs with `--live-orders`. Pricing inputs: docs/payoff.md.
+The ticket selects Paper or Live and can carry a strategy, a position, and an order role. Paper books a simulated fill at the reviewed limit. A standalone paper opening requires a strategy and creates its position when submitted. A standalone Live order can be assigned from Orders. Pricing inputs are in [payoff.md](payoff.md).

@@ -35,18 +35,17 @@ struct Recorded {
 }
 
 impl Recorded {
-    async fn new(level: api::TelemetryLevel, live: bool) -> Self {
-        Self::of(Fixture::new().await, level, live).await
+    async fn new(level: api::TelemetryLevel) -> Self {
+        Self::of(Fixture::new().await, level).await
     }
 
-    async fn of(fixture: Fixture, level: api::TelemetryLevel, live: bool) -> Self {
-        let telemetry = Telemetry::open(fixture.directory.path(), level, live);
+    async fn of(fixture: Fixture, level: api::TelemetryLevel) -> Self {
+        let telemetry = Telemetry::open(fixture.directory.path(), level);
         let default = recording(&telemetry);
         let host = Host::open(
             fixture.directory.path(),
             fixture.config.clone(),
             None,
-            live,
             None,
             telemetry.clone(),
         )
@@ -113,7 +112,7 @@ fn named<'a>(spans: &'a [Value], name: &str) -> &'a Value {
 
 #[tokio::test]
 async fn only_griddles_own_code_is_recorded() {
-    let recorded = Recorded::new(api::TelemetryLevel::Verbose, false).await;
+    let recorded = Recorded::new(api::TelemetryLevel::Verbose).await;
     // A library's login message carries the access token.
     tracing::error!(name: "foreign", target: "tungstenite::protocol", "Sending {ACCESS}");
     tracing::error!(name: "foreign", target: "griddle_hostile", "Sending {ACCESS}");
@@ -130,7 +129,7 @@ async fn only_griddles_own_code_is_recorded() {
 
 #[tokio::test]
 async fn a_live_submit_is_one_trace_from_the_request_to_the_broker() {
-    let recorded = Recorded::new(api::TelemetryLevel::Status, true).await;
+    let recorded = Recorded::new(api::TelemetryLevel::Status).await;
     let order = recorded.submit("one-trace").await;
 
     let server = format!("POST {}", api::routes::ORDER_SUBMIT);
@@ -176,7 +175,7 @@ async fn a_live_submit_is_one_trace_from_the_request_to_the_broker() {
 
 #[tokio::test]
 async fn a_callers_trace_is_joined_only_with_a_valid_bearer() {
-    let recorded = Recorded::new(api::TelemetryLevel::Status, false).await;
+    let recorded = Recorded::new(api::TelemetryLevel::Status).await;
     let health = |token: &str, trace: &str| {
         let mut req = make_request(api::routes::HEALTH, Some(HOST), Some(token), None);
         req.headers_mut()
@@ -203,7 +202,7 @@ async fn a_callers_trace_is_joined_only_with_a_valid_bearer() {
 
 #[tokio::test]
 async fn a_quick_poll_is_counted_but_not_stored() {
-    let recorded = Recorded::new(api::TelemetryLevel::Status, false).await;
+    let recorded = Recorded::new(api::TelemetryLevel::Status).await;
     let health = format!("GET {}", api::routes::HEALTH);
     for _ in 0..20 {
         read(&recorded.app, &recorded.fixture, api::routes::HEALTH).await;
@@ -236,7 +235,7 @@ async fn a_quick_poll_is_counted_but_not_stored() {
 
 #[tokio::test]
 async fn a_raised_level_applies_at_once_and_ends_by_itself() {
-    let recorded = Recorded::new(api::TelemetryLevel::Status, false).await;
+    let recorded = Recorded::new(api::TelemetryLevel::Status).await;
     let change = |body: Value| {
         recorded
             .fixture
@@ -282,7 +281,7 @@ async fn a_raised_level_applies_at_once_and_ends_by_itself() {
 
 #[tokio::test]
 async fn telemetry_routes_are_guarded_and_check_what_they_are_asked() {
-    let recorded = Recorded::new(api::TelemetryLevel::Status, false).await;
+    let recorded = Recorded::new(api::TelemetryLevel::Status).await;
     let trace = format!("{}?traceId={CALLER}", telemetry_routes::TRACE);
     for (path, body) in [
         (telemetry_routes::STATUS, None),
@@ -340,7 +339,7 @@ async fn a_store_that_cannot_be_used_changes_nothing_else() {
             Broken::Directory => fs::create_dir(&path).unwrap(),
             Broken::Garbage => fs::write(&path, &garbage).unwrap(),
         }
-        let recorded = Recorded::of(fixture, api::TelemetryLevel::Status, true).await;
+        let recorded = Recorded::of(fixture, api::TelemetryLevel::Status).await;
         let (app, fixture) = (&recorded.app, &recorded.fixture);
         if matches!(broken, Broken::Locked) {
             assert!(recorded.telemetry.flush(WAIT));
@@ -392,7 +391,7 @@ fn database_at(path: &Path) -> rusqlite::Connection {
 
 #[tokio::test]
 async fn the_offline_read_answers_as_the_route_did() {
-    let recorded = Recorded::new(api::TelemetryLevel::Status, false).await;
+    let recorded = Recorded::new(api::TelemetryLevel::Status).await;
     let quotes = recorded.fixture.request("/v1/quotes?symbols=SPX", None);
     *recorded.fixture.mock.quote_mode.lock().unwrap() = QuoteMode::Unavailable;
     assert!(!request(&recorded.app, quotes).await.0.is_success());
@@ -439,7 +438,7 @@ async fn the_offline_read_answers_as_the_route_did() {
 
 #[tokio::test]
 async fn the_cleanup_job_deletes_only_what_is_too_old() {
-    let recorded = Recorded::new(api::TelemetryLevel::Status, false).await;
+    let recorded = Recorded::new(api::TelemetryLevel::Status).await;
     assert!(recorded.telemetry.flush(WAIT));
     let path = recorded.fixture.directory.path().join("telemetry.sqlite3");
     let db = database_at(&path);
@@ -535,7 +534,7 @@ async fn the_cleanup_job_deletes_only_what_is_too_old() {
 
 #[tokio::test]
 async fn a_callers_trace_keeps_its_logs_though_the_same_was_just_stored() {
-    let recorded = Recorded::new(api::TelemetryLevel::Status, false).await;
+    let recorded = Recorded::new(api::TelemetryLevel::Status).await;
     // A failed expiry read is not cached, so every request reaches the broker.
     let mock = &recorded.fixture.mock;
     mock.expirations_unavailable.store(true, Ordering::SeqCst);
@@ -568,7 +567,7 @@ async fn a_callers_trace_keeps_its_logs_though_the_same_was_just_stored() {
 
 #[tokio::test]
 async fn an_order_whose_outcome_is_unknown_is_listed_with_the_errors() {
-    let recorded = Recorded::new(api::TelemetryLevel::Status, true).await;
+    let recorded = Recorded::new(api::TelemetryLevel::Status).await;
     let (app, fixture) = (&recorded.app, &recorded.fixture);
     let order = recorded.submit("cancel-unknown").await;
     fixture.mock.cancel_failure.store(500, Ordering::SeqCst);
@@ -598,7 +597,7 @@ async fn an_order_whose_outcome_is_unknown_is_listed_with_the_errors() {
 
 #[tokio::test]
 async fn an_interrupted_cancellation_is_logged_when_the_host_starts() {
-    let recorded = Recorded::new(api::TelemetryLevel::Status, true).await;
+    let recorded = Recorded::new(api::TelemetryLevel::Status).await;
     let order = recorded.submit("interrupted-cancel").await;
     let Recorded {
         fixture,
@@ -615,7 +614,6 @@ async fn an_interrupted_cancellation_is_logged_when_the_host_starts() {
         fixture.directory.path(),
         fixture.config.clone(),
         None,
-        false,
         None,
         telemetry.clone(),
     )
@@ -635,7 +633,7 @@ async fn an_interrupted_cancellation_is_logged_when_the_host_starts() {
 
 #[tokio::test]
 async fn metric_points_are_returned_up_to_a_limit() {
-    let recorded = Recorded::new(api::TelemetryLevel::Status, false).await;
+    let recorded = Recorded::new(api::TelemetryLevel::Status).await;
     assert!(recorded.telemetry.flush(WAIT));
     let db = database_at(&recorded.fixture.directory.path().join("telemetry.sqlite3"));
     let now = Utc::now().timestamp_nanos_opt().unwrap();

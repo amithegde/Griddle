@@ -1,7 +1,10 @@
+import { useLayoutEffect, useRef, useState } from "react";
+
 import { isBuy, type Desk } from "../desk";
 import { grouped, known, legTitle, price } from "../format";
 import { IconButton } from "../ui/Button";
 import { Menu, MenuItem, MenuTitle, type Anchor } from "../ui/Menu";
+import { ExpirationStrip } from "./Expirations";
 
 export function LegMenu({
   desk,
@@ -14,6 +17,12 @@ export function LegMenu({
   anchor: Anchor;
   onClose: (press?: Event) => void;
 }) {
+  const [calendar, showCalendar] = useState(false);
+  const change = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (calendar) (change.current?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')
+      ?? change.current?.querySelector<HTMLButtonElement>("button"))?.focus({ preventScroll: true });
+  }, [calendar]);
   const leg = desk.legs[index]!;
   const buy = isBuy(leg.order.instruction);
   const quote = desk.quote(leg.order.symbol);
@@ -91,9 +100,30 @@ export function LegMenu({
       <MenuItem icon="side" onClick={choose(() => desk.flipSide(index))}>
         Switch to {buy ? "Sell" : "Buy"}
       </MenuItem>
-      <MenuItem icon="calendar" onClick={choose(() => desk.startExpiryPick(index))}>
+      <MenuItem icon="swap" onClick={choose(() => desk.flipLegAction(index))}>
+        {leg.order.instruction.endsWith("Open") ? "Change to close" : "Change to open"}
+      </MenuItem>
+      <MenuItem icon="calendar" aria-expanded={calendar} onClick={() => showCalendar(!calendar)}>
         Change expiration
       </MenuItem>
+      {calendar && (
+        <div ref={change} className="min-w-0 border-t border-line py-2">
+          {desk.expirations ? (
+            <ExpirationStrip
+              desk={desk}
+              expirations={desk.expirations}
+              selected={leg.contract.expiration.key}
+              onSelect={(key) => {
+                desk.selectLegExpiry(index, key);
+                onClose();
+              }}
+              inMenu
+            />
+          ) : (
+            <p role="status" className="px-3 text-muted">{desk.marketError ?? "Loading expirations…"}</p>
+          )}
+        </div>
+      )}
       <MenuItem
         icon={leg.excluded ? "eye" : "eyeOff"}
         onClick={choose(() => desk.toggleExcluded(index))}

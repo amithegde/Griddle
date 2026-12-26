@@ -1,7 +1,7 @@
 CREATE TABLE runs (              -- OTel resource: one per host process
     id INTEGER PRIMARY KEY,
     started_unix_nano INTEGER NOT NULL,
-    resource TEXT NOT NULL       -- service.name, service.version, service.instance.id, process.pid, griddle.live_orders
+    resource TEXT NOT NULL       -- service.name, service.version, service.instance.id, process.pid
 );
 CREATE TABLE spans (
     id INTEGER PRIMARY KEY,

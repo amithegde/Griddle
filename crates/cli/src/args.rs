@@ -83,6 +83,20 @@ pub enum Command {
         command: OrdersCommand,
     },
     Positions,
+    /// Manage locally tracked live and paper positions.
+    TrackedPositions {
+        #[command(subcommand)]
+        command: Option<TrackedPositionCommand>,
+    },
+    /// Manage durable strategy names.
+    Strategies {
+        #[command(subcommand)]
+        command: Option<StrategyCommand>,
+    },
+    Jobs {
+        #[command(subcommand)]
+        command: Option<JobCommand>,
+    },
     StrategyGroups {
         #[command(subcommand)]
         command: Option<GroupCommand>,
@@ -231,6 +245,14 @@ pub enum OrderCommand {
         /// Defaults to day with flags.
         #[arg(long, value_parser = ["day", "gtc"], conflicts_with = "ticket")]
         time_in_force: Option<String>,
+        #[arg(long, value_enum, default_value = "paper")]
+        mode: Mode,
+        #[arg(long, value_enum)]
+        role: Option<Role>,
+        #[arg(long)]
+        strategy_id: Option<String>,
+        #[arg(long)]
+        position_id: Option<String>,
     },
     Submit {
         #[arg(long)]
@@ -247,6 +269,13 @@ pub enum OrderCommand {
 #[derive(Subcommand)]
 pub enum OrdersCommand {
     Open,
+    /// Import orders entered in Schwab or thinkorswim using inclusive ET dates.
+    Import {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: Option<String>,
+    },
     History {
         /// Lower bound in Unix milliseconds.
         #[arg(long, allow_negative_numbers = true)]
@@ -256,6 +285,110 @@ pub enum OrdersCommand {
         to_entered_at: Option<UnixMillis>,
         #[arg(long)]
         limit: Option<u32>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Mode {
+    Paper,
+    Live,
+}
+
+impl From<Mode> for griddle_api::TradeMode {
+    fn from(value: Mode) -> Self {
+        match value {
+            Mode::Paper => Self::Paper,
+            Mode::Live => Self::Live,
+        }
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Role {
+    Opening,
+    Adjustment,
+    Closing,
+}
+
+impl From<Role> for griddle_api::OrderRole {
+    fn from(value: Role) -> Self {
+        match value {
+            Role::Opening => Self::Opening,
+            Role::Adjustment => Self::Adjustment,
+            Role::Closing => Self::Closing,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub enum StrategyCommand {
+    List,
+    Create {
+        #[arg(long)]
+        name: String,
+    },
+    Rename {
+        #[arg(long)]
+        strategy_id: String,
+        #[arg(long)]
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum JobCommand {
+    List,
+    History {
+        #[arg(long)]
+        job: String,
+    },
+    Run {
+        #[arg(long)]
+        job: String,
+    },
+    Rename {
+        #[arg(long)]
+        job: String,
+        #[arg(long)]
+        name: String,
+    },
+    Schedule {
+        #[arg(long)]
+        job: String,
+        #[arg(long)]
+        interval_seconds: Option<u32>,
+        #[arg(long)]
+        enabled: Option<bool>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TrackedPositionCommand {
+    List,
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        symbol: String,
+        #[arg(long, value_enum, default_value = "paper")]
+        mode: Mode,
+        #[arg(long)]
+        strategy_id: Option<String>,
+    },
+    Assign {
+        #[arg(long)]
+        position_id: String,
+        #[arg(long)]
+        order_id: String,
+        #[arg(long, value_enum)]
+        role: Option<Role>,
+    },
+    SetStrategy {
+        #[arg(long)]
+        position_id: String,
+        /// Omit to clear the current strategy.
+        #[arg(long)]
+        strategy_id: Option<String>,
     },
 }
 

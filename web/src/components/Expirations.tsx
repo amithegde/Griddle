@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 
-import type { Expiration } from "../api.gen";
+import type { Expiration, ExpirationKey } from "../api.gen";
 import { keyId, sameKey, type Desk } from "../desk";
 import { dayName, easternTime, expiry, monthName, UNKNOWN, symbolName } from "../format";
 import { expiryColor } from "../expiry";
@@ -10,6 +10,7 @@ import { useDragScroll } from "../ui/useDragScroll";
 
 /** Kept clear of the fades at either end. */
 const FADE_PX = 48;
+const weekdayName = new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: "UTC" });
 
 /** Days to expiry of the legs' expiries, else of the active one. */
 function dayCounts(desk: Desk, expirations: Expiration[]): string {
@@ -23,23 +24,14 @@ function dayCounts(desk: Desk, expirations: Expiration[]): string {
 
 export function Expirations({ desk }: { desk: Desk }) {
   const expirations = desk.expirations;
-  const picking = desk.pickingName;
   return (
     <section aria-label="Expirations" className="pb-2">
       <CardHeader
-        title={
-          picking ? (
-            <span role="status" className="text-accent">
-              Pick a date for {picking}
-            </span>
-          ) : (
-            "Expirations"
-          )
-        }
-        note={picking ? undefined : expirations ? dayCounts(desk, expirations) : UNKNOWN}
+        title="Expirations"
+        note={expirations ? dayCounts(desk, expirations) : UNKNOWN}
       />
       {expirations ? (
-        <Strip desk={desk} expirations={expirations} picking={picking !== null} />
+        <ExpirationStrip desk={desk} expirations={expirations} selected={desk.activeExpiry} onSelect={(key) => desk.selectExpiry(key)} />
       ) : (
         <p className="px-3 py-2 text-muted">
           {desk.marketError ?? (desk.health ? "Loading expirations…" : UNKNOWN)}
@@ -49,18 +41,22 @@ export function Expirations({ desk }: { desk: Desk }) {
   );
 }
 
-function Strip({
+export function ExpirationStrip({
   desk,
   expirations,
-  picking,
+  selected,
+  onSelect,
+  inMenu = false,
 }: {
   desk: Desk;
   expirations: Expiration[];
-  picking: boolean;
+  selected: ExpirationKey | null;
+  onSelect: (key: ExpirationKey) => void;
+  inMenu?: boolean;
 }) {
   const { ref, more, handlers } = useDragScroll<HTMLDivElement>();
   const active = useRef<HTMLButtonElement>(null);
-  const activeId = desk.activeExpiry && keyId(desk.activeExpiry);
+  const activeId = selected && keyId(selected);
 
   useEffect(() => {
     const [strip, day] = [ref.current, active.current];
@@ -85,10 +81,7 @@ function Strip({
       {...handlers}
       data-more-left={more.left}
       data-more-right={more.right}
-      className={cx(
-        "flex cursor-grab touch-pan-x gap-1 overflow-x-auto px-3 fade-x scrollbar-none select-none",
-        picking && "bg-accent/10 motion-safe:animate-pick",
-      )}
+      className="flex min-w-0 cursor-grab touch-pan-x gap-1 overflow-x-auto px-3 fade-x scrollbar-none select-none"
     >
       {[...months].map(([month, items]) => (
         <div key={month} className="flex shrink-0 flex-col gap-1">
@@ -98,10 +91,12 @@ function Strip({
           <div className="flex justify-center gap-0.5">
             {items.map((item) => {
               const color = desk.expiryIndex(item.key);
-              const isActive = sameKey(desk.activeExpiry, item.key);
+              const isActive = sameKey(selected, item.key);
+              const weekday = weekdayName.format(new Date(item.key.date));
               return (
                 <button
                   key={keyId(item.key)}
+                  role={inMenu ? "menuitem" : undefined}
                   ref={isActive ? active : null}
                   className={cx(
                     "inline-flex h-6 min-w-7 shrink-0 items-baseline justify-center gap-0.5 rounded-md px-1 text-sm focus-visible:-outline-offset-2 aria-pressed:inset-ring-2 aria-pressed:inset-ring-accent",
@@ -113,11 +108,11 @@ function Strip({
                       ? "border-2 border-accent leading-5 aria-pressed:inset-ring-surface"
                       : "leading-6",
                   )}
-                  title={`${expiry(item.key)} ${symbolName(item.key.root)}`}
+                  title={`${weekday}, ${expiry(item.key)} ${symbolName(item.key.root)}`}
                   aria-label={`${dayName(item.key.date)}${item.key.settlement === "am" ? " AM" : ""} ${symbolName(item.key.root)}`}
                   aria-pressed={isActive}
                   disabled={desk.builderLocked}
-                  onClick={() => desk.selectExpiry(item.key)}
+                  onClick={() => onSelect(item.key)}
                 >
                   {Number(item.key.date.slice(8))}
                   {item.key.settlement === "am" && <small className="text-2xs">AM</small>}

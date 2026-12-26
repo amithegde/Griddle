@@ -157,6 +157,9 @@ reverse the side and use the closing instruction.
 | Multi-leg | `NET_DEBIT`, `NET_CREDIT`, or `NET_ZERO` as appropriate. Use positive per-unit price for debit or credit, on the permitted tick. Direction is in the type. Reject all-sell debit and all-buy credit. |
 | Equal opposite sides, same right | `VERTICAL` for same expiry and different strikes, `CALENDAR` for same strike and different expiries, `DIAGONAL` when both differ |
 | Same-side put and call, same expiry | `STRADDLE` for same strike, `STRANGLE` for different strikes |
+| Two opposite sides on the same right and expiry, with different strikes and unequal quantities | `BACK_RATIO` |
+| Opposite-side put and call at one expiry, equal quantities and put strike below call strike | `COLLAR_SYNTHETIC` |
+| Close one vertical and open another in the same direction | `VERTICAL_ROLL`, or `UNBALANCED_VERTICAL_ROLL` when the sizes differ |
 | Two expiries with a put and a call at each | `DOUBLE_DIAGONAL` when the near pair shares a side and the far pair reverses it |
 | One expiry with a put spread below a call spread | `IRON_CONDOR` or `UNBALANCED_IRON_CONDOR` when the package shape qualifies |
 | One right across three or four strikes | `BUTTERFLY` or `CONDOR` for matching shapes, with the applicable `UNBALANCED_*` variant |
@@ -165,8 +168,29 @@ reverse the side and use the closing instruction.
 Reduce quantities by their GCD for strategy ratios and per-unit price.
 Preserve the original execution quantities on the wire. Check classification
 against the full shape, sides, and ratios before selecting a named strategy.
+Schwab's spread schema also includes `COVERED`, `COLLAR_WITH_STOCK` and
+`MUTUAL_FUND_SWAP`. Griddle's builder currently handles option legs and limit
+orders. The import preserves Schwab's order and spread type for option orders,
+including order types placed outside Griddle.
+
+### Leg instructions and order types
+
+Each leg's instruction combines its buy or sell side with its opening or
+closing effect. A roll can close existing legs and open replacements in
+one ticket. Griddle records the order's role on the position link and sends
+each leg's instruction to Schwab.
+
+The order type sets price and trigger behavior. The Schwab schema includes
+market, limit, stop, stop-limit, trailing stop, trailing stop-limit,
+market-on-close, limit-on-close, exercise, cabinet, non-marketable, net debit,
+net credit, and net zero. Composite OCO and trigger orders carry child strategies.
+Griddle's builder submits single tickets and net-priced option packages.
+Import can read the executable option children of a composite.
 
 ### Submission outcomes
+
+Griddle persists the order claim before posting to the account's
+`orders` resource and links the returned broker ID to the local order.
 
 | Result | Classification |
 | --- | --- |

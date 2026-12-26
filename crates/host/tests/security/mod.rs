@@ -102,7 +102,7 @@ async fn login_codes_are_single_use_and_expire() {
     let fixture = Fixture::new().await;
     let access = fixture.access();
     let app = fixture
-        .open(false, fixture.config.clone())
+        .open(fixture.config.clone())
         .router(access.clone(), Assets::default());
     let code = access.login_code().code;
     assert_eq!(code.expose().len(), 64);
@@ -130,7 +130,7 @@ async fn login_codes_are_single_use_and_expire() {
 #[tokio::test]
 async fn sessions_reach_the_api_but_cannot_mint_login_codes() {
     let fixture = Fixture::new().await;
-    let host = fixture.open(false, fixture.config.clone());
+    let host = fixture.open(fixture.config.clone());
     let access = fixture.access();
     let app = host.router(access.clone(), Assets::default());
     let session = session_token(&app, &access).await;
@@ -182,7 +182,7 @@ async fn sessions_reach_the_api_but_cannot_mint_login_codes() {
 async fn foreign_hosts_and_origins_are_refused_everywhere() {
     let fixture = Fixture::new().await;
     let web = web_directory();
-    let app = fixture.open(false, fixture.config.clone()).router(
+    let app = fixture.open(fixture.config.clone()).router(
         fixture.access(),
         Assets::load(&web.path().join("web")).unwrap(),
     );
@@ -226,7 +226,7 @@ async fn foreign_hosts_and_origins_are_refused_everywhere() {
 async fn the_web_app_is_served_with_strict_headers_and_no_escape() {
     let fixture = Fixture::new().await;
     let web = web_directory();
-    let app = fixture.open(false, fixture.config.clone()).router(
+    let app = fixture.open(fixture.config.clone()).router(
         fixture.access(),
         Assets::load(&web.path().join("web")).unwrap(),
     );
@@ -284,7 +284,7 @@ async fn the_api_token_never_reaches_the_browser() {
     let fixture = Fixture::new().await;
     let web = web_directory();
     let access = fixture.access();
-    let app = fixture.open(false, fixture.config.clone()).router(
+    let app = fixture.open(fixture.config.clone()).router(
         access.clone(),
         Assets::load(&web.path().join("web")).unwrap(),
     );
@@ -309,7 +309,7 @@ async fn the_api_token_never_reaches_the_browser() {
 #[tokio::test]
 async fn a_pasted_token_can_be_set_inspected_and_removed() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     let quotes = format!("{}?symbols=SPX", api::routes::QUOTES);
 
     let (_, empty) = request(&app, fixture.request(api::routes::TOKEN, None)).await;
@@ -382,7 +382,7 @@ async fn a_pasted_token_can_be_set_inspected_and_removed() {
 #[tokio::test]
 async fn replacing_the_token_discards_cached_account_data() {
     let fixture = Fixture::new().await;
-    let host = fixture.host(false).await;
+    let host = fixture.host().await;
     let app = fixture.router(&host);
     let positions = || fixture.request(api::routes::POSITIONS, None);
     for _ in 0..2 {
@@ -406,17 +406,17 @@ async fn replacing_the_token_discards_cached_account_data() {
 
 #[tokio::test]
 async fn previews_made_before_a_token_change_cannot_be_submitted() {
-    for live in [false, true] {
+    for mode in ["paper", "live"] {
         let fixture = Fixture::new().await;
-        let host = fixture.host(live).await;
+        let host = fixture.host().await;
         let app = fixture.router(&host);
-        let before = preview(&app, &fixture).await;
+        let before = super::preview_mode(&app, &fixture, mode).await;
         host.connect(grant(Utc::now()), None).await.unwrap();
         // A code of its own: `conflict` leaves the browser unsure that nothing was sent.
         let (status, body) = request(&app, submit(&fixture, &before, "replaced")).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "previewStale");
-        let before = preview(&app, &fixture).await;
+        let before = super::preview_mode(&app, &fixture, mode).await;
         host.disconnect().await.unwrap();
         let (status, body) = request(&app, submit(&fixture, &before, "removed")).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -429,7 +429,7 @@ async fn previews_made_before_a_token_change_cannot_be_submitted() {
 async fn an_in_flight_refresh_cannot_restore_a_removed_token() {
     for replace in [false, true] {
         let fixture = Fixture::new().await;
-        let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+        let app = fixture.router(&fixture.open(fixture.config.clone()));
         let expired = Utc::now() - chrono::Duration::hours(1);
         let (status, _) = request(&app, paste(&fixture, refreshable(ACCESS, expired))).await;
         assert_eq!(status, StatusCode::OK);
@@ -495,7 +495,7 @@ async fn token_text_stays_out_of_responses_logs_errors_and_files() {
             .finish(),
     );
     let fixture = Fixture::new().await;
-    let host = fixture.open(false, fixture.config.clone());
+    let host = fixture.open(fixture.config.clone());
     let app = fixture.router(&host);
     let issued = Utc::now();
     let token = pasted(ACCESS, Some(REFRESH), issued);
@@ -550,7 +550,7 @@ async fn an_exported_token_connects_another_host() {
             .finish(),
     );
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     let export = |app: &Router| {
         let (app, req) = (
             app.clone(),
@@ -577,7 +577,7 @@ async fn an_exported_token_connects_another_host() {
     let body: Value = serde_json::from_str(&body).unwrap();
 
     let other = Fixture::new().await;
-    let second = other.router(&other.open(false, other.config.clone()));
+    let second = other.router(&other.open(other.config.clone()));
     let (status, after) = request(&second, paste(&other, body)).await;
     assert_eq!(status, StatusCode::OK, "{after}");
     for field in [
@@ -615,7 +615,6 @@ async fn saved_credentials_that_cannot_be_read_do_not_break_the_token_routes() {
         fixture.directory.path(),
         fixture.config.clone(),
         Some(griddle_schwab::DpapiStore::at(secrets)),
-        false,
         None,
         Telemetry::off(),
     )
@@ -647,13 +646,12 @@ async fn nothing_secret_is_ever_recorded() {
     ];
     let fixture = Fixture::new().await;
     let directory = fixture.directory.path();
-    let telemetry = Telemetry::open(directory, api::TelemetryLevel::Verbose, true);
+    let telemetry = Telemetry::open(directory, api::TelemetryLevel::Verbose);
     let _default = super::telemetry::recording(&telemetry);
     let host = Host::open(
         directory,
         fixture.config.clone(),
         Some(griddle_schwab::DpapiStore::at(directory.join("secrets"))),
-        true,
         None,
         telemetry.clone(),
     )

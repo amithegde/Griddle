@@ -117,7 +117,6 @@ export const quote = (symbol: string, over: Partial<Quote> = {}): Quote => ({
 });
 
 export const health = (over: Partial<HealthResponse> = {}): HealthResponse => ({
-  liveOrders: false,
   auth: { state: "authorized", accessTokenExpiresAt: null, refreshTokenExpiresAt: null },
   stream: { state: "connected", lastQuoteAt: NOW },
   ...over,
@@ -176,7 +175,16 @@ export const order = (over: Partial<OrderSummary> = {}): OrderSummary => ({
     limit: mid,
     timeInForce: "day",
   },
-  submissionState: "dryRun",
+  tradeMode: "paper",
+  positionId: null,
+  strategyId: null,
+  orderRole: null,
+  imported: false,
+  schwabStrategyType: null,
+  brokerOrderType: null,
+  brokerDuration: null,
+  brokerPrice: null,
+  submissionState: "paper",
   status: null,
   rawStatus: null,
   statusMessage: null,
@@ -217,14 +225,17 @@ export function workspace(storage = new MemoryStorage()) {
     unavailableSymbols: [],
   }));
   api.on("GET", routes.ORDER_HISTORY, () => ({ orders: [] }));
+  api.on("GET", routes.STRATEGIES, () => [{ strategyId: "strat_fixture", name: "Fixture strategy" }]);
+  api.on("GET", routes.TRACKED_POSITIONS, () => []);
   api.on("POST", routes.ANALYZE, () => analysis);
-  api.on<OrderPreviewRequest>("POST", routes.ORDER_PREVIEW, ({ ticket }) => {
+  api.on<OrderPreviewRequest>("POST", routes.ORDER_PREVIEW, ({ ticket, trade }) => {
     const preview: OrderPreviewResponse = {
       previewId: "preview-1",
       createdAt: time.wall,
       expiresAt: time.wall + 60_000,
       reviewExpiresAt: time.wall + 30_000,
-      liveOrders: state.health.liveOrders,
+      trade,
+      schwabStrategyType: "NONE",
       ticket,
       strategyType: "single",
       netDebitCents: 105_000,
@@ -253,6 +264,7 @@ export async function ready(storage = new MemoryStorage()): Promise<Workspace> {
   await setup.desk.poll();
   await flush();
   setup.desk.addLeg(contract(6000, "call"), "buyToOpen");
+  setup.desk.setTrade({ ...setup.desk.trade, strategyId: "strat_fixture" });
   await analyze(setup);
   return setup;
 }

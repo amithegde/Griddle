@@ -1,13 +1,14 @@
 # Griddle repository guide
 
-- The backend is a Rust-only Cargo workspace; the UI is a TypeScript web app
-  in `web/`. Follow the boundaries in
-  [architecture.md](docs/architecture.md). Business rules belong in the host.
+- The Rust host owns business rules, state changes, and workflows. The
+  TypeScript UI in `web/` presents the host API. Expose every UI workflow through
+  that API so the CLI, MCP, and other clients can use it directly. Follow
+  [architecture.md](docs/architecture.md).
 - Keep `griddle-core` pure and Verus-verified. Route floating-point pricing
   through `griddle-pricing`.
 - Keep secrets out of the repository and logs, and the Schwab token in host
-  memory only, except for the export the user asks for. Exercise order flows in
-  dry run unless the user authorizes live execution.
+  memory only, except for the export the user asks for. Exercise order flows with
+  Paper or a mock broker unless the user authorizes live execution.
 - Review the final candidate before declaring implementation complete.
   Publish only with user authorization.
 - Use `git grep` for tracked source. Use `rg` when untracked files matter.

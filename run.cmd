@@ -1,24 +1,18 @@
 @echo off
 rem Builds what is needed, starts the Griddle host and opens the web app.
-rem Usage: .\run.cmd [--live-orders] [--no-open]
+rem Usage: .\run.cmd [--no-open]
 setlocal EnableExtensions DisableDelayedExpansion
 
 set "root=%~dp0"
 set "port=17345"
 set "address=127.0.0.1:%port%"
-set "live=false"
 set "open=yes"
 
 :options
 if [%1]==[] goto prepare
-if "%~1"=="--live-orders" goto option_live
 if "%~1"=="--no-open" goto option_no_open
->&2 echo griddle: unknown option "%~1". Use --live-orders or --no-open.
+>&2 echo griddle: unknown option "%~1". Use --no-open.
 exit /b 1
-:option_live
-set "live=true"
-shift
-goto options
 :option_no_open
 set "open="
 shift
@@ -44,7 +38,7 @@ cargo build -p griddle-cli || goto failed
 set "health="
 for /f "delims=" %%L in ('cargo run --quiet -p griddle-cli -- health') do set "health=%%L"
 if not defined health goto failed
-set health | findstr /l /c:"\"liveOrders\":%live%" >nul || goto other_mode
+set health | findstr /l /c:"\"liveOrders\":" >nul && goto legacy_host
 curl.exe --noproxy "*" --fail --silent --max-time 5 --output nul "http://%address%/" || goto no_web_app
 
 echo A Griddle host is already running.
@@ -68,11 +62,8 @@ call npm.cmd run build || goto failed
 cd /d "%root%" || goto failed
 
 set "options=--host %address%"
-set "again=--no-open"
-if "%live%"=="true" set "options=%options% --live-orders"
-if "%live%"=="true" set "again=--live-orders --no-open"
 if defined open set "options=%options% --open"
-if not defined open echo For a login link, run this in another terminal: .\run.cmd %again%
+if not defined open echo For a login link, run this in another terminal: .\run.cmd --no-open
 cargo run -p griddle-host -- %options% --web-dir "%root%web\dist"
 exit /b %ERRORLEVEL%
 
@@ -92,9 +83,9 @@ exit /b 1
 >&2 echo griddle: port %port% is held by another program, "%owner%" with PID %owner_pid%. Close it and run this again.
 exit /b 1
 
-:other_mode
-if "%live%"=="true" >&2 echo griddle: a host is already running in DRY RUN mode, not LIVE. Stop it with Ctrl+C in its window, then run this again.
-if "%live%"=="false" >&2 echo griddle: a host is already running in LIVE mode, not DRY RUN. Stop it with Ctrl+C in its window, then run this again.
+
+:legacy_host
+>&2 echo griddle: the running host predates per-ticket trade modes. Restart it with this version.
 exit /b 1
 
 :no_web_app

@@ -13,8 +13,6 @@ use griddle_schwab::{ClientConfig, DpapiStore};
 struct Args {
     #[arg(long, default_value = DEFAULT_HOST_ADDR)]
     host: SocketAddrV4,
-    #[arg(long)]
-    live_orders: bool,
     /// Account hash to use when the broker returns multiple accounts.
     #[arg(long)]
     account: Option<String>,
@@ -70,7 +68,7 @@ async fn main() -> Outcome {
     }
     // A directory that cannot be made fails below, where it is reported.
     let _ = std::fs::create_dir_all(&directory);
-    let telemetry = Telemetry::open(&directory, args.telemetry_level.into(), args.live_orders);
+    let telemetry = Telemetry::open(&directory, args.telemetry_level.into());
     telemetry.install();
     let outcome = serve(args, &directory, telemetry.clone()).await;
     telemetry.shutdown();
@@ -97,7 +95,6 @@ async fn serve(args: Args, directory: &Path, telemetry: Telemetry) -> Outcome {
         directory,
         ClientConfig::default(),
         Some(saved),
-        args.live_orders,
         args.account,
         telemetry,
     )
@@ -106,16 +103,8 @@ async fn serve(args: Args, directory: &Path, telemetry: Telemetry) -> Outcome {
     let address = listener.local_addr().map_err(failed("listen"))?;
     let access = Access::new(address, &token);
     host.start_jobs();
-    tracing::info!(name: "host.started", { "griddle.live_orders" = args.live_orders }, "The host started");
+    tracing::info!(name: "host.started", "The host started");
     println!("Griddle listening on {address}");
-    println!(
-        "{}",
-        if args.live_orders {
-            "LIVE: orders are sent to Schwab."
-        } else {
-            "DRY RUN: orders are not sent to Schwab."
-        }
-    );
     println!("Not connected to Schwab. Connect using the Schwab button in the web app.");
     if args.open {
         let url = format!(

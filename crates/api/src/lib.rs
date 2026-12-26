@@ -8,6 +8,7 @@ mod market;
 mod orders;
 mod payoff;
 mod telemetry;
+mod trades;
 #[cfg(test)]
 mod typescript;
 
@@ -18,6 +19,7 @@ pub use orders::*;
 pub use payoff::*;
 use serde::{Deserialize, Serialize};
 pub use telemetry::*;
+pub use trades::*;
 
 pub const DEFAULT_HOST_ADDR: &str = "127.0.0.1:17345";
 /// Relative to LOCALAPPDATA.
@@ -34,11 +36,17 @@ pub mod routes {
     pub const OPTION_CHAIN: &str = "/v1/chain"; // GET
     pub const QUOTES: &str = "/v1/quotes"; // GET
     pub const ANALYZE: &str = "/v1/analyze"; // POST
-    pub const ORDER_PREVIEW: &str = "/v1/orders/preview"; // POST
-    pub const ORDER_SUBMIT: &str = "/v1/orders/submit"; // POST
+    // New clients use these routes so legacy hosts cannot silently ignore the trade intent.
+    pub const ORDER_PREVIEW: &str = "/v1/trades/preview"; // POST
+    pub const ORDER_SUBMIT: &str = "/v1/trades/submit"; // POST
     pub const OPEN_ORDERS: &str = "/v1/orders/open"; // GET
     pub const ORDER_HISTORY: &str = "/v1/orders/history"; // GET
     pub const CANCEL_ORDER: &str = "/v1/orders/cancel"; // POST
+    pub const IMPORT_ORDERS: &str = "/v1/orders/import"; // POST
+    pub const STRATEGIES: &str = "/v1/strategies"; // GET, POST
+    pub const TRACKED_POSITIONS: &str = "/v1/tracked-positions"; // GET, POST
+    pub const ASSIGN_ORDER: &str = "/v1/tracked-positions/assign"; // POST
+    pub const POSITION_STRATEGY: &str = "/v1/tracked-positions/strategy"; // POST
     pub const POSITIONS: &str = "/v1/positions"; // GET
     pub const STRATEGY_GROUPS: &str = "/v1/strategy-groups"; // GET, POST
     pub const RENAME_STRATEGY_GROUP: &str = "/v1/strategy-groups/rename"; // POST
@@ -54,6 +62,7 @@ pub mod routes {
     pub const JOB_HISTORY: &str = "/v1/jobs/history"; // GET
     pub const JOB_SCHEDULE: &str = "/v1/jobs/schedule"; // POST
     pub const RUN_JOB: &str = "/v1/jobs/run"; // POST
+    pub const RENAME_JOB: &str = "/v1/jobs/rename"; // POST
     pub const SESSION: &str = "/v1/session"; // POST
     pub const LOGIN_CODE: &str = "/v1/login-code"; // POST
 }
@@ -62,7 +71,6 @@ pub mod routes {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct HealthResponse {
-    pub live_orders: bool,
     pub auth: AuthStatus,
     pub stream: StreamStatus,
 }

@@ -531,7 +531,7 @@ describe("workspace", () => {
     const side = host.querySelector<HTMLElement>("aside")!;
     expect(side.textContent).toContain("Order warnings");
     expect(side.textContent).toContain("Limit is below the market.");
-    expect(side.querySelector('[aria-label="Order"] [data-badge]')?.textContent).toBe("DRY RUN");
+    expect(side.querySelector('[aria-label="Order"] [data-badge]')?.textContent).toBe("Paper");
     expect(side.querySelector('[aria-label="Order"] h2')?.textContent).toBe("Review order");
     expect(document.activeElement).not.toBe(button(host, "Submit order"));
 
@@ -692,15 +692,24 @@ describe("builder", () => {
     await choose("Switch to Put");
     expect(desk.legs[0]?.order.symbol).toBe(contract(6000, "put").symbol);
     tap(chip(host, "Short 6000P"), 400);
+    await choose("Change to close");
+    expect(desk.legs[0]?.order.instruction).toBe("sellToClose");
+    tap(chip(host, "Short 6000P"), 400);
     await choose("Exclude");
     expect(desk.legs[0]?.excluded).toBe(true);
     tap(chip(host, "Short 6000P"), 400);
     await choose("Change expiration");
-    expect(host.textContent).toContain("Pick a date for 6000P");
+    expect(menu()?.querySelector('button[title^="Wednesday,"]')).not.toBeNull();
     act(() => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     });
-    expect(desk.pickingExpiry).toBe(false);
+    expect(menu()).toBeNull();
+    tap(chip(host, "Short 6000P"), 400);
+    await choose("Change expiration");
+    const date = menu()?.querySelector<HTMLButtonElement>('button[title^="Wednesday,"]');
+    act(() => date?.click());
+    expect(menu()).toBeNull();
+    expect(desk.selectedLeg).toBe(0);
     tap(chip(host, "Short 6000P"), 400);
     await choose("Remove");
     expect(desk.legs).toEqual([]);
@@ -1020,7 +1029,9 @@ describe("pages", () => {
     const host = render(<App desk={desk} />);
     expect(nav(host).map((link) => [link.getAttribute("aria-label"), link.getAttribute("href")])).toEqual([
       ["Positions", "#/positions"],
+      ["Orders", "#/orders"],
       ["Builder", "#/builder"],
+      ["Strategies", "#/strategies"],
       ["Analytics", "#/analytics"],
       ["Jobs", "#/jobs"],
       ["Settings", "#/settings"],
@@ -1051,12 +1062,14 @@ describe("pages", () => {
       choices().filter((each) => each.ariaPressed === "true").map((each) => each.textContent);
     expect(choices().map((each) => each.textContent)).toEqual([
       "Positions",
+      "Orders",
       "Builder",
+      "Strategies",
       "Analytics",
       "Jobs",
     ]);
     expect(chosen()).toEqual(["Positions"]);
-    act(() => choices()[3]!.click());
+    act(() => choices().find((choice) => choice.textContent === "Jobs")!.click());
     expect(chosen()).toEqual(["Jobs"]);
     // The choice does not leave the settings.
     expect(current(host)).toBe("Settings");
@@ -1094,17 +1107,76 @@ describe("pages", () => {
 
     await navigate(() => nav(host)[0]!.click());
     expect(current(host)).toBe("Positions");
-    expect(host.querySelector("main")?.textContent).toBe(
-      "Not built yet: this page will list held positions.",
-    );
+    expect(button(host, "Create position")).toBeDefined();
     expect(host.querySelector('aside, [aria-label="Underlying"], [aria-label="Strike line"]')).toBeNull();
     expect(account(host)).not.toBeNull();
-    expect(api.calls).toHaveLength(calls);
+    expect(api.calls.slice(calls).map((call) => call.route)).toEqual([
+      routes.TRACKED_POSITIONS, routes.STRATEGIES, routes.ORDER_HISTORY,
+    ]);
 
     await visit("#/builder");
     expect(desk.legs).toHaveLength(1);
     expect(ticks()).toEqual(scrolled);
     expect(button(host, "Submit order")).toBeDefined();
+  });
+
+  it("opens the builder for an empty position and carries its identity", async () => {
+    const { api, desk } = await ready();
+    desk.clearLegs();
+    desk.setView("chain");
+    const position = {
+      positionId: "pos_fixture",
+      strategyId: "strat_fixture",
+      name: "Empty position",
+      symbol: desk.symbol,
+      mode: "paper",
+      createdAt: NOW,
+      state: "pending",
+      contracts: [],
+      orders: [],
+    } as const;
+    api.on("GET", routes.TRACKED_POSITIONS, () => [position]);
+    window.history.replaceState(null, "", "/#/positions");
+    const host = render(<App desk={desk} />);
+    await act(() => flush());
+    await navigate(() => button(host, "Add order").click());
+    expect(current(host)).toBe("Builder");
+    expect(desk.view).toBe("builder");
+    expect(desk.trade).toEqual({
+      mode: "paper", role: null, positionId: position.positionId, strategyId: position.strategyId,
+    });
+  });
+
+  it("assigns an untracked live order from the Orders page", async () => {
+    const { api, desk } = await ready();
+    const positionId = "pos_later";
+    let liveOrder = order({ tradeMode: "live", submissionState: "accepted", orderRole: "adjustment" });
+    const position = {
+      positionId, name: "Tracked later", symbol: desk.symbol, mode: "live",
+      strategyId: "strat_fixture", createdAt: NOW, state: "pending", contracts: [], orders: [],
+    };
+    api.on("GET", routes.TRACKED_POSITIONS, () => [position]);
+    api.on("GET", routes.ORDER_HISTORY, () => ({ orders: [liveOrder] }));
+    api.on("POST", routes.ASSIGN_ORDER, () => {
+      liveOrder = { ...liveOrder, positionId };
+      return position;
+    });
+    window.history.replaceState(null, "", "/#/orders");
+    const host = render(<App desk={desk} />);
+    await act(() => flush());
+    expect(button(host, "Import orders")).toBeDefined();
+    const target = Array.from(host.querySelectorAll("select")).find((select) =>
+      select.labels?.[0]?.textContent?.startsWith("Assign to"),
+    )!;
+    act(() => {
+      target.value = positionId;
+      target.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await click(host, "Assign order");
+    expect(api.sent("POST", routes.ASSIGN_ORDER)).toEqual([
+      { orderId: liveOrder.orderId, positionId, role: null },
+    ]);
+    expect(host.textContent).toContain("Order assigned.");
   });
 
   it("leaves the builder's keys alone on another page", async () => {
@@ -1521,6 +1593,8 @@ describe("the strategy dialog", () => {
 
 describe("the jobs page", () => {
   const job = (over: Partial<Job> & Pick<Job, "id">): Job => ({
+    jobId: `job_${over.id}`,
+    name: { orderTracking: "Order tracking", tokenRefresh: "Token refresh", telemetryCleanup: "Telemetry cleanup" }[over.id],
     enabled: true,
     running: false,
     intervalSeconds: { value: 15, min: 15, max: 900 },
@@ -1531,6 +1605,8 @@ describe("the jobs page", () => {
   });
   const entry = (over: Partial<JobRun> = {}): JobRun => ({
     id: 1,
+    runId: "run_example",
+    runIds: ["run_example"],
     trigger: "scheduled",
     outcome: "failed",
     summary: "Failed order reads: 1",

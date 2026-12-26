@@ -71,6 +71,35 @@ fn name(job: JobId) -> &'static str {
     }
 }
 
+pub(crate) fn job_names() -> [(&'static str, &'static str); JOBS.len()] {
+    JOBS.map(|job| {
+        (
+            name(job),
+            match job {
+                JobId::OrderTracking => "Order tracking",
+                JobId::TokenRefresh => "Token refresh",
+                JobId::TelemetryCleanup => "Telemetry cleanup",
+            },
+        )
+    })
+}
+
+fn resolve(db: &Store, key: &api::JobKey) -> Result<JobId> {
+    match key {
+        api::JobKey::Kind(kind) => Ok(*kind),
+        api::JobKey::Id(id) => db.read(|db| {
+            let kind: Option<String> = db
+                .query_row("SELECT kind FROM job_identities WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            JOBS.into_iter()
+                .find(|job| Some(name(*job)) == kind.as_deref())
+                .ok_or_else(|| Failure::missing("Job not found"))
+        }),
+    }
+}
+
 /// A stored number, held to today's bounds.
 fn number(db: &Store, setting: &str, default: u32, bounds: &RangeInclusive<u32>) -> Result<u32> {
     Ok(db.setting(setting)?.map_or(default, |value| {
@@ -224,6 +253,13 @@ impl Host {
     }
 
     fn job(&self, id: JobId) -> Result<api::Job> {
+        let (job_id, display_name) = self.0.db.read(|db| {
+            Ok(db.query_row(
+                "SELECT id,name FROM job_identities WHERE kind=?1",
+                [name(id)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })?;
         let config = self.config(id)?;
         let slot = self.slot(id);
         let waiting_for = self.waiting_for(id);
@@ -234,6 +270,8 @@ impl Host {
         };
         Ok(api::Job {
             id,
+            job_id,
+            name: display_name,
             enabled: config.enabled,
             running: slot.running(),
             interval_seconds: setting(
@@ -263,7 +301,7 @@ impl Host {
 
     /// Saves the whole change, or refuses it.
     fn change_schedule(&self, change: api::JobScheduleRequest) -> Result<()> {
-        let job = change.job;
+        let job = resolve(&self.0.db, &change.job)?;
         let mut settings = Vec::new();
         if let Some(enabled) = change.enabled {
             settings.push(match job {
@@ -322,7 +360,7 @@ fn record(db: &Store, job: JobId, run: &api::JobRun) -> Result<()> {
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
             )
             .optional()?;
-        if let Some((id, body)) = latest
+        let entry_id = if let Some((id, body)) = latest
             && let Ok(mut entry) = decode::<api::JobRun>(&body)
             && repeats(&entry, run)
         {
@@ -334,11 +372,22 @@ fn record(db: &Store, job: JobId, run: &api::JobRun) -> Result<()> {
                 "UPDATE job_runs SET body=?2 WHERE id=?1",
                 params![id, json(&entry)?],
             )?;
-            return Ok(());
-        }
+            id
+        } else {
+            tx.execute(
+                "INSERT INTO job_runs(job, body) VALUES(?1, ?2)",
+                params![name(job), json(run)?],
+            )?;
+            tx.last_insert_rowid()
+        };
         tx.execute(
-            "INSERT INTO job_runs(job, body) VALUES(?1, ?2)",
-            params![name(job), json(run)?],
+            "INSERT INTO job_run_identities(entry,id) VALUES(?1,?2)",
+            params![entry_id, run.run_id],
+        )?;
+        tx.execute(
+            "DELETE FROM job_run_identities WHERE entry=?1 AND sequence NOT IN
+             (SELECT sequence FROM job_run_identities WHERE entry=?1 ORDER BY sequence DESC LIMIT ?2)",
+            params![entry_id, HISTORY_ENTRIES],
         )?;
         tx.execute(
             "DELETE FROM job_runs WHERE job=?1 AND id NOT IN
@@ -375,8 +424,16 @@ fn history(db: &Store, job: JobId, limit: u32) -> Result<Vec<api::JobRun>> {
             })?
             .map(|row| {
                 let (id, body) = row?;
+                let mut identities = db.prepare(
+                    "SELECT id FROM job_run_identities WHERE entry=?1 ORDER BY sequence DESC",
+                )?;
+                let run_ids = identities
+                    .query_map([id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(api::JobRun {
                     id,
+                    run_id: run_ids.first().cloned().ok_or_else(Failure::internal)?,
+                    run_ids,
                     ..decode(&body)?
                 })
             })
@@ -393,7 +450,11 @@ pub(crate) async fn runs(
     Params(query): Params<api::JobHistoryRequest>,
 ) -> Result<Json<api::JobHistoryResponse>> {
     Ok(Json(api::JobHistoryResponse {
-        runs: history(&host.0.db, query.job, HISTORY_ENTRIES)?,
+        runs: history(
+            &host.0.db,
+            resolve(&host.0.db, &query.job)?,
+            HISTORY_ENTRIES,
+        )?,
     }))
 }
 
@@ -410,8 +471,24 @@ pub(crate) async fn run(
     State(host): State<Host>,
     Body(request): Body<api::RunJobRequest>,
 ) -> Result<Json<api::JobsResponse>> {
-    host.run_now(request.job)
+    host.run_now(resolve(&host.0.db, &request.job)?)
         .ok_or_else(|| Failure::conflict("The job is already running"))?;
+    host.jobs()
+}
+
+pub(crate) async fn rename(
+    State(host): State<Host>,
+    Body(request): Body<api::RenameJobRequest>,
+) -> Result<Json<api::JobsResponse>> {
+    let job = resolve(&host.0.db, &request.job)?;
+    let display_name = crate::trades::name(&request.name)?;
+    host.0.db.write(|tx| {
+        tx.execute(
+            "UPDATE job_identities SET name=?2 WHERE kind=?1",
+            params![name(job), display_name],
+        )?;
+        Ok(())
+    })?;
     host.jobs()
 }
 
@@ -422,6 +499,8 @@ mod tests {
     fn run(trigger: JobTrigger, at: i64, message: &str) -> api::JobRun {
         api::JobRun {
             id: 0,
+            run_id: crate::trades::id("run"),
+            run_ids: Vec::new(),
             trigger,
             outcome: api::JobOutcome::Succeeded,
             summary: "Checked".into(),
@@ -490,7 +569,11 @@ mod tests {
             ]
         );
         assert_eq!(entries(&db, JobId::TokenRefresh).len(), 1);
-        assert_eq!(entries(&db, JobId::TokenRefresh)[0].runs, 8);
+        let grouped = &entries(&db, JobId::TokenRefresh)[0];
+        assert_eq!(grouped.runs, 8);
+        assert_eq!(grouped.run_ids.len(), 8);
+        assert_eq!(grouped.run_ids.first(), Some(&grouped.run_id));
+        assert!(grouped.run_ids.iter().all(|id| id.starts_with("run_")));
     }
 
     #[test]
@@ -517,10 +600,13 @@ mod tests {
         let job = JobId::TokenRefresh;
         let first = run(JobTrigger::Scheduled, 1, "one");
         let mut failed = first.clone();
+        failed.run_id = crate::trades::id("run");
         failed.outcome = api::JobOutcome::Failed;
         let mut error = failed.clone();
+        error.run_id = crate::trades::id("run");
         error.steps[0].error = true;
         let mut summary = error.clone();
+        summary.run_id = crate::trades::id("run");
         summary.summary = "Refused".into();
         for run in [&first, &failed, &error, &summary] {
             record(&db, job, run).unwrap();

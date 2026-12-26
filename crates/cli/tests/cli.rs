@@ -267,12 +267,13 @@ fn preview_and_analyze_forward_padded_and_compact_legs() {
         ],
         json!({}),
     );
-    assert_eq!(request.line, format!("POST {ORDER_PREVIEW} HTTP/1.1"));
+    assert_eq!(request.line, "POST /v1/trades/preview HTTP/1.1");
     let mut expected = ticket();
     expected["legs"].as_array_mut().unwrap().push(json!({
         "symbol": "SPXW270115P06800000", "quantity": 2, "instruction": "sellToOpen"
     }));
-    assert_eq!(request.body, json!({"ticket": expected}));
+    let paper = json!({"mode":"paper","role":null,"positionId":null,"strategyId":null});
+    assert_eq!(request.body, json!({"ticket": expected, "trade": paper}));
 
     let path = config.0.join("ticket.json");
     let mut disk_ticket = ticket();
@@ -283,7 +284,7 @@ fn preview_and_analyze_forward_padded_and_compact_legs() {
         &["order", "preview", "--ticket", path.to_str().unwrap()],
         json!({}),
     );
-    assert_eq!(request.body, json!({"ticket": disk_ticket}));
+    assert_eq!(request.body, json!({"ticket": disk_ticket, "trade": paper}));
 
     let (addr, server) = mock_server("200 OK", String::new(), "{}".into());
     let mut child = config
@@ -386,7 +387,7 @@ fn submit_echoes_generated_key_and_preserves_supplied_key_on_api_error() {
         &config,
         &["order", "submit", "--preview-id", "p1"],
         json!({
-            "order": {"orderId": "order-1", "ticket": ticket(), "submissionState": "dryRun", "fills": []}
+            "order": {"orderId": "order-1", "ticket": ticket(), "submissionState": "paper", "fills": []}
         }),
     );
     assert_eq!(request.line, format!("POST {ORDER_SUBMIT} HTTP/1.1"));

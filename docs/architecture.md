@@ -181,15 +181,51 @@ end the schedule, and jobs stop when the host does.
    the original preview and order intent, return its persisted result or
    current state, and reject a conflicting key reuse. An atomic SQLite write
    claims each preview once and records the intent and mode before any send.
-3. **Execute.** Without `--live-orders`, record a dry-run order without a
-   broker mutation. A dry-run intent remains dry run across restarts. In live
-   mode, persist the send attempt before calling Schwab and record the broker
+3. **Execute.** The preview binds Paper or Live and the position, strategy,
+   and order role. Paper records a simulated fill at the reviewed limit in
+   the same transaction as the position assignment. For Live, persist the
+   send attempt before calling Schwab and record the broker
    ID or the classified outcome. Confirmation of acceptance is separate
    from fill status.
 4. **Reconcile.** Treat a persisted send without a durable outcome as unknown
    after restart. Reconcile [unknown outcomes](schwab-api.md#submission-outcomes)
    before any resend. Read-only tracking refreshes status and fills without
    placing orders.
+
+## Trade tracking
+
+- Named strategies and tracked positions use stable `strat_` and `pos_` UUIDs.
+  A position can start empty. A live ticket can carry an optional strategy and
+  role and remain unassigned until the user selects a position. A standalone
+  paper opening requires a strategy and creates its position atomically. A
+  position owns multiple orders, each with an opening, adjustment, or closing
+  role. Mode, underlying, and account must match. The host derives remaining
+  contracts from executions and checks closing quantities when claiming the
+  preview. When execution detail is present, its quantities must account for
+  each recorded package fill. Tracking retries terminal orders with incomplete
+  fills for 15 minutes after the first incomplete observation. Unfilled
+  terminal positions and expired option positions have their own states.
+  Expired contracts stay visible in history
+  and are excluded from closing tickets. Legacy dry-run rows have no simulated fill.
+- Assigned closing and adjustment tickets with closing legs require tracked fills
+  and reserve those contracts while the order is pending. Related filled
+  orders stay together once a closing order reserves or uses their fills.
+  A standalone live
+  order follows its Schwab leg instructions. Its preview explains how to enable
+  position checks for closing legs. On assignment, the position's strategy
+  becomes the order's tracked strategy. Schwab history imports reach back up to
+  60 days.
+- Clients that select a trade mode preview and submit through
+  `/v1/trades/preview` and `/v1/trades/submit`. Hosts from before per-ticket modes
+  cannot accept those requests.
+- `POST /v1/orders/import` reads the selected Schwab account for an inclusive ET
+  date range within the last 60 days. Executable child option orders are
+  imported individually. Repeat imports reuse the account and broker order ID
+  mapping, while possible matches for unresolved sends remain available to
+  reconciliation. Imported orders reuse the ordinary status and fill tracker.
+- `/v1/strategies`, `/v1/tracked-positions`, and the position's assignment and
+  strategy routes serve both web and CLI. Jobs have stable `job_` UUIDs and
+  retained occurrences have `run_` UUIDs even when their history is grouped.
 
 ## Version 1
 

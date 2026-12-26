@@ -26,6 +26,7 @@ const REVIEW_MS: i64 = 30_000;
 const HISTORY_CAP: u32 = 1_000;
 const SCAN_CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1_000;
 const ADOPTION_LOOKBACK_MS: i64 = 2 * 60 * 1_000;
+const LATE_FILLS_MS: i64 = 15 * 60 * 1_000;
 pub(crate) const TRACKING_INTERVAL: Duration = Duration::from_secs(15);
 const LINKED_READS_PER_REFRESH: usize = 8;
 const SIGN_IN_NEEDED: &str = "Sign-in needed";
@@ -194,7 +195,7 @@ impl Persisted {
         use api::{OrderStatus, SubmissionState};
         summary.submission_state = match self {
             Self::Ready | Self::Sending { .. } => SubmissionState::Pending,
-            Self::DryRun => SubmissionState::DryRun,
+            Self::DryRun => SubmissionState::Paper,
             Self::Accepted { broker_id } => {
                 summary.broker_order_id = Some(broker_id.to_string());
                 summary.status.get_or_insert(OrderStatus::Accepted);
@@ -217,7 +218,8 @@ impl Persisted {
 }
 
 fn cancelable(summary: &api::OrderSummary) -> bool {
-    summary.submission_state != api::SubmissionState::DryRun
+    !summary.imported
+        && summary.submission_state != api::SubmissionState::Paper
         && summary.status != Some(api::OrderStatus::PendingCancel)
         && !terminal(summary.status)
 }
@@ -227,12 +229,19 @@ pub(crate) async fn preview(
     Body(request): Body<api::OrderPreviewRequest>,
 ) -> Result<Json<api::OrderPreviewResponse>> {
     let ticket = analysis::normalize(request.ticket)?;
+    let mut trade = request.trade;
     let session = host.session();
-    let account = if host.0.live {
+    let account = if trade.mode == api::TradeMode::Live {
         Some(session.account().await?)
     } else {
         None
     };
+    if (trade.position_id.is_some() || trade.mode == api::TradeMode::Paper) && trade.role.is_none()
+    {
+        trade.role = Some(crate::trades::infer_role(&ticket.api));
+    }
+    trade.strategy_id =
+        crate::trades::validate_in_store(&host, &trade, &ticket.api, account.as_deref())?;
     let result = analysis::evaluate(
         &session,
         &ticket,
@@ -252,8 +261,17 @@ pub(crate) async fn preview(
         return Err(Failure::invalid("The ticket includes an expired option"));
     }
     let order_type = ticket.order_type.into();
-    broker_ticket(&ticket.api, ticket.strategy, order_type)?;
-    let warnings = preview_warnings(&ticket.api.limit, result.market.as_ref());
+    let wire = broker_ticket(&ticket.api, ticket.strategy, order_type)?;
+    let mut warnings = preview_warnings(&ticket.api.limit, result.market.as_ref());
+    if trade.mode == api::TradeMode::Live
+        && trade.position_id.is_none()
+        && crate::trades::infer_role(&ticket.api) != api::OrderRole::Opening
+    {
+        warnings.push(
+            "Select a position to check closing quantities against tracked fills and pending orders"
+                .into(),
+        );
+    }
     let preview = Preview {
         order_type,
         response: api::OrderPreviewResponse {
@@ -261,7 +279,8 @@ pub(crate) async fn preview(
             created_at,
             expires_at: (created_at + PREVIEW_MS).min(front),
             review_expires_at: (created_at + REVIEW_MS).min(front),
-            live_orders: host.0.live,
+            trade,
+            schwab_strategy_type: Some(word(wire.complex_order_strategy_type)),
             ticket: ticket.api,
             strategy_type: ticket.strategy,
             net_debit_cents: result.net_debit_cents,
@@ -286,7 +305,7 @@ pub(crate) async fn preview(
         name: "order.previewed",
         {
             "griddle.preview.id" = preview.response.preview_id.as_str(),
-            "griddle.live_orders" = preview.response.live_orders
+            "griddle.live_orders" = (preview.response.trade.mode == api::TradeMode::Live)
         },
         "An order was previewed"
     );
@@ -340,12 +359,12 @@ fn broker_ticket(
             OrderType::NetCredit => broker::OrderType::NetCredit,
             OrderType::NetZero => broker::OrderType::NetZero,
         },
-        complex_order_strategy_type: analysis::strategy_map!(
+        complex_order_strategy_type: special_spread(ticket).unwrap_or(analysis::strategy_map!(
             strategy,
             StrategyType,
             ComplexStrategy,
             None
-        ),
+        )),
         price,
         order_leg_collection: ticket
             .legs
@@ -363,6 +382,137 @@ fn broker_ticket(
             })
             .collect::<Result<_>>()?,
     })
+}
+
+/// Recognizes the Schwab encodings that depend on relative quantity or on
+/// open/close instructions. The input is a normalized options ticket.
+fn special_spread(ticket: &api::OrderTicket) -> Option<broker::ComplexStrategy> {
+    use broker::ComplexStrategy::*;
+    let legs: Vec<_> = ticket
+        .legs
+        .iter()
+        .map(|leg| {
+            let (_, contract) = market::osi(&leg.symbol).ok()?;
+            let buy = core::is_buy(analysis::instruction(leg.instruction));
+            let close = matches!(
+                leg.instruction,
+                api::Instruction::BuyToClose | api::Instruction::SellToClose
+            );
+            Some((contract, leg.quantity, buy, close))
+        })
+        .collect::<Option<_>>()?;
+    let [first, second, ..] = legs.as_slice() else {
+        return Option::None;
+    };
+    if legs.iter().any(|leg| leg.0.root != first.0.root) {
+        return Option::None;
+    }
+    if legs.len() == 2
+        && first.0.date == second.0.date
+        && first.2 != second.2
+        && first.3 == second.3
+    {
+        if first.0.right == second.0.right
+            && first.0.strike != second.0.strike
+            && first.1 != second.1
+        {
+            return Some(BackRatio);
+        }
+        if first.0.right != second.0.right && first.1 == second.1 {
+            let (put, call) = if first.0.right == core::Right::Put {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            if put.0.strike < call.0.strike {
+                return Some(CollarSynthetic);
+            }
+        }
+    }
+    if legs.len() != 4 || legs.iter().any(|leg| leg.0.right != first.0.right) {
+        return Option::None;
+    }
+    let (mut closing, mut opening): (Vec<_>, Vec<_>) = legs.into_iter().partition(|leg| leg.3);
+    closing.sort_by_key(|leg| leg.0.strike);
+    opening.sort_by_key(|leg| leg.0.strike);
+    let [close_low, close_high] = closing.as_slice() else {
+        return Option::None;
+    };
+    let [open_low, open_high] = opening.as_slice() else {
+        return Option::None;
+    };
+    let vertical = |low: &(core::OptionSymbol, u32, bool, bool),
+                    high: &(core::OptionSymbol, u32, bool, bool)| {
+        low.0.date == high.0.date
+            && low.0.strike < high.0.strike
+            && low.1 == high.1
+            && low.2 != high.2
+    };
+    if vertical(close_low, close_high) && vertical(open_low, open_high) && close_low.2 != open_low.2
+    {
+        return Some(if close_low.1 == open_low.1 {
+            VerticalRoll
+        } else {
+            UnbalancedVerticalRoll
+        });
+    }
+    Option::None
+}
+
+#[cfg(test)]
+mod spread_wire_tests {
+    use super::*;
+
+    #[test]
+    fn recognized_ratio_collar_and_roll_legs_keep_their_schwab_wire_type() {
+        use api::Instruction::*;
+        let leg = |contract: &str, instruction, quantity| api::OrderLeg {
+            symbol: format!("SPXW  {contract}"),
+            instruction,
+            quantity,
+        };
+        let back_ratio = vec![
+            leg("300118C05000000", SellToOpen, 1),
+            leg("300118C05100000", BuyToOpen, 2),
+        ];
+        let collar = vec![
+            leg("300118P04900000", BuyToOpen, 1),
+            leg("300118C05100000", SellToOpen, 1),
+        ];
+        let roll = vec![
+            leg("300118C05000000", SellToClose, 1),
+            leg("300118C05100000", BuyToClose, 1),
+            leg("300125C05000000", BuyToOpen, 2),
+            leg("300125C05100000", SellToOpen, 2),
+        ];
+        let mut balanced = roll.clone();
+        balanced[2].quantity = 1;
+        balanced[3].quantity = 1;
+        let mut reversed = balanced.clone();
+        reversed[2].instruction = SellToOpen;
+        reversed[3].instruction = BuyToOpen;
+        for (legs, wire_type) in [
+            (back_ratio, "BACK_RATIO"),
+            (collar, "COLLAR_SYNTHETIC"),
+            (roll, "UNBALANCED_VERTICAL_ROLL"),
+            (balanced, "VERTICAL_ROLL"),
+            (reversed, "CUSTOM"),
+        ] {
+            let ticket = api::OrderTicket {
+                symbol: "$SPX".into(),
+                legs,
+                quantity: 1,
+                limit: api::OrderLimit {
+                    effect: api::PriceEffect::Debit,
+                    price: 10_000,
+                },
+                time_in_force: api::TimeInForce::Day,
+            };
+            let wire =
+                broker_ticket(&ticket, api::StrategyType::Custom, OrderType::NetDebit).unwrap();
+            assert_eq!(word(wire.complex_order_strategy_type), wire_type);
+        }
+    }
 }
 
 fn lifecycle_error(error: core::LifecycleError) -> Failure {
@@ -416,14 +566,16 @@ pub(crate) async fn submit(
             "SELECT EXISTS(SELECT 1 FROM order_intents WHERE preview_id = ?1)", [&input.preview_id], |row| row.get(0),
         )?;
         let time = now();
-        let mode = if preview.response.live_orders { core::ExecutionMode::Live } else { core::ExecutionMode::DryRun };
+        let trade = &preview.response.trade;
+        let mode = if trade.mode == api::TradeMode::Live { core::ExecutionMode::Live } else { core::ExecutionMode::DryRun };
         let core::Claim::New(mut state) = core::claim_preview(None, already_claimed, preview.response.expires_at, time, mode)
             .map_err(lifecycle_error)? else { return Err(Failure::internal()); };
-        if mode == core::ExecutionMode::Live && !host.0.live {
-            return Err(Failure::stale("The host is in dry-run mode. Create a new preview."));
-        }
         if analysis::normalize(preview.response.ticket.clone())?.api != preview.response.ticket {
             return Err(Failure::stale("Order units changed. Create a new preview."));
+        }
+        let strategy_id = crate::trades::validate(tx, trade, &preview.response.ticket, preview.account.as_deref())?;
+        if strategy_id != trade.strategy_id {
+            return Err(Failure::stale("The position's strategy changed. Create a new preview."));
         }
         let send = if mode == core::ExecutionMode::Live {
             let account = preview.account.as_ref().ok_or_else(Failure::internal)?;
@@ -431,18 +583,31 @@ pub(crate) async fn submit(
             Some((account.clone(), broker_ticket(&preview.response.ticket, preview.response.strategy_type, preview.order_type)?))
         } else { None };
         let state = Persisted::from(state);
-        let id = Uuid::new_v4().to_string();
+        let id = crate::trades::id("ord");
         let mut summary = api::OrderSummary {
             order_id: id.clone(), ticket: preview.response.ticket, entered_at: Some(time),
             strategy_type: Some(preview.response.strategy_type), broker_order_id: None,
+            trade_mode: trade.mode, imported: false,
+            position_id: trade.position_id.clone(), strategy_id, order_role: trade.role,
+            schwab_strategy_type: preview.response.schwab_strategy_type,
+            broker_order_type: send.as_ref().map(|(_, wire)| word(wire.order_type)),
+            broker_duration: send.as_ref().map(|(_, wire)| wire.duration.as_str().to_owned()),
+            broker_price: send.as_ref().and_then(|(_, wire)| market::price(wire.price)),
             submission_state: api::SubmissionState::Pending, status: None,
             raw_status: None, status_message: None, filled_quantity: None, remaining_quantity: None,
             midpoint: None, average_fill_price: None, fills: Vec::new(), cancelable: false,
         };
         state.apply(&mut summary);
+        if trade.mode == api::TradeMode::Paper {
+            summary.status = Some(api::OrderStatus::Filled);
+            summary.filled_quantity = Some(summary.ticket.quantity);
+            summary.remaining_quantity = Some(0);
+            summary.average_fill_price = Some(summary.ticket.limit.price);
+        }
         tx.execute("INSERT INTO order_intents(id, preview_id, idempotency_key, phase, state, account) VALUES(?1,?2,?3,?4,?5,?6)",
             params![id, input.preview_id, input.idempotency_key, state.phase(), json(&state)?, preview.account])?;
         save_summary(tx, &summary)?;
+        summary.position_id = crate::trades::record(tx, &summary, time)?;
         Ok((summary, send, None))
     })?;
     if let Some(phase) = replayed {
@@ -484,10 +649,13 @@ pub(crate) async fn submit(
     } else {
         summary
     };
-    Ok(Json(api::SubmitOrderResponse { order }))
+    Ok(Json(api::SubmitOrderResponse {
+        position_id: order.position_id.clone(),
+        order,
+    }))
 }
 
-fn read_summary(db: &Connection, id: &str) -> Result<api::OrderSummary> {
+pub(crate) fn read_summary(db: &Connection, id: &str) -> Result<api::OrderSummary> {
     let body: String = db
         .query_row("SELECT body FROM order_history WHERE id=?1", [id], |row| {
             row.get(0)
@@ -495,6 +663,14 @@ fn read_summary(db: &Connection, id: &str) -> Result<api::OrderSummary> {
         .optional()?
         .ok_or_else(|| Failure::missing("Order not found"))?;
     let mut summary: api::OrderSummary = decode(&body)?;
+    if summary.submission_state == api::SubmissionState::Paper {
+        summary.trade_mode = api::TradeMode::Paper;
+    }
+    if let Some((position_id, strategy_id, role)) = crate::trades::assignment(db, id)? {
+        summary.position_id = Some(position_id);
+        summary.strategy_id = strategy_id;
+        summary.order_role = Some(role);
+    }
     let mut query = db.prepare("SELECT body FROM fills WHERE order_id=?1 ORDER BY sequence")?;
     for body in query.query_map([id], |row| row.get::<_, String>(0))? {
         summary.fills.push(decode(&body?)?);
@@ -503,7 +679,7 @@ fn read_summary(db: &Connection, id: &str) -> Result<api::OrderSummary> {
     Ok(summary)
 }
 
-fn terminal(status: Option<api::OrderStatus>) -> bool {
+pub(crate) fn terminal(status: Option<api::OrderStatus>) -> bool {
     use api::OrderStatus::*;
     matches!(
         status,
@@ -515,7 +691,7 @@ fn save_summary(db: &Connection, summary: &api::OrderSummary) -> Result<()> {
     let mut body = summary.clone();
     body.fills.clear();
     let closed =
-        terminal(summary.status) || summary.submission_state == api::SubmissionState::DryRun;
+        terminal(summary.status) || summary.submission_state == api::SubmissionState::Paper;
     db.execute(
         "INSERT INTO order_history(id, entered_at, terminal, body) VALUES(?1,?2,?3,?4)
          ON CONFLICT(id) DO UPDATE SET entered_at=excluded.entered_at, terminal=excluded.terminal, body=excluded.body",
@@ -626,8 +802,8 @@ impl Host {
         })
     }
 
-    /// Reconciles unknown sends and reads open orders, unless that was just
-    /// done. `log` hears what it did.
+    /// Reconciles unknown sends and reads open orders and recent incomplete
+    /// executions, unless the broker was just checked.
     pub(crate) async fn refresh_orders(&self, log: &Log) -> Result<Report> {
         let Ok(mut tracking) = self.0.tracking.try_lock() else {
             return Ok(Report::done_elsewhere("Another order read is in progress"));
@@ -666,11 +842,12 @@ impl Host {
         let linked = self.0.db.read(|db| {
             let mut query = db.prepare(
                 "SELECT broker_links.order_id,account,broker_id FROM broker_links
-                 JOIN order_history ON broker_links.order_id=order_history.id WHERE terminal=0
+                 JOIN order_history ON broker_links.order_id=order_history.id
+                 WHERE terminal=0 OR retry_fills_until>?1
                  ORDER BY broker_links.order_id",
             )?;
             Ok(query
-                .query_map([], |row| {
+                .query_map([now()], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -705,9 +882,9 @@ impl Host {
                 Err(error) => failures.add(&error),
             }
         }
-        let open = linked.len();
-        if open > 0 {
-            log.note(format!("Checked {read} of {open} open orders"));
+        let linked_count = linked.len();
+        if linked_count > 0 {
+            log.note(format!("Checked {read} of {linked_count} linked orders"));
         }
         Ok(if failures.sign_in {
             Report::failed(SIGN_IN_NEEDED)
@@ -715,10 +892,10 @@ impl Host {
             Report::failed(format!("Failed order reads: {}", failures.count()))
         } else if sends > 0 {
             Report::succeeded(format!(
-                "Reconciled {reconciled} of {sends} unknown sends, checked {read} open orders"
+                "Reconciled {reconciled} of {sends} unknown sends, checked {read} linked orders"
             ))
-        } else if open > 0 {
-            Report::succeeded(format!("Checked {read} of {open} open orders"))
+        } else if linked_count > 0 {
+            Report::succeeded(format!("Checked {read} of {linked_count} linked orders"))
         } else {
             Report::skipped("No unknown sends or open orders")
         })
@@ -1141,6 +1318,16 @@ fn observe(
         .entered_time
         .map(|time| time.timestamp_millis())
         .or(summary.entered_at);
+    if let Some(value) = &order.order_type {
+        summary.broker_order_type = Some(value.clone());
+    }
+    if let Some(value) = &order.duration {
+        summary.broker_duration = Some(value.clone());
+    }
+    if let Some(value) = &order.complex_order_strategy_type {
+        summary.schwab_strategy_type = Some(value.clone());
+    }
+    summary.broker_price = order.price.and_then(market::price).or(summary.broker_price);
     if let Some(filled) = filled_units(order, &summary.ticket, order.filled_quantity) {
         summary.filled_quantity = Some(
             summary
@@ -1227,6 +1414,19 @@ fn observe(
         )?;
     }
     save_summary(db, &summary)?;
+    if terminal(summary.status) {
+        // Keep the first deadline while execution detail remains incomplete.
+        // A complete observation removes the order from the retry set.
+        let retry = confirmed_packages(&summary)
+            .is_none()
+            .then(|| now() + LATE_FILLS_MS);
+        db.execute(
+            "UPDATE order_history
+             SET retry_fills_until=CASE WHEN ?2 IS NULL THEN NULL ELSE COALESCE(retry_fills_until, ?2) END
+             WHERE id=?1",
+            params![local, retry],
+        )?;
+    }
     Ok(summary
         .status
         .filter(|status| Some(*status) != previous_status))
@@ -1266,36 +1466,60 @@ fn filled_units(
     (units <= ticket.quantity).then_some(units)
 }
 
+/// Returns whole filled packages that can be counted toward a position.
+/// Missing or contradictory counts and mismatching detailed fills stay unknown.
+pub(crate) fn confirmed_packages(summary: &api::OrderSummary) -> Option<u32> {
+    use api::OrderStatus::*;
+    let filled = match (summary.status, summary.filled_quantity) {
+        (Some(Filled), None) => summary.ticket.quantity,
+        (Some(Filled), Some(units)) if units == summary.ticket.quantity => units,
+        (Some(Filled), Some(_)) | (Some(PartiallyFilled), Some(0)) => return None,
+        (_, Some(units)) if units <= summary.ticket.quantity => units,
+        (Some(PartiallyFilled | Canceled | Expired | Replaced), None) => return None,
+        (_, None) if summary.fills.is_empty() => 0,
+        _ => return None,
+    };
+    if !summary.fills.is_empty() {
+        executions_match(summary, filled)?;
+    }
+    Some(filled)
+}
+
+/// The execution records cover every leg and exactly the reported package fill.
+fn executions_match(summary: &api::OrderSummary, units: u32) -> Option<()> {
+    let mut counts = BTreeMap::<(&str, u8), u64>::new();
+    for leg in &summary.ticket.legs {
+        let count = counts
+            .entry((&leg.symbol, leg.instruction as u8))
+            .or_default();
+        *count = count.checked_add(u64::from(core::order_quantity(leg.quantity, units)?))?;
+    }
+    for fill in &summary.fills {
+        let key = (fill.symbol.as_deref()?, fill.instruction? as u8);
+        let quantity = fill.quantity.filter(|quantity| *quantity > 0)?;
+        let count = counts.get_mut(&key)?;
+        *count = count.checked_sub(u64::from(quantity))?;
+    }
+    counts
+        .values()
+        .all(|remaining| *remaining == 0)
+        .then_some(())
+}
+
 fn matched_price_fills(summary: &api::OrderSummary) -> Option<(Vec<core::PriceFill>, u32)> {
     let units = summary.filled_quantity.filter(|units| *units > 0)?;
-    let mut fills = Vec::with_capacity(summary.fills.len());
-    let mut counts = BTreeMap::<&str, u64>::new();
-    for fill in &summary.fills {
-        let symbol = fill.symbol.as_deref()?;
-        let quantity = fill.quantity.filter(|quantity| *quantity > 0)?;
-        let leg = summary
-            .ticket
-            .legs
-            .iter()
-            .find(|leg| leg.symbol == symbol)?;
-        if fill.instruction != Some(leg.instruction) {
-            return None;
-        }
-        let count = counts.entry(symbol).or_default();
-        *count = count.checked_add(u64::from(quantity))?;
-        fills.push(core::PriceFill {
-            price: fill.price?,
-            quantity,
-            side: analysis::leg_side(leg.instruction),
-        });
-    }
-    if summary.ticket.legs.iter().any(|leg| {
-        core::order_quantity(leg.quantity, units).is_none_or(|expected| {
-            counts.get(leg.symbol.as_str()).copied() != Some(u64::from(expected))
+    executions_match(summary, units)?;
+    let fills = summary
+        .fills
+        .iter()
+        .map(|fill| {
+            Some(core::PriceFill {
+                price: fill.price?,
+                quantity: fill.quantity?,
+                side: analysis::leg_side(fill.instruction?),
+            })
         })
-    }) {
-        return None;
-    }
+        .collect::<Option<_>>()?;
     Some((fills, units))
 }
 
@@ -1336,6 +1560,10 @@ async fn after_refresh<T>(host: &Host, list: impl FnOnce() -> Result<T>) -> Resu
 pub(crate) async fn open(State(host): State<Host>) -> Result<Json<api::OpenOrdersResponse>> {
     let orders = after_refresh(&host, || list(&host, true, None, None, HISTORY_CAP)).await?;
     Ok(Json(api::OpenOrdersResponse { orders }))
+}
+
+pub(crate) async fn refresh_positions(host: &Host) {
+    let _ = after_refresh(host, || Ok(())).await;
 }
 
 pub(crate) async fn history(
@@ -1386,6 +1614,223 @@ fn list(
     })
 }
 
+/// Imports option orders for the current account in an inclusive ET date
+/// range. Existing live orders keep their original IDs and position links.
+pub(crate) async fn import(
+    State(host): State<Host>,
+    Body(input): Body<api::ImportOrdersRequest>,
+) -> Result<Json<api::ImportOrdersResponse>> {
+    use chrono::{NaiveDate, TimeZone};
+    use chrono_tz::America::New_York;
+    let clock = Utc::now();
+    let today = clock.with_timezone(&New_York).date_naive();
+    let parse = |date: &str| {
+        NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .ok()
+            .filter(|parsed| parsed.format("%Y-%m-%d").to_string() == date)
+            .ok_or_else(|| Failure::invalid("Use YYYY-MM-DD for the import dates"))
+    };
+    let from = parse(&input.from)?;
+    let to = input.to.as_deref().map(parse).transpose()?.unwrap_or(today);
+    if from > to || to > today || (today - from).num_days() >= 60 {
+        return Err(Failure::invalid(
+            "Choose an ordered date range within the last 60 days",
+        ));
+    }
+    let midnight = |date: NaiveDate| {
+        New_York
+            .from_local_datetime(&date.and_hms_opt(0, 0, 0).ok_or_else(Failure::internal)?)
+            .single()
+            .map(|at| at.to_utc())
+            .ok_or_else(Failure::internal)
+    };
+    let start = midnight(from)?;
+    let end = if to == today {
+        clock
+    } else {
+        midnight(to.succ_opt().ok_or_else(Failure::internal)?)? - chrono::Duration::milliseconds(1)
+    };
+    let session = host.session();
+    let account = session.account().await?;
+    let orders = session
+        .broker
+        .list_orders(
+            &account,
+            broker::OrderQuery {
+                from_entered_time: start,
+                to_entered_time: end,
+                max_results: Some(HISTORY_CAP),
+                status: None,
+            },
+        )
+        .await?;
+    if host.session().id != session.id {
+        return Err(Failure::conflict(
+            "The Schwab connection changed during import",
+        ));
+    }
+    let mut result = api::ImportOrdersResponse {
+        orders: Vec::new(),
+        skipped: 0,
+        truncated: orders.len() >= HISTORY_CAP as usize,
+    };
+    let mut pending: Vec<_> = orders.iter().rev().collect();
+    let mut seen = BTreeSet::new();
+    host.0.db.write(|tx| {
+        let unknown = read_unknown(tx)?;
+        let unknown = unknown.get(&account).map_or(&[][..], Vec::as_slice);
+        let sending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM order_intents WHERE account=?1 AND phase='sending')",
+            [&account],
+            |row| row.get(0),
+        )?;
+        while let Some(order) = pending.pop() {
+            pending.extend(order.child_order_strategies.iter().flatten().rev());
+            if order.order_id <= 0 || !seen.insert(order.order_id) {
+                continue;
+            }
+            if seen.len() > HISTORY_CAP as usize {
+                result.truncated = true;
+                break;
+            }
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT order_id FROM broker_links WHERE account=?1 AND broker_id=?2",
+                    params![account, order.order_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let id = if let Some(id) = existing {
+                id
+            } else {
+                if order
+                    .order_leg_collection
+                    .as_ref()
+                    .is_none_or(Vec::is_empty)
+                {
+                    continue;
+                }
+                if sending
+                    || unknown
+                        .iter()
+                        .any(|intent| match_order(intent, order) != Match::No)
+                {
+                    result.skipped += 1;
+                    continue;
+                }
+                let Some(summary) = imported_order(order) else {
+                    result.skipped += 1;
+                    continue;
+                };
+                save_summary(tx, &summary)?;
+                if !link(tx, &summary.order_id, &account, order.order_id)? {
+                    return Err(Failure::internal());
+                }
+                summary.order_id
+            };
+            observe(tx, &id, order)?;
+            result.orders.push(read_summary(tx, &id)?);
+        }
+        Ok(())
+    })?;
+    Ok(Json(result))
+}
+
+fn imported_order(order: &broker::Order) -> Option<api::OrderSummary> {
+    let mut underlying = None;
+    let mut legs = Vec::new();
+    for leg in order.order_leg_collection.as_ref()? {
+        let instrument = leg.instrument.as_ref()?;
+        if instrument
+            .asset_type
+            .as_deref()
+            .is_some_and(|kind| kind != "OPTION")
+        {
+            return None;
+        }
+        let (symbol, parsed) = market::osi(instrument.symbol.as_deref()?).ok()?;
+        let root = market::root_underlying(&market::root(parsed));
+        if underlying.as_ref().is_some_and(|value| value != &root) {
+            return None;
+        }
+        underlying = Some(root);
+        legs.push(api::OrderLeg {
+            symbol,
+            quantity: market::whole_u32(leg.quantity?).filter(|quantity| *quantity > 0)?,
+            instruction: api_instruction(leg.instruction.as_deref()?)?,
+        });
+    }
+    let mut ratios = api::OrderTicket {
+        symbol: underlying?,
+        quantity: 1,
+        limit: analysis::classification_limit(&legs),
+        time_in_force: if order.duration.as_deref() == Some("GOOD_TILL_CANCEL") {
+            api::TimeInForce::Gtc
+        } else {
+            api::TimeInForce::Day
+        },
+        legs,
+    };
+    let strategy_type = if let Ok(normalized) = analysis::normalize(ratios.clone()) {
+        ratios = normalized.api;
+        Some(normalized.strategy)
+    } else {
+        // Strategy classification is optional for imported packages.
+        let gcd = ratios
+            .legs
+            .iter()
+            .map(|leg| leg.quantity)
+            .reduce(|mut a, mut b| {
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                a
+            })?;
+        ratios.quantity = gcd;
+        for leg in &mut ratios.legs {
+            leg.quantity /= gcd;
+        }
+        None
+    };
+    let broker_price = order.price.and_then(market::price);
+    let effect = match order.order_type.as_deref() {
+        Some("NET_CREDIT") => api::PriceEffect::Credit,
+        Some("NET_ZERO") => api::PriceEffect::Even,
+        Some("NET_DEBIT") => api::PriceEffect::Debit,
+        _ => ratios.limit.effect,
+    };
+    ratios.limit = api::OrderLimit {
+        effect,
+        price: broker_price.unwrap_or(0),
+    };
+    Some(api::OrderSummary {
+        order_id: crate::trades::id("ord"),
+        broker_order_id: Some(order.order_id.to_string()),
+        trade_mode: api::TradeMode::Live,
+        position_id: None,
+        strategy_id: None,
+        order_role: None,
+        imported: true,
+        schwab_strategy_type: order.complex_order_strategy_type.clone(),
+        broker_order_type: order.order_type.clone(),
+        broker_duration: order.duration.clone(),
+        broker_price,
+        entered_at: order.entered_time.map(|time| time.timestamp_millis()),
+        strategy_type,
+        ticket: ratios,
+        submission_state: api::SubmissionState::Accepted,
+        status: None,
+        raw_status: None,
+        status_message: None,
+        filled_quantity: None,
+        remaining_quantity: None,
+        midpoint: None,
+        average_fill_price: None,
+        fills: Vec::new(),
+        cancelable: false,
+    })
+}
+
 fn observed_cancellation(
     status: Option<api::OrderStatus>,
     fallback: api::CancellationState,
@@ -1408,6 +1853,11 @@ pub(crate) async fn cancel(
     let session = host.session();
     let (order, stored, target) = host.0.db.write(|tx| {
         let order = read_summary(tx, &local)?;
+        if order.imported {
+            return Err(Failure::conflict(
+                "Manage imported working orders at Schwab",
+            ));
+        }
         let stored: Option<String> = tx.query_row(
             "SELECT cancel_state FROM order_intents WHERE id=?1",
             [&local],
@@ -1416,7 +1866,7 @@ pub(crate) async fn cancel(
         let state = match stored.as_deref() {
             _ if order.status == Some(api::OrderStatus::Canceled) => C::Confirmed,
             _ if terminal(order.status)
-                || order.submission_state == api::SubmissionState::DryRun =>
+                || order.submission_state == api::SubmissionState::Paper =>
             {
                 C::Rejected
             }
@@ -1428,12 +1878,9 @@ pub(crate) async fn cancel(
         if stored.as_deref() == Some("sending")
             || order.status == Some(api::OrderStatus::PendingCancel)
             || terminal(order.status)
-            || order.submission_state == api::SubmissionState::DryRun
+            || order.submission_state == api::SubmissionState::Paper
         {
             return Ok((order, state, None));
-        }
-        if !host.0.live {
-            return Err(Failure::conflict("The host is in dry-run mode"));
         }
         let target: Option<(String, i64)> = tx
             .query_row(

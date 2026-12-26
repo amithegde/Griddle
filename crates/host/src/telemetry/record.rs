@@ -29,6 +29,7 @@ pub(super) enum Kind {
     /// A path with its variable parts already replaced by their names.
     Route,
     Uuid,
+    OrderId,
     /// A fixed sentence, or a job's step or summary.
     Text,
 }
@@ -59,7 +60,7 @@ const ALLOWED: &[(&str, Kind)] = &[
     ("griddle.startup.stage", Kind::Word),
     ("code.file.path", Kind::Word),
     ("thread.name", Kind::Word),
-    ("griddle.order.id", Kind::Uuid),
+    ("griddle.order.id", Kind::OrderId),
     ("griddle.preview.id", Kind::Uuid),
     ("griddle.connection.id", Kind::Uuid),
     ("griddle.reason", Kind::Text),
@@ -229,6 +230,14 @@ fn checked(kind: Kind, value: TelemetryValue) -> Option<TelemetryValue> {
         (Kind::Uuid, Text(value)) => uuid::Uuid::parse_str(&value)
             .ok()
             .map(|id| Text(id.hyphenated().to_string())),
+        (Kind::OrderId, Text(value)) => {
+            let (prefix, id) = value
+                .strip_prefix("ord_")
+                .map_or(("", value.as_str()), |id| ("ord_", id));
+            uuid::Uuid::parse_str(id)
+                .ok()
+                .map(|id| Text(format!("{prefix}{}", id.hyphenated())))
+        }
         _ => None,
     }
 }

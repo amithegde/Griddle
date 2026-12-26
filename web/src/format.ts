@@ -65,7 +65,7 @@ export const expiry = (key: ExpirationKey): string =>
 export const contractName = (contract: OptionContract): string =>
   `${strike(contract.strike)}${contract.right === "call" ? "C" : "P"}`;
 
-/** `dryRun` reads as `DryRun`, like the other host enums shown to the user. */
+/** Capitalizes host enum values for display. */
 export const title = (value: string): string => value.charAt(0).toUpperCase() + value.slice(1);
 
 /** What traders call each instruction, and what that stands for. */

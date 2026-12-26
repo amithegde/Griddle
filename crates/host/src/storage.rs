@@ -13,6 +13,30 @@ use crate::{Failure, Result};
 /// A read or write slower than this is recorded.
 const SLOW: Duration = Duration::from_millis(500);
 
+/// Version 4 added named strategies and positions backed by orders.
+const VERSION_4: &str = "
+    CREATE TABLE strategies (
+        id TEXT PRIMARY KEY NOT NULL,
+        name TEXT NOT NULL COLLATE NOCASE UNIQUE
+    );
+    CREATE TABLE tracked_positions (
+        id TEXT PRIMARY KEY NOT NULL,
+        strategy_id TEXT REFERENCES strategies(id),
+        name TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK(mode IN ('paper', 'live')),
+        account TEXT CHECK((mode='paper') = (account IS NULL)),
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE position_orders (
+        order_id TEXT PRIMARY KEY NOT NULL REFERENCES order_history(id),
+        position_id TEXT NOT NULL REFERENCES tracked_positions(id),
+        role TEXT NOT NULL CHECK(role IN ('opening', 'adjustment', 'closing'))
+    );
+    CREATE INDEX position_orders_position ON position_orders(position_id);
+    PRAGMA user_version = 4;
+";
+
 /// Version 3 added what each job's runs did.
 const VERSION_3: &str = "
     CREATE TABLE job_runs (
@@ -52,7 +76,7 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(2))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))?;
-        if !(0..=3).contains(&version) {
+        if !(0..=6).contains(&version) {
             return Err("Unsupported Griddle database version".into());
         }
         if version == 0 {
@@ -63,6 +87,36 @@ impl Store {
         }
         if version < 3 {
             tx.execute_batch(VERSION_3)?;
+        }
+        if version < 4 {
+            tx.execute_batch(VERSION_4)?;
+        }
+        if version < 5 {
+            tx.execute_batch(
+                "CREATE TABLE job_identities (kind TEXT PRIMARY KEY NOT NULL, id TEXT NOT NULL UNIQUE, name TEXT NOT NULL);
+                 CREATE TABLE job_run_identities (sequence INTEGER PRIMARY KEY AUTOINCREMENT, entry INTEGER NOT NULL REFERENCES job_runs(id) ON DELETE CASCADE, id TEXT NOT NULL UNIQUE);
+                 CREATE INDEX job_run_identities_entry ON job_run_identities(entry, sequence);
+                 PRAGMA user_version = 5;"
+            )?;
+            for (kind, name) in crate::job_control::job_names() {
+                tx.execute(
+                    "INSERT INTO job_identities(kind,id,name) VALUES(?1,?2,?3)",
+                    params![kind, crate::trades::id("job"), name],
+                )?;
+            }
+            let mut statement = tx.prepare("SELECT id FROM job_runs")?;
+            for entry in statement.query_map([], |row| row.get::<_, i64>(0))? {
+                tx.execute(
+                    "INSERT INTO job_run_identities(entry,id) VALUES(?1,?2)",
+                    params![entry?, crate::trades::id("run")],
+                )?;
+            }
+        }
+        if version < 6 {
+            tx.execute_batch(
+                "ALTER TABLE order_history ADD COLUMN retry_fills_until INTEGER;
+                 PRAGMA user_version = 6;",
+            )?;
         }
         tx.commit()?;
         Ok(Self {

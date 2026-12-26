@@ -239,6 +239,8 @@ impl Attempt {
     pub fn entry(self, trigger: api::JobTrigger, report: Report) -> api::JobRun {
         api::JobRun {
             id: 0,
+            run_id: crate::trades::id("run"),
+            run_ids: Vec::new(),
             trigger,
             outcome: report.outcome,
             summary: report.summary,
@@ -736,8 +738,7 @@ mod tests {
     #[tokio::test]
     async fn a_panicked_run_leaves_its_mark_in_its_trace_without_the_panic_text() {
         let directory = tempfile::tempdir().unwrap();
-        let telemetry =
-            crate::Telemetry::open(directory.path(), api::TelemetryLevel::Status, false);
+        let telemetry = crate::Telemetry::open(directory.path(), api::TelemetryLevel::Status);
         let _default = tracing::dispatcher::set_default(&telemetry.dispatch());
         perform(
             "test",

@@ -13,6 +13,7 @@ mod storage;
 mod strip;
 mod table;
 mod telemetry;
+mod trades;
 
 use std::{
     io,
@@ -183,7 +184,6 @@ pub struct Host(Arc<Inner>);
 
 struct Inner {
     db: storage::Store,
-    live: bool,
     account: Option<String>,
     config: ClientConfig,
     /// The app credentials and callback certificate saved for this user.
@@ -201,7 +201,6 @@ impl Host {
         directory: &Path,
         config: ClientConfig,
         saved: Option<DpapiStore>,
-        live: bool,
         account: Option<String>,
         telemetry: Telemetry,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
@@ -217,7 +216,6 @@ impl Host {
         )?;
         Ok(Self(Arc::new(Inner {
             db,
-            live,
             account,
             config,
             saved,
@@ -247,9 +245,25 @@ impl Host {
             .route(routes::ANALYZE, post(analysis::analyze))
             .route(routes::ORDER_PREVIEW, post(orders::preview))
             .route(routes::ORDER_SUBMIT, post(orders::submit))
+            .route("/v1/orders/preview", post(orders::preview))
+            .route("/v1/orders/submit", post(orders::submit))
             .route(routes::OPEN_ORDERS, get(orders::open))
             .route(routes::ORDER_HISTORY, get(orders::history))
             .route(routes::CANCEL_ORDER, post(orders::cancel))
+            .route(routes::IMPORT_ORDERS, post(orders::import))
+            .route(
+                routes::STRATEGIES,
+                get(trades::strategies).post(trades::save_strategy),
+            )
+            .route(
+                routes::TRACKED_POSITIONS,
+                get(trades::positions).post(trades::create_position),
+            )
+            .route(routes::ASSIGN_ORDER, post(trades::assign_order))
+            .route(
+                routes::POSITION_STRATEGY,
+                post(trades::save_position_strategy),
+            )
             .route(routes::POSITIONS, get(positions::positions))
             .route(
                 routes::STRATEGY_GROUPS,
@@ -270,6 +284,7 @@ impl Host {
             .route(routes::JOB_HISTORY, get(job_control::runs))
             .route(routes::JOB_SCHEDULE, post(job_control::change_schedule))
             .route(routes::RUN_JOB, post(job_control::run))
+            .route(routes::RENAME_JOB, post(job_control::rename))
             .route(telemetry_routes::STATUS, get(telemetry::status))
             .route(telemetry_routes::LOGS, get(telemetry::logs))
             .route(telemetry_routes::TRACES, get(telemetry::traces))
@@ -311,7 +326,6 @@ pub async fn local_listener(addr: SocketAddrV4) -> io::Result<TcpListener> {
 async fn health(State(host): State<Host>) -> Json<HealthResponse> {
     let session = host.session();
     Json(HealthResponse {
-        live_orders: host.0.live,
         auth: session.auth().await,
         stream: session.stream_status(),
     })

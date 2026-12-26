@@ -1,4 +1,7 @@
-use crate::{MoneyCents, OptionContract, PayoffBound, Price, StrategyType, UnixMillis};
+use crate::{
+    MoneyCents, OptionContract, PayoffBound, Price, StrategyType, TradeIntent, TradeMode,
+    UnixMillis,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +69,8 @@ pub struct OrderTicket {
 #[serde(rename_all = "camelCase")]
 pub struct OrderPreviewRequest {
     pub ticket: OrderTicket,
+    #[serde(default)]
+    pub trade: TradeIntent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,7 +84,10 @@ pub struct OrderPreviewResponse {
     /// Previews saved before this field read as already expired.
     #[serde(default)]
     pub review_expires_at: UnixMillis,
-    pub live_orders: bool,
+    #[serde(default)]
+    pub trade: TradeIntent,
+    #[serde(default)]
+    pub schwab_strategy_type: Option<String>,
     pub ticket: OrderTicket,
     pub strategy_type: StrategyType,
     /// Positive is a debit, negative is a credit.
@@ -108,6 +116,7 @@ pub struct SubmitOrderRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SubmitOrderResponse {
     pub order: OrderSummary,
+    pub position_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +173,8 @@ pub enum CancellationState {
 #[serde(rename_all = "camelCase")]
 pub enum SubmissionState {
     Pending,
-    DryRun,
+    #[cfg_attr(not(test), serde(alias = "dryRun"))]
+    Paper,
     Accepted,
     Rejected,
     Unknown,
@@ -196,6 +206,21 @@ pub struct OrderSummary {
     /// Local order ID.
     pub order_id: String,
     pub broker_order_id: Option<String>,
+    #[serde(default = "live_trade")]
+    pub trade_mode: TradeMode,
+    pub position_id: Option<String>,
+    pub strategy_id: Option<String>,
+    pub order_role: Option<crate::OrderRole>,
+    #[serde(default)]
+    pub imported: bool,
+    #[serde(default)]
+    pub schwab_strategy_type: Option<String>,
+    #[serde(default)]
+    pub broker_order_type: Option<String>,
+    #[serde(default)]
+    pub broker_duration: Option<String>,
+    #[serde(default)]
+    pub broker_price: Option<Price>,
     pub entered_at: Option<UnixMillis>,
     pub strategy_type: Option<StrategyType>,
     pub ticket: OrderTicket,
@@ -225,6 +250,10 @@ pub struct OrderFill {
     pub quantity: Option<u32>,
     pub price: Option<Price>,
     pub filled_at: Option<UnixMillis>,
+}
+
+fn live_trade() -> TradeMode {
+    TradeMode::Live
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

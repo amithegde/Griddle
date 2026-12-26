@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn a_host_that_has_been_told_to_stop_deletes_no_more() {
         let directory = tempfile::tempdir().unwrap();
-        let telemetry = Telemetry::open(directory.path(), TelemetryLevel::Status, false);
+        let telemetry = Telemetry::open(directory.path(), TelemetryLevel::Status);
         assert!(telemetry.flush(Duration::from_secs(20)));
         let db = Connection::open(directory.path().join(DATABASE)).unwrap();
         old_logs(&db, 1);

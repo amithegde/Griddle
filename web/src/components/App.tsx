@@ -11,12 +11,12 @@ import { Toast } from "../ui/Toast";
 import { Builder } from "./Builder";
 import { Dialog } from "./Dialog";
 import { Jobs } from "./Jobs";
-import { ModeBadge } from "./ModeBadge";
 import { Settings } from "./Settings";
 import { Sidebar } from "./Sidebar";
 import { StrategyModal } from "./StrategyModal";
 import { SymbolBar } from "./SymbolBar";
 import { TokenModal } from "./TokenModal";
+import { StrategiesPage, TradeLedger } from "./TradePages";
 
 export function App({ desk }: { desk: Desk }) {
   useSyncExternalStore(desk.subscribe, desk.getVersion);
@@ -40,7 +40,6 @@ export function App({ desk }: { desk: Desk }) {
         else if (strategies) setStrategies(false);
         else if (desk.confirmation) desk.dismissConfirmation();
         else if (!building) return;
-        else if (desk.pickingExpiry) desk.cancelExpiryPick();
         else if (desk.ticket.kind === "review" || desk.ticket.kind === "previewing") {
           desk.invalidateReview("Review closed.");
         } else if (desk.selectedLeg !== null) desk.selectLeg(null);
@@ -93,10 +92,7 @@ export function App({ desk }: { desk: Desk }) {
             )
           }
           aside={
-            <>
-              <AccessAlert desk={desk} open={openAccount} />
-              <ModeBadge live={desk.health?.liveOrders ?? null} />
-            </>
+            <AccessAlert desk={desk} open={openAccount} />
           }
           banner={
             desk.token &&
@@ -116,11 +112,14 @@ export function App({ desk }: { desk: Desk }) {
             <Jobs desk={desk} />
           ) : page === "settings" ? (
             <Settings />
+          ) : page === "positions" || page === "orders" ? (
+            <TradeLedger desk={desk} page={page} />
+          ) : page === "strategies" ? (
+            <StrategiesPage desk={desk} />
           ) : (
             <Card className="flex flex-1">
               <Empty>
-                Not built yet: this page will {page === "positions" ? "list" : "analyze"} held
-                positions.
+                Not built yet: this page will analyze held positions.
               </Empty>
             </Card>
           )}

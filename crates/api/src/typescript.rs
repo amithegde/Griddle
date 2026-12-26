@@ -17,6 +17,11 @@ const ROUTES: &[(&str, &str)] = &[
     ("OPEN_ORDERS", routes::OPEN_ORDERS),
     ("ORDER_HISTORY", routes::ORDER_HISTORY),
     ("CANCEL_ORDER", routes::CANCEL_ORDER),
+    ("IMPORT_ORDERS", routes::IMPORT_ORDERS),
+    ("STRATEGIES", routes::STRATEGIES),
+    ("TRACKED_POSITIONS", routes::TRACKED_POSITIONS),
+    ("ASSIGN_ORDER", routes::ASSIGN_ORDER),
+    ("POSITION_STRATEGY", routes::POSITION_STRATEGY),
     ("POSITIONS", routes::POSITIONS),
     ("STRATEGY_GROUPS", routes::STRATEGY_GROUPS),
     ("RENAME_STRATEGY_GROUP", routes::RENAME_STRATEGY_GROUP),
@@ -32,6 +37,7 @@ const ROUTES: &[(&str, &str)] = &[
     ("JOB_HISTORY", routes::JOB_HISTORY),
     ("JOB_SCHEDULE", routes::JOB_SCHEDULE),
     ("RUN_JOB", routes::RUN_JOB),
+    ("RENAME_JOB", routes::RENAME_JOB),
     ("SESSION", routes::SESSION),
     ("LOGIN_CODE", routes::LOGIN_CODE),
 ];
@@ -89,6 +95,7 @@ fn generate() -> String {
         JobHistoryRequest,
         JobHistoryResponse,
         JobId,
+        JobKey,
         JobOutcome,
         JobRun,
         JobScheduleRequest,
@@ -129,6 +136,7 @@ fn generate() -> String {
         RefreshAttempt,
         RefreshOutcome,
         RenameStrategyGroupRequest,
+        RenameJobRequest,
         RunJobRequest,
         SecretText,
         SessionRequest,
@@ -151,10 +159,24 @@ fn generate() -> String {
         TimeInForce,
         TokenStatus,
         UngroupStrategyRequest,
+        AssignOrderRequest,
+        CreateTrackedPositionRequest,
+        ImportOrdersRequest,
+        ImportOrdersResponse,
+        OrderRole,
+        PositionContract,
+        PositionOrder,
+        PositionState,
+        SavePositionStrategyRequest,
+        SaveStrategyRequest,
+        Strategy,
+        TrackedPosition,
+        TradeIntent,
+        TradeMode,
     );
     for declaration in declarations {
         output.push_str("\nexport ");
-        output.push_str(&declaration);
+        output.push_str(&declaration.replace(" \n", "\n"));
         output.push('\n');
     }
     output

@@ -8,6 +8,7 @@ import {
   type JobRun,
   type JobScheduleRequest,
   type JobsResponse,
+  type RenameJobRequest,
   type RunJobRequest,
 } from "./api.gen";
 
@@ -98,6 +99,11 @@ export class JobsBoard {
   runNow(job: JobId): Promise<boolean> {
     const request: RunJobRequest = { job };
     return this.change(routes.RUN_JOB, request);
+  }
+
+  rename(job: string, name: string): Promise<boolean> {
+    const request: RenameJobRequest = { job, name };
+    return this.change(routes.RENAME_JOB, request);
   }
 
   /** Changes what is given and keeps the rest. */

@@ -35,7 +35,6 @@ fn open(fixture: &Fixture) -> Host {
         fixture.directory.path(),
         fixture.config.clone(),
         Some(DpapiStore::at(secrets(fixture))),
-        false,
         None,
         griddle_host::Telemetry::off(),
     )

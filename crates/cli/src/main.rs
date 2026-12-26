@@ -5,7 +5,10 @@ mod output;
 
 use std::{io::Write, process::ExitCode};
 
-use args::{Cli, Command, GroupCommand, OrderCommand, OrdersCommand, TelemetryCommand};
+use args::{
+    Cli, Command, GroupCommand, JobCommand, OrderCommand, OrdersCommand, StrategyCommand,
+    TelemetryCommand, TrackedPositionCommand,
+};
 use clap::{Parser, error::ErrorKind};
 use griddle_api::{routes::*, telemetry_routes, *};
 use http::Host;
@@ -222,6 +225,10 @@ async fn execute(
                 OrderCommand::Preview {
                     input,
                     time_in_force,
+                    mode,
+                    role,
+                    strategy_id,
+                    position_id,
                 } => {
                     let input = input.read()?;
                     let time_in_force =
@@ -238,7 +245,13 @@ async fn execute(
                         limit: input.limit.ok_or_else(|| Failure::input("preview requires --limit-effect and --limit-price or a JSON ticket"))?,
                         time_in_force,
                     };
-                    host.post(ORDER_PREVIEW, &OrderPreviewRequest { ticket })
+                    let trade = TradeIntent {
+                        mode: mode.into(),
+                        role: role.map(Into::into),
+                        strategy_id,
+                        position_id,
+                    };
+                    host.post(ORDER_PREVIEW, &OrderPreviewRequest { ticket, trade })
                         .await?
                 }
                 OrderCommand::Submit {
@@ -260,6 +273,11 @@ async fn execute(
         }
         Command::Orders { command } => match command {
             OrdersCommand::Open => (host.get(OPEN_ORDERS, &EMPTY).await?, Some(Table::Orders)),
+            OrdersCommand::Import { from, to } => (
+                host.post(IMPORT_ORDERS, &ImportOrdersRequest { from, to })
+                    .await?,
+                None,
+            ),
             OrdersCommand::History {
                 from_entered_at,
                 to_entered_at,
@@ -279,6 +297,132 @@ async fn execute(
         },
         Command::Telemetry { command } => telemetry(host, command, trace_id).await?,
         Command::Positions => (host.get(POSITIONS, &EMPTY).await?, Some(Table::Positions)),
+        Command::Jobs { command } => {
+            let value = match command.unwrap_or(JobCommand::List) {
+                JobCommand::List => host.get(JOBS, &EMPTY).await?,
+                JobCommand::History { job } => {
+                    host.get(
+                        JOB_HISTORY,
+                        &JobHistoryRequest {
+                            job: JobKey::Id(job),
+                        },
+                    )
+                    .await?
+                }
+                JobCommand::Run { job } => {
+                    host.post(
+                        RUN_JOB,
+                        &RunJobRequest {
+                            job: JobKey::Id(job),
+                        },
+                    )
+                    .await?
+                }
+                JobCommand::Rename { job, name } => {
+                    host.post(
+                        RENAME_JOB,
+                        &RenameJobRequest {
+                            job: JobKey::Id(job),
+                            name,
+                        },
+                    )
+                    .await?
+                }
+                JobCommand::Schedule {
+                    job,
+                    interval_seconds,
+                    enabled,
+                } => {
+                    host.post(
+                        JOB_SCHEDULE,
+                        &JobScheduleRequest {
+                            job: JobKey::Id(job),
+                            interval_seconds,
+                            enabled,
+                        },
+                    )
+                    .await?
+                }
+            };
+            (value, None)
+        }
+        Command::Strategies { command } => {
+            let value = match command.unwrap_or(StrategyCommand::List) {
+                StrategyCommand::List => host.get(STRATEGIES, &EMPTY).await?,
+                StrategyCommand::Create { name } => {
+                    host.post(
+                        STRATEGIES,
+                        &SaveStrategyRequest {
+                            strategy_id: None,
+                            name,
+                        },
+                    )
+                    .await?
+                }
+                StrategyCommand::Rename { strategy_id, name } => {
+                    host.post(
+                        STRATEGIES,
+                        &SaveStrategyRequest {
+                            strategy_id: Some(strategy_id),
+                            name,
+                        },
+                    )
+                    .await?
+                }
+            };
+            (value, None)
+        }
+        Command::TrackedPositions { command } => {
+            let value = match command.unwrap_or(TrackedPositionCommand::List) {
+                TrackedPositionCommand::List => host.get(TRACKED_POSITIONS, &EMPTY).await?,
+                TrackedPositionCommand::Create {
+                    name,
+                    symbol,
+                    mode,
+                    strategy_id,
+                } => {
+                    host.post(
+                        TRACKED_POSITIONS,
+                        &CreateTrackedPositionRequest {
+                            name,
+                            symbol,
+                            mode: mode.into(),
+                            strategy_id,
+                        },
+                    )
+                    .await?
+                }
+                TrackedPositionCommand::Assign {
+                    position_id,
+                    order_id,
+                    role,
+                } => {
+                    host.post(
+                        ASSIGN_ORDER,
+                        &AssignOrderRequest {
+                            position_id,
+                            order_id,
+                            role: role.map(Into::into),
+                        },
+                    )
+                    .await?
+                }
+                TrackedPositionCommand::SetStrategy {
+                    position_id,
+                    strategy_id,
+                } => {
+                    host.post(
+                        POSITION_STRATEGY,
+                        &SavePositionStrategyRequest {
+                            position_id,
+                            strategy_id,
+                        },
+                    )
+                    .await?
+                }
+            };
+            (value, None)
+        }
         Command::StrategyGroups { command } => match command.unwrap_or(GroupCommand::List) {
             GroupCommand::List => (
                 host.get(STRATEGY_GROUPS, &EMPTY).await?,

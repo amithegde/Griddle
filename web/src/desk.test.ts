@@ -30,6 +30,46 @@ async function reviewing(storage = new MemoryStorage()) {
 }
 
 describe("review and submit", () => {
+  for (const status of ["working", "filled"] as const) {
+    it(`starts a paper ticket after a ${status} live result`, async () => {
+      const setup = await ready();
+      const live = {
+        mode: "live", role: "adjustment", strategyId: "strat_previous", positionId: "pos_previous",
+      } as const;
+      setup.desk.setTrade(live);
+      setup.api.on("POST", routes.ORDER_SUBMIT, () => ({
+        order: order({
+          tradeMode: "live", status, submissionState: "accepted",
+          brokerOrderId: "71", cancelable: status === "working",
+        }),
+        positionId: live.positionId,
+      }));
+      await setup.desk.review();
+      await setup.desk.submit();
+      setup.desk.editAfterResult();
+      if (status === "working") {
+        expect(setup.desk.confirmation?.kind).toBe("leaveOrder");
+        setup.desk.confirm();
+      }
+      expect(setup.desk.trade).toEqual({
+        mode: "paper", role: null, strategyId: null, positionId: null,
+      });
+      expect(setup.desk.reviewReason).toBe("Select a strategy for the new paper position.");
+      setup.desk.setTrade({ ...setup.desk.trade, strategyId: "strat_fixture" });
+      await setup.desk.review();
+      expect(setup.api.sent("POST", routes.ORDER_PREVIEW)[1]).toMatchObject({
+        trade: { mode: "paper", role: null, strategyId: "strat_fixture", positionId: null },
+      });
+    });
+  }
+
+  it("clearing the legs discards the trade assignment", async () => {
+    const { desk } = await ready();
+    desk.setTrade({ mode: "live", role: "closing", strategyId: "strat_previous", positionId: "pos_previous" });
+    desk.clearLegs();
+    expect(desk.trade).toMatchObject({ mode: "paper", role: null, strategyId: null, positionId: null });
+  });
+
   it("submits only a reviewed preview, once, with its idempotency key", async () => {
     const setup = await ready();
     await setup.desk.submit();
@@ -162,10 +202,9 @@ describe("review and submit", () => {
       },
     ],
     [
-      "the order mode changes",
-      async ({ desk, state }) => {
-        state.health = { ...state.health, liveOrders: true };
-        await desk.poll();
+      "the trade mode changes",
+      ({ desk }) => {
+        desk.setTrade({ ...desk.trade, mode: "live" });
       },
     ],
     [
@@ -204,7 +243,8 @@ describe("review and submit", () => {
       previewId: "late",
       createdAt: setup.time.wall,
       reviewExpiresAt: setup.time.wall + 30_000,
-      liveOrders: false,
+      trade: setup.desk.trade,
+      schwabStrategyType: "NONE",
     });
     await pending;
     expect(setup.desk.ticket.kind).toBe("editing");

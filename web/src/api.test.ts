@@ -76,7 +76,7 @@ describe("host requests", () => {
 
   it("does not count a failed transport as a refusal", async () => {
     const api = new HttpApi("s", () => {}, () => Promise.reject(new TypeError("offline")));
-    const error = await api.post("/v1/orders/submit", {}).catch((caught: unknown) => caught);
+    const error = await api.post("/v1/trades/submit", {}).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(HostError);
     expect((error as HostError).rejected).toBe(false);
   });

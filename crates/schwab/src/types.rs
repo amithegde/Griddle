@@ -352,6 +352,10 @@ pub enum OrderType {
 pub enum ComplexStrategy {
     None,
     Vertical,
+    BackRatio,
+    CollarSynthetic,
+    VerticalRoll,
+    UnbalancedVerticalRoll,
     Calendar,
     Diagonal,
     Straddle,

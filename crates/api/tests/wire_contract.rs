@@ -15,7 +15,6 @@ fn round_trip<T: DeserializeOwned + Serialize + PartialEq + Debug>(wire: Value) 
 #[test]
 fn health_and_errors_use_camel_case() {
     round_trip::<HealthResponse>(json!({
-        "liveOrders": false,
         "auth": {
             "state": "authorizationRequired",
             "accessTokenExpiresAt": null,
@@ -142,7 +141,9 @@ fn order_wire_contract_preserves_reconciliation_and_partial_fills() {
         "quantity": 2, "limit": {"effect": "credit", "price": 10000}, "timeInForce": "day"
     });
     round_trip::<OrderPreviewResponse>(json!({
-        "previewId": "preview-1", "createdAt": 1000, "expiresAt": 31000, "reviewExpiresAt": 31000, "liveOrders": true,
+        "previewId": "preview-1", "createdAt": 1000, "expiresAt": 31000, "reviewExpiresAt": 31000,
+        "trade": {"mode": "live", "role": "closing", "strategyId": null, "positionId": "pos-1"},
+        "schwabStrategyType": "NONE",
         "ticket": ticket, "strategyType": "single", "netDebitCents": -20000,
         "feesCents": null, "buyingPowerChangeCents": null, "maxProfit": null,
         "maxLoss": null, "warnings": [],
@@ -150,6 +151,9 @@ fn order_wire_contract_preserves_reconciliation_and_partial_fills() {
     }));
     let order = json!({
         "orderId": "local-1", "brokerOrderId": "123", "enteredAt": 1000,
+        "tradeMode": "live", "imported": false, "schwabStrategyType": "NONE",
+        "positionId": "pos-1", "strategyId": null, "orderRole": "closing",
+        "brokerDuration": "DAY", "brokerOrderType": "LIMIT", "brokerPrice": 10000,
         "strategyType": "single", "ticket": ticket, "submissionState": "accepted",
         "status": "canceled", "rawStatus": "CANCELED", "statusMessage": null,
         "filledQuantity": 1, "remainingQuantity": 0, "midpoint": null,
@@ -169,7 +173,7 @@ fn order_wire_contract_preserves_reconciliation_and_partial_fills() {
     unknown["remainingQuantity"] = Value::Null;
     unknown["averageFillPrice"] = Value::Null;
     unknown["fills"] = json!([]);
-    round_trip::<SubmitOrderResponse>(json!({"order": unknown}));
+    round_trip::<SubmitOrderResponse>(json!({"order": unknown, "positionId": "pos-1"}));
 }
 
 #[test]
@@ -256,12 +260,13 @@ fn token_messages_redact_secrets_and_never_report_them() {
 #[test]
 fn jobs_name_themselves_and_an_absent_schedule_field_changes_nothing() {
     let run = json!({
-        "id": 7, "trigger": "scheduled", "outcome": "skipped", "summary": "Nothing to do",
+        "id": 7, "runId": "run_example", "runIds": ["run_example"],
+        "trigger": "scheduled", "outcome": "skipped", "summary": "Nothing to do",
         "startedAt": 1000, "lastStartedAt": 2000, "runs": 3, "durationMs": 4,
         "steps": [{"at": 2000, "error": false, "message": "Looked"}]
     });
     round_trip::<JobsResponse>(json!({"jobs": [{
-        "id": "tokenRefresh", "enabled": true, "running": false,
+        "id": "tokenRefresh", "jobId": "job_example", "name": "Token refresh", "enabled": true, "running": false,
         "intervalSeconds": {"value": 1500, "min": 300, "max": 1500},
         "waitingFor": "appCredentials",
         "nextRunAt": null, "lastRun": run

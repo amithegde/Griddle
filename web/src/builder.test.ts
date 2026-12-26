@@ -78,10 +78,7 @@ describe("a leg's own expiry", () => {
   it("moves a leg whose expiry is changed from its menu", async () => {
     const setup = await twoExpiries();
     const { desk } = setup;
-    desk.startExpiryPick(0);
-    expect(desk.pickingName).toBe("6000C");
-    desk.selectExpiry(LATER);
-    expect(desk.pickingExpiry).toBe(false);
+    desk.selectLegExpiry(0, LATER);
     expect(desk.reviewReason).toBe("Wait for the leg expiration to load.");
     await flush();
     expect(desk.legs[0]?.order.symbol).toBe("LATER call6000");

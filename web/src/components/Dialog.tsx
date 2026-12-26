@@ -20,6 +20,8 @@ function heading(confirmation: Confirmation): string {
       return "Have you verified the order status at Schwab?";
     case "pauseTracking":
       return "Pause order tracking? Order status and fills, and reconciliation of sends with unknown outcome, then update only when something lists orders.";
+    case "replaceTicket":
+      return "Replace the builder ticket with this position order?";
   }
 }
 

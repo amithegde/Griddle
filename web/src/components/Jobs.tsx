@@ -92,8 +92,11 @@ function nextRun(job: Job): string {
 
 function JobCard({ desk, job }: { desk: Desk; job: Job }) {
   const board = desk.jobs;
-  const [name, does] = names[job.id];
+  const [, does] = names[job.id];
+  const name = job.name;
   const [editing, setEditing] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [draft, setDraft] = useState("");
   const last = job.lastRun;
   const toggle = () => {
     // Pausing order tracking stops more than a schedule, so it is asked first.
@@ -115,6 +118,7 @@ function JobCard({ desk, job }: { desk: Desk; job: Job }) {
       </CardHeader>
       <div className="flex flex-col gap-3 px-3 pb-3">
         <p className="text-secondary">{does}</p>
+        <code className="wrap-anywhere text-xs text-muted">{job.jobId}</code>
         {job.waitingFor && <p className="text-warn">{needs[job.waitingFor]}</p>}
         <Facts
           facts={[
@@ -149,6 +153,9 @@ function JobCard({ desk, job }: { desk: Desk; job: Job }) {
           <Button aria-expanded={editing} onClick={() => setEditing(!editing)}>
             Edit schedule
           </Button>
+          <Button aria-expanded={renaming} onClick={() => { setDraft(name); setRenaming(!renaming); }}>
+            Rename
+          </Button>
           <Button
             className="ml-auto"
             variant="soft"
@@ -159,6 +166,13 @@ function JobCard({ desk, job }: { desk: Desk; job: Job }) {
           </Button>
         </div>
         {editing && <ScheduleForm desk={desk} job={job} close={() => setEditing(false)} />}
+        {renaming && <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
+          event.preventDefault();
+          void board.rename(job.jobId, draft).then((saved) => { if (saved) setRenaming(false); });
+        }}>
+          <Field label="Job name"><Input required maxLength={120} value={draft} onChange={(event) => setDraft(event.target.value)} /></Field>
+          <Button type="submit" disabled={board.busy || !draft.trim()}>Save name</Button>
+        </form>}
       </div>
     </Card>
   );
@@ -228,7 +242,7 @@ function History({ desk }: { desk: Desk }) {
   return (
     <Card label="History" className="overflow-clip">
       <div className="sticky top-0 z-1 border-b border-line bg-surface">
-        <CardHeader title={`History · ${names[selected][0]}`} />
+        <CardHeader title={`History · ${desk.jobs.jobs?.find((job) => job.id === selected)?.name ?? names[selected][0]}`} />
       </div>
       {runs === null ? (
         <Empty>{desk.jobs.readError ? UNKNOWN : "Loading history…"}</Empty>
@@ -269,6 +283,7 @@ function Run({ run, open, toggle }: { run: JobRun; open: boolean; toggle: () => 
         </span>
         <span className="col-start-2 wrap-anywhere text-secondary">{run.summary}</span>
       </button>
+      {open && <p className="bg-raised px-3 pb-1 text-xs text-muted">{run.runId}</p>}
       {open &&
         (run.steps.length === 0 ? (
           <p className="bg-raised pr-3 pb-2 pl-[100px] text-muted">No steps.</p>

@@ -26,11 +26,10 @@ import { Card, CardHeader } from "../ui/Card";
 import { Field, Input } from "../ui/Field";
 import { Facts } from "../ui/Figures";
 import { cx } from "../ui/tone";
-import { ModeBadge } from "./ModeBadge";
+import { TradeFields } from "./TradePages";
 
 /** The legs and their order, beside the builder and in view while it scrolls. */
 export function SidePanel({ desk, className }: { desk: Desk; className?: string }) {
-  // A review shows the order mode it was made under.
   const review = desk.ticket.kind === "review" ? desk.ticket.preview : null;
   return (
     <aside
@@ -59,7 +58,7 @@ export function SidePanel({ desk, className }: { desk: Desk; className?: string 
       </Card>
       <Card label="Order" className="flex min-h-0 flex-1 flex-col">
         <CardHeader title={review ? "Review order" : "Order"}>
-          <ModeBadge live={(review ?? desk.health)?.liveOrders ?? null} />
+          {review && <Badge tone={review.trade.mode === "live" ? "warn" : "info"}>{title(review.trade.mode)}</Badge>}
         </CardHeader>
         <div className="flex min-h-0 flex-1 flex-col gap-2 px-3 pb-3">
           <Ticket desk={desk} />
@@ -202,6 +201,7 @@ function Edit({ desk }: { desk: Desk }) {
   return (
     <>
       <div className={BODY}>
+        <TradeFields desk={desk} />
         <Field label="Quantity" inline>
           <Input
             className="max-w-24 text-right"
@@ -292,6 +292,11 @@ function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewResponse }
   const ticket = preview.ticket;
   return (
     <div className={BODY}>
+      <Callout tone={preview.trade.mode === "live" ? "warn" : "info"}>
+        {preview.trade.mode === "live"
+          ? "Submitting this order sends it to Schwab."
+          : "Submitting books a simulated fill at the reviewed limit."}
+      </Callout>
       {preview.warnings.length > 0 && (
         <Callout tone="warn" role="alert">
           <strong className="font-semibold">Order warnings</strong>
@@ -312,7 +317,7 @@ function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewResponse }
           disabled={!desk.tradingFeed}
           onClick={() => desk.submit()}
         >
-          Submit order
+          {preview.trade.mode === "live" ? "Submit live order" : "Submit order"}
         </Button>
       </div>
       <div className="flex flex-col gap-1 rounded-md bg-raised px-2.5 py-2">
@@ -336,6 +341,11 @@ function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewResponse }
       </div>
       <Facts
         facts={[
+          ["Trade mode", title(preview.trade.mode)],
+          ["Order role", preview.trade.role ? title(preview.trade.role) : "Assign later"],
+          ["Position", preview.trade.positionId ?? (preview.trade.mode === "paper" ? "Create on submit" : "Assign from Orders")],
+          ["Strategy", preview.trade.strategyId ?? "Unassigned"],
+          ["Schwab spread", preview.schwabStrategyType ?? UNKNOWN],
           ["Symbol", symbolName(ticket.symbol)],
           ["Strategy units", String(ticket.quantity)],
           [
@@ -364,6 +374,7 @@ function Result({ desk, order }: { desk: Desk; order: OrderSummary }) {
   return (
     <div className={BODY}>
       <strong className="font-semibold">{orderStatus(order)}</strong>
+      <Badge tone={order.tradeMode === "live" ? "warn" : "info"}>{title(order.tradeMode)}</Badge>
       <p className="wrap-anywhere text-secondary">{order.orderId}</p>
       {order.statusMessage && <p role="alert">{order.statusMessage}</p>}
       {uncertain && (

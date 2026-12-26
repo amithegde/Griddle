@@ -8,12 +8,6 @@ const TRACKING: &str = "orderTracking";
 const TOKEN: &str = "tokenRefresh";
 const CLEANUP: &str = "telemetryCleanup";
 
-async fn ok(app: &Router, req: Request<Body>) -> Value {
-    let (status, body) = request(app, req).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    body
-}
-
 fn job<'a>(jobs: &'a Value, id: &str) -> &'a Value {
     jobs["jobs"]
         .as_array()
@@ -82,7 +76,7 @@ fn errors(run: &Value) -> Vec<&str> {
 #[tokio::test]
 async fn job_routes_are_behind_the_same_guard_as_every_route() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     let history = format!("{}?job=orderTracking", api::routes::JOB_HISTORY);
     for (path, body) in [
         (api::routes::JOBS, None),
@@ -139,7 +133,7 @@ async fn history_is_empty(app: &Router, fixture: &Fixture) -> bool {
 #[tokio::test]
 async fn schedules_start_at_their_defaults_and_stay_within_bounds() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     let listed = jobs_of(&app, &fixture).await;
     let tracking = job(&listed, TRACKING);
     assert_eq!(tracking["enabled"], true);
@@ -225,7 +219,7 @@ async fn schedules_start_at_their_defaults_and_stay_within_bounds() {
 #[tokio::test]
 async fn schedules_survive_a_restart_and_agree_with_the_token_dialog() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     let token = |app: &Router| {
         let (app, req) = (app.clone(), fixture.request(api::routes::TOKEN, None));
         async move { ok(&app, req).await }
@@ -252,7 +246,7 @@ async fn schedules_survive_a_restart_and_agree_with_the_token_dialog() {
     assert_eq!(status["autoRefreshSeconds"], 600);
 
     drop(app);
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     let listed = jobs_of(&app, &fixture).await;
     assert_eq!(job(&listed, TRACKING)["enabled"], false);
     assert_eq!(job(&listed, TRACKING)["intervalSeconds"]["value"], 60);
@@ -298,9 +292,9 @@ async fn databases_from_versions_1_and_2_gain_the_history() {
         db.execute("INSERT INTO previews VALUES ('earlier', '{}')", [])
             .unwrap();
 
-        let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+        let app = fixture.router(&fixture.open(fixture.config.clone()));
         let now = db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
-        assert_eq!(now.unwrap(), 3);
+        assert_eq!(now.unwrap(), 6);
         let listed = jobs_of(&app, &fixture).await;
         assert_eq!(job(&listed, TOKEN)["enabled"], version == 2);
         // Earlier timings meant something else and do not become this one.
@@ -308,11 +302,18 @@ async fn databases_from_versions_1_and_2_gain_the_history() {
         assert_eq!(job(&listed, TRACKING)["enabled"], true);
         let entry = run(&app, &fixture, TRACKING).await;
         assert_eq!(entry["outcome"], "skipped");
+        assert!(entry["runId"].as_str().unwrap().starts_with("run_"));
+        assert!(
+            job(&listed, TRACKING)["jobId"]
+                .as_str()
+                .unwrap()
+                .starts_with("job_")
+        );
         let kept = db.query_row("SELECT id FROM previews", [], |row| row.get::<_, String>(0));
         assert_eq!(kept.unwrap(), "earlier");
 
         drop(app);
-        let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+        let app = fixture.router(&fixture.open(fixture.config.clone()));
         assert_eq!(history(&app, &fixture, TRACKING).await, [entry]);
     }
 }
@@ -320,7 +321,7 @@ async fn databases_from_versions_1_and_2_gain_the_history() {
 #[tokio::test]
 async fn manual_runs_say_what_they_did_and_never_collapse() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     let tracking = run(&app, &fixture, TRACKING).await;
     assert_eq!(tracking["trigger"], "manual");
     assert_eq!(tracking["outcome"], "skipped");
@@ -351,7 +352,7 @@ async fn manual_runs_say_what_they_did_and_never_collapse() {
 #[tokio::test]
 async fn run_now_renews_early_and_keeps_every_rule_of_a_refresh_ahead() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     let refreshes = || fixture.mock.refreshes.load(Ordering::SeqCst);
     // Far from due, and with automatic refresh off: asked for by hand all the same.
     let before = connect(&app, &fixture, expiring_in(20)).await;
@@ -419,7 +420,7 @@ fn enable(fixture: &Fixture) -> Request<Body> {
 #[tokio::test]
 async fn an_imported_token_is_renewed_at_once_unless_it_outlasts_the_next_run() {
     let fixture = Fixture::new().await;
-    let host = fixture.open(false, fixture.config.clone());
+    let host = fixture.open(fixture.config.clone());
     let app = fixture.router(&host);
     let refreshes = || fixture.mock.refreshes.load(Ordering::SeqCst);
     ok(&app, enable(&fixture)).await;
@@ -476,7 +477,7 @@ async fn an_imported_token_is_renewed_at_once_unless_it_outlasts_the_next_run() 
 #[tokio::test]
 async fn nothing_is_scheduled_without_what_a_renewal_needs() {
     let fixture = Fixture::new().await;
-    let host = fixture.open(false, fixture.config.clone());
+    let host = fixture.open(fixture.config.clone());
     let app = fixture.router(&host);
     ok(&app, enable(&fixture)).await;
     host.start_jobs();
@@ -531,7 +532,7 @@ async fn nothing_is_scheduled_without_what_a_renewal_needs() {
 #[tokio::test]
 async fn a_failed_renewal_is_tried_again_within_a_minute() {
     let fixture = Fixture::new().await;
-    let host = fixture.open(false, fixture.config.clone());
+    let host = fixture.open(fixture.config.clone());
     let app = fixture.router(&host);
     ok(&app, enable(&fixture)).await;
     fixture.mock.refuse_token.store(true, Ordering::SeqCst);
@@ -552,7 +553,7 @@ async fn a_failed_renewal_is_tried_again_within_a_minute() {
 #[tokio::test]
 async fn a_running_job_is_not_started_again() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     connect(&app, &fixture, expiring_in(20)).await;
     fixture.mock.hold_next_refresh.store(true, Ordering::SeqCst);
     let started = ok(&app, run_now(&fixture, TOKEN)).await;
@@ -579,7 +580,7 @@ async fn a_running_job_is_not_started_again() {
 #[tokio::test]
 async fn pausing_order_tracking_leaves_on_demand_reads() {
     let fixture = Fixture::new().await;
-    let host = fixture.host(true).await;
+    let host = fixture.host().await;
     let app = fixture.router(&host);
     let id = preview(&app, &fixture).await;
     ok(&app, submit(&fixture, &id, "paused-key")).await;
@@ -635,7 +636,7 @@ async fn recorded(app: &Router, fixture: &Fixture, count: usize) -> Vec<Value> {
 
 /// A live app with one linked open order. Each new one reads orders at once.
 async fn with_open_order(fixture: &Fixture) -> Router {
-    let app = fixture.router(&fixture.host(true).await);
+    let app = fixture.router(&fixture.host().await);
     let id = preview(&app, fixture).await;
     ok(&app, submit(fixture, &id, "on-demand")).await;
     app
@@ -648,7 +649,7 @@ async fn restart(fixture: &Fixture, old: Router) -> Host {
     let open = || {
         let config = fixture.config.clone();
         let off = Telemetry::off();
-        Host::open(fixture.directory.path(), config, None, true, None, off)
+        Host::open(fixture.directory.path(), config, None, None, off)
     };
     timeout(Duration::from_secs(10), async {
         loop {
@@ -810,7 +811,7 @@ async fn a_slow_or_refused_history_write_leaves_the_request_alone() {
 #[tokio::test]
 async fn history_that_cannot_be_written_does_not_fail_the_job() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     database(fixture.directory.path())
         .execute_batch(
             "CREATE TRIGGER no_history BEFORE INSERT ON job_runs
@@ -833,7 +834,7 @@ async fn no_secret_account_address_or_broker_text_enters_the_history() {
 
     // A live host with one linked open order and one send of unknown outcome.
     {
-        let app = fixture.router(&fixture.open(true, fixture.config.clone()));
+        let app = fixture.router(&fixture.open(fixture.config.clone()));
         connect(&app, &fixture, expiring_in(20)).await;
         let first = preview(&app, &fixture).await;
         ok(&app, submit(&fixture, &first, "linked")).await;
@@ -851,7 +852,7 @@ async fn no_secret_account_address_or_broker_text_enters_the_history() {
     }
     // Each new host reads orders at once. This one has no token.
     {
-        let app = fixture.router(&fixture.open(true, fixture.config.clone()));
+        let app = fixture.router(&fixture.open(fixture.config.clone()));
         let signed_out = run(&app, &fixture, TRACKING).await;
         assert_eq!(signed_out["summary"], "Sign-in needed", "{signed_out}");
         assert!(
@@ -861,7 +862,7 @@ async fn no_secret_account_address_or_broker_text_enters_the_history() {
         );
     }
     {
-        let app = fixture.router(&fixture.open(true, fixture.config.clone()));
+        let app = fixture.router(&fixture.open(fixture.config.clone()));
         connect(&app, &fixture, expiring_in(20)).await;
         fixture.mock.fail_order_reads.store(false, Ordering::SeqCst);
         fixture.mock.show_order.store(true, Ordering::SeqCst);
@@ -869,7 +870,7 @@ async fn no_secret_account_address_or_broker_text_enters_the_history() {
         assert_eq!(read["outcome"], "succeeded", "{read}");
         assert_eq!(
             read["summary"],
-            "Reconciled 0 of 1 unknown sends, checked 1 open orders"
+            "Reconciled 0 of 1 unknown sends, checked 1 linked orders"
         );
 
         assert_eq!(run(&app, &fixture, TOKEN).await["outcome"], "succeeded");

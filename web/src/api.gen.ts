@@ -11,11 +11,16 @@ export const routes = {
   OPTION_CHAIN: "/v1/chain",
   QUOTES: "/v1/quotes",
   ANALYZE: "/v1/analyze",
-  ORDER_PREVIEW: "/v1/orders/preview",
-  ORDER_SUBMIT: "/v1/orders/submit",
+  ORDER_PREVIEW: "/v1/trades/preview",
+  ORDER_SUBMIT: "/v1/trades/submit",
   OPEN_ORDERS: "/v1/orders/open",
   ORDER_HISTORY: "/v1/orders/history",
   CANCEL_ORDER: "/v1/orders/cancel",
+  IMPORT_ORDERS: "/v1/orders/import",
+  STRATEGIES: "/v1/strategies",
+  TRACKED_POSITIONS: "/v1/tracked-positions",
+  ASSIGN_ORDER: "/v1/tracked-positions/assign",
+  POSITION_STRATEGY: "/v1/tracked-positions/strategy",
   POSITIONS: "/v1/positions",
   STRATEGY_GROUPS: "/v1/strategy-groups",
   RENAME_STRATEGY_GROUP: "/v1/strategy-groups/rename",
@@ -31,60 +36,61 @@ export const routes = {
   JOB_HISTORY: "/v1/jobs/history",
   JOB_SCHEDULE: "/v1/jobs/schedule",
   RUN_JOB: "/v1/jobs/run",
+  RENAME_JOB: "/v1/jobs/rename",
   SESSION: "/v1/session",
   LOGIN_CODE: "/v1/login-code",
 } as const;
 
 export type AddAppRequest = { appKey: SecretText, appSecret: SecretText, remember: boolean, };
 
-export type AnalyzeRequest = { symbol: string, legs: Array<OrderLeg>, quantity: number, limit: OrderLimit | null, valuationAt: number | null, ivMultiplier: number | null, range: SpotRange | null, 
+export type AnalyzeRequest = { symbol: string, legs: Array<OrderLeg>, quantity: number, limit: OrderLimit | null, valuationAt: number | null, ivMultiplier: number | null, range: SpotRange | null,
 /**
  * Valuation this far from now (0) to the front expiry (100).
  * Not with `valuationAt`.
  */
-datePercent?: number | null, 
+datePercent?: number | null,
 /**
  * Chart this many percent either side of spot. Not with `range`.
  */
-rangePercent?: number | null, 
+rangePercent?: number | null,
 /**
  * Also value a date by price table over the chart range.
  */
 table?: TableSize | null, };
 
-export type AnalyzeResponse = { asOf: number | null, frontExpiryAt: number | null, 
+export type AnalyzeResponse = { asOf: number | null, frontExpiryAt: number | null,
 /**
  * Positive is a debit, negative is a credit.
  */
-netDebitCents: number | null, maxProfit: PayoffBound | null, maxLoss: PayoffBound | null, 
+netDebitCents: number | null, maxProfit: PayoffBound | null, maxLoss: PayoffBound | null,
 /**
  * At the front expiry. An empty list means the known curve has none.
  */
-breakevens: Array<Breakeven> | null, curves: Array<PayoffCurve>, strategyType: StrategyType | null, 
+breakevens: Array<Breakeven> | null, curves: Array<PayoffCurve>, strategyType: StrategyType | null,
 /**
  * True for modeled front-expiry risk.
  */
-estimated: boolean, 
+estimated: boolean,
 /**
  * Mean leg IV after the multiplier, in basis points (1130 = 11.3%).
  */
-averageIvBps: number | null, 
+averageIvBps: number | null,
 /**
  * Current package prices per reduced strategy unit; None if any leg quote is unusable.
  */
-market: PackageMarket | null, 
+market: PackageMarket | null,
 /**
  * Request limit minus package mid, signed with debit positive.
  */
-limitVsMid: number | null, 
+limitVsMid: number | null,
 /**
  * Risk-neutral probability, 0 to 1, of a profit at the front expiry.
  */
-chanceOfProfit: number | null, 
+chanceOfProfit: number | null,
 /**
  * Position totals now, after the IV multiplier.
  */
-greeks: PositionGreeks | null, 
+greeks: PositionGreeks | null,
 /**
  * Half-width of the chart and table around spot, requested or fitted.
  */
@@ -102,7 +108,7 @@ export type AutoRefreshRequest = { enabled: boolean, };
 
 export type Breakeven = { "kind": "point", spot: number, } | { "kind": "interval", low: number, high: number | null, };
 
-export type CancelOrderRequest = { 
+export type CancelOrderRequest = {
 /**
  * Local order ID.
  */
@@ -124,7 +130,7 @@ export type ErrorCode = "invalidHost" | "unauthorized" | "invalidRequest" | "not
 
 export type Expiration = { key: ExpirationKey, settlementAt: number | null, daysToExpiration: number | null, };
 
-export type ExpirationKey = { 
+export type ExpirationKey = {
 /**
  * ET market date in YYYY-MM-DD.
  */
@@ -134,7 +140,7 @@ export type ExpirationsRequest = { symbol: string, };
 
 export type ExpirationsResponse = { symbol: string, expirations: Array<Expiration>, };
 
-export type ExportTokenResponse = { 
+export type ExportTokenResponse = {
 /**
  * The token JSON text that `SetTokenRequest` takes.
  */
@@ -142,51 +148,57 @@ token: SecretText, };
 
 export type FeedStatus = "live" | "delayed" | "stale" | "offline" | "unknown";
 
-export type HealthResponse = { liveOrders: boolean, auth: AuthStatus, stream: StreamStatus, };
+export type HealthResponse = { auth: AuthStatus, stream: StreamStatus, };
 
 export type Instruction = "buyToOpen" | "sellToOpen" | "buyToClose" | "sellToClose";
 
-export type Job = { id: JobId, 
+export type Job = { id: JobId, jobId: string, name: string,
 /**
  * Runs on its schedule. For `tokenRefresh` this is the `autoRefresh` setting.
  */
-enabled: boolean, running: boolean, intervalSeconds: JobSetting, 
+enabled: boolean, running: boolean, intervalSeconds: JobSetting,
 /**
  * What the job cannot run on its schedule without; null when it can.
  */
-waitingFor: JobNeed | null, 
+waitingFor: JobNeed | null,
 /**
  * Null while paused or waiting, or before the first scheduled run.
  */
 nextRunAt: number | null, lastRun: JobRun | null, };
 
-export type JobHistoryRequest = { job: JobId, };
+export type JobHistoryRequest = { job: JobKey, };
 
 export type JobHistoryResponse = { runs: Array<JobRun>, };
 
 export type JobId = "orderTracking" | "tokenRefresh" | "telemetryCleanup";
 
+export type JobKey = JobId | string;
+
 export type JobOutcome = "succeeded" | "failed" | "skipped";
 
-export type JobRun = { id: number, trigger: JobTrigger, outcome: JobOutcome, summary: string, 
+export type JobRun = { id: number, runId: string,
+/**
+ * Retained occurrences grouped with this run, newest first.
+ */
+runIds: Array<string>, trigger: JobTrigger, outcome: JobOutcome, summary: string,
 /**
  * When the first run of this entry started.
  */
-startedAt: number, 
+startedAt: number,
 /**
  * When the latest one started.
  */
-lastStartedAt: number, 
+lastStartedAt: number,
 /**
  * How many runs this entry stands for.
  */
-runs: number, 
+runs: number,
 /**
  * Of the latest run, as are `steps`.
  */
 durationMs: number, steps: Array<JobStep>, };
 
-export type JobScheduleRequest = { job: JobId, enabled: boolean | null, intervalSeconds: number | null, };
+export type JobScheduleRequest = { job: JobKey, enabled: boolean | null, intervalSeconds: number | null, };
 
 export type JobNeed = "connection" | "appCredentials" | "signIn";
 
@@ -202,7 +214,7 @@ export type LoginCodeResponse = { code: SecretText, expiresAt: number, };
 
 export type OpenOrdersResponse = { orders: Array<OrderSummary>, };
 
-export type OptionChainRequest = { symbol: string, 
+export type OptionChainRequest = { symbol: string,
 /**
  * ET market date in YYYY-MM-DD.
  */
@@ -210,7 +222,7 @@ date: string, root: string, settlement: Settlement, };
 
 export type OptionChainResponse = { symbol: string, expiration: Expiration, capturedAt: number, underlyingQuote: Quote | null, contracts: Array<ChainContract>, };
 
-export type OptionContract = { 
+export type OptionContract = {
 /**
  * Padded OSI symbol.
  */
@@ -218,7 +230,7 @@ symbol: string, expiration: Expiration, strike: number, right: OptionRight, mult
 
 export type OptionRight = "call" | "put";
 
-export type OrderFill = { fillId: string | null, symbol: string | null, instruction: Instruction | null, 
+export type OrderFill = { fillId: string | null, symbol: string | null, instruction: Instruction | null,
 /**
  * Quantity in contracts for this execution leg.
  */
@@ -228,38 +240,38 @@ export type OrderHistoryRequest = { fromEnteredAt: number | null, toEnteredAt: n
 
 export type OrderHistoryResponse = { orders: Array<OrderSummary>, };
 
-export type OrderLeg = { 
+export type OrderLeg = {
 /**
  * Padded OSI symbol.
  */
-symbol: string, 
+symbol: string,
 /**
  * Positive contracts per strategy unit.
  */
 quantity: number, instruction: Instruction, };
 
-export type OrderLimit = { effect: PriceEffect, 
+export type OrderLimit = { effect: PriceEffect,
 /**
  * Nonnegative price per strategy unit in fixed-point units.
  */
 price: number, };
 
-export type OrderPreviewRequest = { ticket: OrderTicket, };
+export type OrderPreviewRequest = { ticket: OrderTicket, trade: TradeIntent, };
 
-export type OrderPreviewResponse = { previewId: string, createdAt: number, expiresAt: number, 
+export type OrderPreviewResponse = { previewId: string, createdAt: number, expiresAt: number,
 /**
  * When a review of this preview must be abandoned; at most `expires_at`.
  * Previews saved before this field read as already expired.
  */
-reviewExpiresAt: number, liveOrders: boolean, ticket: OrderTicket, strategyType: StrategyType, 
+reviewExpiresAt: number, trade: TradeIntent, schwabStrategyType: string | null, ticket: OrderTicket, strategyType: StrategyType,
 /**
  * Positive is a debit, negative is a credit.
  */
-netDebitCents: number | null, feesCents: number | null, 
+netDebitCents: number | null, feesCents: number | null,
 /**
  * Signed change in available buying power.
  */
-buyingPowerChangeCents: number | null, maxProfit: PayoffBound | null, maxLoss: PayoffBound | null, estimated: boolean, 
+buyingPowerChangeCents: number | null, maxProfit: PayoffBound | null, maxLoss: PayoffBound | null, estimated: boolean,
 /**
  * Human-readable cautions to show before submit, e.g. debit/credit opposite the market.
  */
@@ -267,40 +279,40 @@ warnings: Array<string>, };
 
 export type OrderStatus = "new" | "accepted" | "queued" | "working" | "pending" | "pendingCancel" | "partiallyFilled" | "filled" | "canceled" | "rejected" | "expired" | "replaced" | "unknown";
 
-export type OrderSummary = { 
+export type OrderSummary = {
 /**
  * Local order ID.
  */
-orderId: string, brokerOrderId: string | null, enteredAt: number | null, strategyType: StrategyType | null, ticket: OrderTicket, submissionState: SubmissionState, status: OrderStatus | null, rawStatus: string | null, statusMessage: string | null, 
+orderId: string, brokerOrderId: string | null, tradeMode: TradeMode, positionId: string | null, strategyId: string | null, orderRole: OrderRole | null, imported: boolean, schwabStrategyType: string | null, brokerOrderType: string | null, brokerDuration: string | null, brokerPrice: number | null, enteredAt: number | null, strategyType: StrategyType | null, ticket: OrderTicket, submissionState: SubmissionState, status: OrderStatus | null, rawStatus: string | null, statusMessage: string | null,
 /**
  * Quantities refer to strategy units.
  */
-filledQuantity: number | null, remainingQuantity: number | null, midpoint: number | null, averageFillPrice: number | null, fills: Array<OrderFill>, 
+filledQuantity: number | null, remainingQuantity: number | null, midpoint: number | null, averageFillPrice: number | null, fills: Array<OrderFill>,
 /**
  * The order's status still allows a cancel request.
  */
 cancelable: boolean, };
 
-export type OrderTicket = { symbol: string, legs: Array<OrderLeg>, 
+export type OrderTicket = { symbol: string, legs: Array<OrderLeg>,
 /**
  * Positive number of strategy units. The host divides leg quantities by their GCD
  * and multiplies this by it; `limit` is per reduced unit.
  */
 quantity: number, limit: OrderLimit, timeInForce: TimeInForce, };
 
-export type PackageMarket = { 
+export type PackageMarket = {
 /**
  * Crossing the market on every leg.
  */
-natural: OrderLimit, mid: OrderLimit, 
+natural: OrderLimit, mid: OrderLimit,
 /**
  * Joining the near side on every leg.
  */
-passive: OrderLimit, 
+passive: OrderLimit,
 /**
  * Lower side of the quoted package: passive for a debit, natural for a credit.
  */
-bid: OrderLimit, 
+bid: OrderLimit,
 /**
  * Upper side of the quoted package.
  */
@@ -308,70 +320,70 @@ ask: OrderLimit, };
 
 export type PayoffBound = { "kind": "finite", cents: number, } | { "kind": "unbounded" };
 
-export type PayoffCurve = { kind: CurveKind, valuationAt: number, estimated: boolean, 
+export type PayoffCurve = { kind: CurveKind, valuationAt: number, estimated: boolean,
 /**
  * Where the curve crosses zero, None when it is unknown. A curve before
  * the front expiry gives only the crossings within its points.
  */
 breakevens: Array<Breakeven> | null, points: Array<CurvePoint>, };
 
-export type PayoffTable = { 
+export type PayoffTable = {
 /**
  * Valuation instants, ascending, from now to the front expiry.
  */
-dates: Array<number>, 
+dates: Array<number>,
 /**
  * Highest spot first.
  */
 rows: Array<PayoffTableRow>, };
 
-export type PayoffTableRow = { spot: number, 
+export type PayoffTableRow = { spot: number,
 /**
  * One per date.
  */
 profitLossCents: Array<number | null>, };
 
-export type PositionGreeks = { 
+export type PositionGreeks = {
 /**
  * Per point of the underlying.
  */
-delta: number, 
+delta: number,
 /**
  * Change in delta per point.
  */
-gamma: number, 
+gamma: number,
 /**
  * Per calendar day.
  */
-theta: number, 
+theta: number,
 /**
  * Per volatility point.
  */
-vega: number, 
+vega: number,
 /**
  * Per percentage point of the interest rate.
  */
 rho: number, };
 
-export type TableSize = { 
+export type TableSize = {
 /**
  * Odd, 5 to 41, so that the middle row is the current spot.
  */
-rows: number, 
+rows: number,
 /**
  * The most dates to return, 2 to 16.
  */
 columns: number, };
 
-export type Position = { positionId: string, underlyingSymbol: string, contract: OptionContract, 
+export type Position = { positionId: string, underlyingSymbol: string, contract: OptionContract,
 /**
  * Positive for long and negative for short.
  */
-quantity: number, averagePrice: number | null, mark: number | null, profitLossCents: number | null, profitLossPercent: number | null, delta: number | null, theta: number | null, 
+quantity: number, averagePrice: number | null, mark: number | null, profitLossCents: number | null, profitLossPercent: number | null, delta: number | null, theta: number | null,
 /**
  * The leg that opens this holding in a ticket.
  */
-openingLeg: OrderLeg | null, 
+openingLeg: OrderLeg | null,
 /**
  * The leg that closes this holding in a ticket.
  */
@@ -381,21 +393,21 @@ export type PositionsResponse = { positions: Array<Position>, };
 
 export type PriceEffect = "debit" | "credit" | "even";
 
-export type Quote = { symbol: string, bid: number | null, ask: number | null, last: number | null, mark: number | null, 
+export type Quote = { symbol: string, bid: number | null, ask: number | null, last: number | null, mark: number | null,
 /**
  * Spot for display and strike snapping: last, else mark, else midpoint.
  */
-price: number | null, change: number | null, 
+price: number | null, change: number | null,
 /**
  * Percentage points, e.g. 0.13 represents 0.13%.
  */
-changePercent: number | null, 
+changePercent: number | null,
 /**
  * Volatility as a fraction, e.g. 0.113 represents 11.3%.
  */
 impliedVolatility: number | null, delta: number | null, theta: number | null, gamma: number | null, vega: number | null, rho: number | null, volume: number | null, openInterest: number | null, quoteAt: number | null, feed: FeedStatus, };
 
-export type QuotesRequest = { 
+export type QuotesRequest = {
 /**
  * Comma-separated underlying and/or option symbols in a GET query.
  */
@@ -409,11 +421,13 @@ export type RefreshOutcome = "succeeded" | "rejected" | "authorizationRequired" 
 
 export type RenameStrategyGroupRequest = { groupId: string, name: string, };
 
-export type RunJobRequest = { job: JobId, };
+export type RenameJobRequest = { job: JobKey, name: string, };
+
+export type RunJobRequest = { job: JobKey, };
 
 export type SecretText = string;
 
-export type SessionRequest = { 
+export type SessionRequest = {
 /**
  * Single-use login code from the URL fragment.
  */
@@ -421,15 +435,15 @@ code: SecretText, };
 
 export type SessionResponse = { sessionToken: SecretText, };
 
-export type SetTokenRequest = { 
+export type SetTokenRequest = {
 /**
  * The token JSON text as pasted.
  */
-token: SecretText, 
+token: SecretText,
 /**
  * Enables refresh. Give both or neither.
  */
-appKey: SecretText | null, appSecret: SecretText | null, 
+appKey: SecretText | null, appSecret: SecretText | null,
 /**
  * Save the app key and secret on this computer, encrypted.
  */
@@ -439,21 +453,21 @@ export type Settlement = "am" | "pm";
 
 export type SignInRedirectRequest = { redirectUrl: SecretText, };
 
-export type SignInRequest = { 
+export type SignInRequest = {
 /**
  * Give both, or neither to use the ones the host holds or has saved.
  */
-appKey: SecretText | null, appSecret: SecretText | null, 
+appKey: SecretText | null, appSecret: SecretText | null,
 /**
  * Save them once Schwab has accepted them.
  */
-remember: boolean, 
+remember: boolean,
 /**
  * Exactly as registered on the Schwab app: loopback https, no trailing slash.
  */
 callbackUrl: string, };
 
-export type SignInResponse = { 
+export type SignInResponse = {
 /**
  * Schwab's authorization page. It carries the app key.
  */
@@ -461,7 +475,7 @@ authorizeUrl: SecretText, expiresAt: number, };
 
 export type SpotRange = { low: number, high: number, };
 
-export type StrategyGroup = { groupId: string, name: string, symbol: string, strategyType: StrategyType | null, legs: Array<Position>, openedAt: number | null, daysToExpiration: number | null, 
+export type StrategyGroup = { groupId: string, name: string, symbol: string, strategyType: StrategyType | null, legs: Array<Position>, openedAt: number | null, daysToExpiration: number | null,
 /**
  * Positive is a debit, negative is a credit.
  */
@@ -477,55 +491,103 @@ export type StreamState = "idle" | "connecting" | "connected" | "disconnected";
 
 export type StreamStatus = { state: StreamState, lastQuoteAt: number | null, };
 
-export type SubmissionState = "pending" | "dryRun" | "accepted" | "rejected" | "unknown";
+export type SubmissionState = "pending" | "paper" | "accepted" | "rejected" | "unknown";
 
 export type SubmitOrderRequest = { previewId: string, idempotencyKey: string, };
 
-export type SubmitOrderResponse = { order: OrderSummary, };
+export type SubmitOrderResponse = { order: OrderSummary, positionId: string | null, };
 
 export type TimeInForce = "day" | "gtc";
 
-export type TokenStatus = { 
+export type TokenStatus = {
 /**
  * Changes whenever a token is set or removed.
  */
-connectionId: string, 
+connectionId: string,
 /**
  * A pasted token is held in host memory.
  */
-connected: boolean, accessIssuedAt: number | null, accessExpiresAt: number | null, refreshIssuedAt: number | null, refreshExpiresAt: number | null, 
+connected: boolean, accessIssuedAt: number | null, accessExpiresAt: number | null, refreshIssuedAt: number | null, refreshExpiresAt: number | null,
 /**
  * When broker access ends; None when there is no usable token.
  */
-validUntil: number | null, 
+validUntil: number | null,
 /**
  * When to start warning about `valid_until`.
  */
-warnAt: number | null, 
+warnAt: number | null,
 /**
  * The access token can be refreshed automatically.
  */
-refreshAvailable: boolean, appCredentials: AppCredentialsSource, 
+refreshAvailable: boolean, appCredentials: AppCredentialsSource,
 /**
  * App credentials are saved on this computer.
  */
-savedCredentials: boolean, lastRefresh: RefreshAttempt | null, 
+savedCredentials: boolean, lastRefresh: RefreshAttempt | null,
 /**
  * A pending sign-in expires at this time.
  */
-signInExpiresAt: number | null, 
+signInExpiresAt: number | null,
 /**
  * Why the last sign-in did not connect.
  */
-signInError: string | null, 
+signInError: string | null,
 /**
  * The host refreshes the access token before it expires, when it can.
  * The user's setting, whatever token is connected.
  */
-autoRefresh: boolean, 
+autoRefresh: boolean,
 /**
  * How often that refresh runs.
  */
 autoRefreshSeconds: number, };
 
 export type UngroupStrategyRequest = { groupId: string, };
+
+export type AssignOrderRequest = { positionId: string, orderId: string, role: OrderRole | null, };
+
+export type CreateTrackedPositionRequest = { name: string, symbol: string, mode: TradeMode, strategyId: string | null, };
+
+export type ImportOrdersRequest = {
+/**
+ * Inclusive ET calendar dates in YYYY-MM-DD. Omit the end for today.
+ */
+from: string, to: string | null, };
+
+export type ImportOrdersResponse = { orders: Array<OrderSummary>, skipped: number, truncated: boolean, };
+
+export type OrderRole = "opening" | "adjustment" | "closing";
+
+export type PositionContract = { symbol: string,
+/**
+ * Positive for long and negative for short.
+ */
+quantity: number, contract: OptionContract | null, expired: boolean, closingLeg: OrderLeg | null, };
+
+export type PositionOrder = { role: OrderRole, order: OrderSummary, };
+
+export type PositionState = "pending" | "open" | "closed" | "expired" | "unfilled" | "unknown";
+
+export type SavePositionStrategyRequest = { positionId: string, strategyId: string | null, };
+
+export type SaveStrategyRequest = { strategyId: string | null, name: string, };
+
+export type Strategy = { strategyId: string, name: string, };
+
+export type TrackedPosition = { positionId: string, strategyId: string | null, name: string, symbol: string, mode: TradeMode, createdAt: number, state: PositionState,
+/**
+ * Remaining contracts from recorded executions, if known.
+ */
+contracts: Array<PositionContract> | null, orders: Array<PositionOrder>, };
+
+export type TradeIntent = {
+/**
+ * An immutable choice reviewed with the order.
+ */
+mode: TradeMode,
+/**
+ * When omitted, a position assignment infers its role from the leg instructions.
+ */
+role: OrderRole | null, strategyId: string | null, positionId: string | null, };
+
+export type TradeMode = "paper" | "live";

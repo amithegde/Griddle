@@ -5,7 +5,9 @@ import { useSyncExternalStore } from "react";
 /** In the order the navigation lists them. */
 export const PAGES = {
   positions: "Positions",
+  orders: "Orders",
   builder: "Builder",
+  strategies: "Strategies",
   analytics: "Analytics",
   jobs: "Jobs",
   settings: "Settings",
@@ -15,7 +17,7 @@ export type Page = keyof typeof PAGES;
 export const pageHref = (page: Page): string => `#/${page}`;
 
 /** The pages that can be the default one. */
-export const HOME_PAGES = ["positions", "builder", "analytics", "jobs"] as const;
+export const HOME_PAGES = ["positions", "orders", "builder", "strategies", "analytics", "jobs"] as const;
 export type HomePage = (typeof HOME_PAGES)[number];
 
 const KEY = "griddle.home";

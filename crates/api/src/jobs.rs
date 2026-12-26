@@ -14,6 +14,22 @@ pub enum JobId {
     TelemetryCleanup,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(untagged)]
+pub enum JobKey {
+    Kind(JobId),
+    Id(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RenameJobRequest {
+    pub job: JobKey,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +65,11 @@ pub struct JobStep {
 #[serde(rename_all = "camelCase")]
 pub struct JobRun {
     pub id: i64,
+    #[serde(default)]
+    pub run_id: String,
+    /// Retained occurrences grouped with this run, newest first.
+    #[serde(default)]
+    pub run_ids: Vec<String>,
     pub trigger: JobTrigger,
     pub outcome: JobOutcome,
     pub summary: String,
@@ -91,6 +112,8 @@ pub struct JobSetting {
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     pub id: JobId,
+    pub job_id: String,
+    pub name: String,
     /// Runs on its schedule. For `tokenRefresh` this is the `autoRefresh` setting.
     pub enabled: bool,
     pub running: bool,
@@ -109,11 +132,11 @@ pub struct JobsResponse {
     pub jobs: Vec<Job>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct JobHistoryRequest {
-    pub job: JobId,
+    pub job: JobKey,
 }
 
 /// Newest first.
@@ -126,19 +149,19 @@ pub struct JobHistoryResponse {
 
 /// Changes a job's schedule. An absent field keeps its value. A run in progress
 /// is never stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct JobScheduleRequest {
-    pub job: JobId,
+    pub job: JobKey,
     pub enabled: Option<bool>,
     pub interval_seconds: Option<u32>,
 }
 
 /// Runs a job now, whether or not it is paused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct RunJobRequest {
-    pub job: JobId,
+    pub job: JobKey,
 }

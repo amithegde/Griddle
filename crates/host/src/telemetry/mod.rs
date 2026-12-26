@@ -264,10 +264,10 @@ impl LogProcessor for Logs {
 impl Telemetry {
     /// Records into `directory`, storing `level` and what is more severe. A
     /// writer thread opens the database, so this neither waits nor fails.
-    pub fn open(directory: &Path, level: TelemetryLevel, live: bool) -> Self {
+    pub fn open(directory: &Path, level: TelemetryLevel) -> Self {
         let (sender, receiver) = mpsc::sync_channel(QUEUE);
         let stats = Arc::new(Stats::default());
-        if writer::start(directory.to_owned(), live, receiver, stats.clone()).is_err() {
+        if writer::start(directory.to_owned(), receiver, stats.clone()).is_err() {
             say_unavailable();
             return Self::off();
         }

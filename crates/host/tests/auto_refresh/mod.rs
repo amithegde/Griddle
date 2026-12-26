@@ -23,12 +23,6 @@ fn switch(fixture: &Fixture, enabled: bool) -> Request<Body> {
     )
 }
 
-async fn ok(app: &Router, req: Request<Body>) -> Value {
-    let (status, body) = request(app, req).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    body
-}
-
 async fn status(app: &Router, fixture: &Fixture) -> Value {
     ok(app, fixture.request(api::routes::TOKEN, None)).await
 }
@@ -36,28 +30,28 @@ async fn status(app: &Router, fixture: &Fixture) -> Value {
 #[tokio::test]
 async fn the_setting_starts_off_and_outlives_the_token_and_the_host() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     assert_eq!(status(&app, &fixture).await["autoRefresh"], false);
     assert_eq!(ok(&app, switch(&fixture, true)).await["autoRefresh"], true);
     ok(&app, delete(api::routes::TOKEN, &fixture)).await;
     assert_eq!(status(&app, &fixture).await["autoRefresh"], true);
 
     drop(app);
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     assert_eq!(status(&app, &fixture).await["autoRefresh"], true);
     assert_eq!(
         ok(&app, switch(&fixture, false)).await["autoRefresh"],
         false
     );
     drop(app);
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     assert_eq!(status(&app, &fixture).await["autoRefresh"], false);
 }
 
 #[tokio::test]
 async fn the_setting_is_behind_the_same_guard_as_every_route() {
     let fixture = Fixture::new().await;
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
     let body = Some(json!({"enabled": true}));
     let path = api::routes::TOKEN_AUTO_REFRESH;
     let mut foreign = switch(&fixture, true);
@@ -101,8 +95,8 @@ async fn a_version_1_database_gains_the_setting_and_keeps_its_rows() {
     };
     assert_eq!(version(), 1);
 
-    let app = fixture.router(&fixture.open(false, fixture.config.clone()));
-    assert_eq!(version(), 3);
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
+    assert_eq!(version(), 6);
     assert_eq!(status(&app, &fixture).await["autoRefresh"], false);
     assert_eq!(ok(&app, switch(&fixture, true)).await["autoRefresh"], true);
     let kept = db.query_row("SELECT id FROM previews", [], |row| row.get::<_, String>(0));
@@ -110,12 +104,11 @@ async fn a_version_1_database_gains_the_setting_and_keeps_its_rows() {
 
     // A database from a later version is left alone.
     drop(app);
-    db.pragma_update(None, "user_version", 4).unwrap();
+    db.pragma_update(None, "user_version", 7).unwrap();
     let later = Host::open(
         fixture.directory.path(),
         fixture.config.clone(),
         None,
-        false,
         None,
         Telemetry::off(),
     );
@@ -125,7 +118,7 @@ async fn a_version_1_database_gains_the_setting_and_keeps_its_rows() {
 #[tokio::test]
 async fn the_job_refreshes_only_when_turned_on() {
     let fixture = Fixture::new().await;
-    let host = fixture.open(false, fixture.config.clone());
+    let host = fixture.open(fixture.config.clone());
     let app = fixture.router(&host);
     let refreshes = || fixture.mock.refreshes.load(Ordering::SeqCst);
     host.start_jobs();
@@ -153,7 +146,7 @@ async fn the_job_refreshes_only_when_turned_on() {
 #[tokio::test]
 async fn a_slow_refresh_ahead_holds_nobody_up_and_cannot_restore_a_removed_token() {
     let fixture = Fixture::new().await;
-    let host = fixture.open(false, fixture.config.clone());
+    let host = fixture.open(fixture.config.clone());
     let app = fixture.router(&host);
     ok(&app, switch(&fixture, true)).await;
     ok(&app, paste(&fixture, expiring_in(4))).await;
