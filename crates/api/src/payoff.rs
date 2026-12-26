@@ -1,4 +1,6 @@
-use crate::{MoneyCents, OrderLeg, OrderLimit, Price, PriceEffect, UnixMillis};
+use crate::{
+    Expiration, MoneyCents, OptionContract, OrderLeg, OrderLimit, Price, PriceEffect, UnixMillis,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -25,6 +27,81 @@ pub struct AnalyzeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub table: Option<TableSize>,
+}
+
+/// Which of a position's payoffs to value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum PositionView {
+    /// The unexpired contracts still held, at the cash of every filled order.
+    Current,
+    /// The filled opening and adjustment orders. Listed once a closing order
+    /// has filled, as until then it is the same as `current`.
+    Entry,
+    /// The filled closing orders on their own.
+    Closing,
+    /// The draft on its own.
+    Order,
+    /// `current` once the draft fills.
+    Combined,
+}
+
+/// Legs of a new order under consideration for a position.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PositionDraft {
+    pub legs: Vec<OrderLeg>,
+    pub quantity: u32,
+    /// Per reduced strategy unit. The legs' marks price the draft without one.
+    pub limit: Option<OrderLimit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyzePositionRequest {
+    pub position_id: String,
+    /// The host chooses one when this is omitted or unavailable: with a draft
+    /// `combined`, or `order` when nothing would be left, and otherwise
+    /// `current` or `entry`.
+    pub view: Option<PositionView>,
+    pub draft: Option<PositionDraft>,
+    pub iv_multiplier: Option<f64>,
+    /// Valuation this far from now (0) to the front expiry (100).
+    pub date_percent: Option<f64>,
+    /// Chart this many percent either side of spot.
+    pub range_percent: Option<f64>,
+    pub table: Option<TableSize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyzePositionResponse {
+    /// The view that was valued. None when `views` is empty.
+    pub view: Option<PositionView>,
+    /// The views available, in display order.
+    pub views: Vec<PositionView>,
+    /// The net contracts of `view`.
+    pub contracts: Vec<NetContract>,
+    /// Its market and limit fields are present only for the `order` view.
+    pub analysis: Option<AnalyzeResponse>,
+    /// The whole position's result when the draft closes every contract.
+    pub closed_profit_loss_cents: Option<MoneyCents>,
+    /// What the payoff leaves out, or why it is unknown.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct NetContract {
+    /// Padded OSI symbol.
+    pub symbol: String,
+    /// Positive for long and negative for short.
+    pub quantity: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +151,9 @@ pub struct AnalyzeResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub limit_pricing: Option<LimitPricing>,
+    /// Each leg's midpoint, else its mark, in the request's order.
+    #[serde(default)]
+    pub leg_marks: Vec<Option<Price>>,
     /// Request limit minus package mid, signed with debit positive.
     #[serde(default)]
     pub limit_vs_mid: Option<Price>,
@@ -139,6 +219,36 @@ pub struct PayoffTableRow {
     pub profit_loss_cents: Vec<Option<MoneyCents>>,
 }
 
+/// Asks for the legs that close held contracts and open the same strikes at a
+/// later expiration of their series. Nothing is previewed or sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RollPositionRequest {
+    pub position_id: String,
+    /// Only what is still held of this order.
+    pub order_id: Option<String>,
+    /// ET market date in YYYY-MM-DD. The next one listed when omitted.
+    pub date: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RollPositionResponse {
+    pub expiration: Expiration,
+    /// The closing legs, then in the same order the ones that replace them.
+    pub legs: Vec<ContractLeg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ContractLeg {
+    pub contract: OptionContract,
+    pub order: OrderLeg,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -152,6 +262,10 @@ pub struct PackageMarket {
     pub bid: OrderLimit,
     /// Upper side of the quoted package.
     pub ask: OrderLimit,
+    /// A leg's quote is old, as while the market is closed. Such prices can
+    /// guide a limit but cannot price a market order.
+    #[serde(default)]
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

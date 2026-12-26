@@ -5,6 +5,8 @@ export interface Option<T extends string> {
   value: T;
   name: string;
   icon?: IconName;
+  /** What it stands for, when the name is short. */
+  title?: string;
   /** Why it cannot be chosen. */
   disabled?: string;
 }
@@ -36,7 +38,7 @@ export function Segmented<T extends string>({
           type="button"
           aria-pressed={option.value === value}
           disabled={option.disabled !== undefined}
-          title={option.disabled}
+          title={option.disabled ?? option.title}
           onClick={() => onChange(option.value)}
           className={cx(
             "inline-flex h-6 min-w-0 items-center justify-center gap-1.5 truncate rounded-full border border-transparent px-3 text-sm font-medium text-secondary transition-colors hover:enabled:text-ink disabled:text-disabled aria-pressed:border-line-strong aria-pressed:bg-surface aria-pressed:text-ink",

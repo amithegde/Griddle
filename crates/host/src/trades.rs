@@ -7,7 +7,7 @@ use griddle_api as api;
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use crate::{Body, Failure, Host, Result, market, now, orders};
+use crate::{Body, Failure, Host, Result, market, now, orders, valuation};
 
 pub(crate) fn id(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4())
@@ -291,7 +291,7 @@ pub(crate) fn infer_role(ticket: &api::OrderTicket) -> api::OrderRole {
     }
 }
 
-fn signed(instruction: api::Instruction, quantity: u32) -> i64 {
+pub(crate) fn signed(instruction: api::Instruction, quantity: u32) -> i64 {
     let sign = match instruction {
         api::Instruction::BuyToOpen | api::Instruction::BuyToClose => 1,
         api::Instruction::SellToOpen | api::Instruction::SellToClose => -1,
@@ -384,6 +384,30 @@ fn check_close(position: &api::TrackedPosition, ticket: &api::OrderTicket) -> Re
         }
     }
     Ok(())
+}
+
+/// Warns when the ticket opens a contract its position holds on the other side,
+/// or may hold. That is allowed, and leaves both sides open at the broker.
+pub(crate) fn holding_warning(
+    host: &Host,
+    position_id: &str,
+    ticket: &api::OrderTicket,
+) -> Result<Option<&'static str>> {
+    let Some(contracts) = host.0.db.read(|db| position(db, position_id))?.contracts else {
+        return Ok(Some(
+            "Some fills of this position are unresolved, so this order was not checked against what it holds",
+        ));
+    };
+    let opposed = ticket.legs.iter().any(|leg| {
+        !close_leg(leg.instruction)
+            && contracts.iter().any(|held| {
+                held.symbol == leg.symbol
+                    && held.quantity.signum() != signed(leg.instruction, 1).signum()
+            })
+    });
+    Ok(opposed.then_some(
+        "This order opens a contract the position holds on the other side. Use a closing leg to reduce the position.",
+    ))
 }
 
 /// Checks the optional assignment and returns the applicable strategy ID.
@@ -591,18 +615,19 @@ pub(crate) async fn assign_order(
 
 pub(crate) async fn positions(State(host): State<Host>) -> Result<Json<Vec<api::TrackedPosition>>> {
     orders::refresh_positions(&host).await;
-    host.0.db.read(|db| {
+    let mut positions = host.0.db.read(|db| {
         let mut query =
             db.prepare("SELECT id FROM tracked_positions ORDER BY created_at DESC,id")?;
-        let positions = query
+        query
             .query_map([], |row| row.get::<_, String>(0))?
             .map(|id| position(db, &id?))
-            .collect::<Result<_>>()?;
-        Ok(Json(positions))
-    })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    valuation::mark_all(&host, &mut positions).await;
+    Ok(Json(positions))
 }
 
-fn position(db: &Connection, id: &str) -> Result<api::TrackedPosition> {
+pub(crate) fn position(db: &Connection, id: &str) -> Result<api::TrackedPosition> {
     let mut result = db
         .query_row(
             "SELECT strategy_id,name,symbol,mode,created_at FROM tracked_positions WHERE id=?1",
@@ -623,6 +648,7 @@ fn position(db: &Connection, id: &str) -> Result<api::TrackedPosition> {
                     state: api::PositionState::Pending,
                     contracts: None,
                     orders: Vec::new(),
+                    summary: api::PositionSummary::default(),
                 })
             },
         )
@@ -630,6 +656,7 @@ fn position(db: &Connection, id: &str) -> Result<api::TrackedPosition> {
         .ok_or_else(|| Failure::missing("Position not found"))?;
     result.orders = position_orders(db, id)?;
     (result.state, result.contracts) = inventory(&result.orders, Utc::now());
+    valuation::summarize(&mut result, now());
     Ok(result)
 }
 
@@ -644,10 +671,10 @@ fn position_orders(db: &Connection, id: &str) -> Result<Vec<api::PositionOrder>>
         })?
         .map(|row| {
             let (order_id, role) = row?;
-            Ok(api::PositionOrder {
-                role: read_role(&role)?,
-                order: orders::read_summary(db, &order_id)?,
-            })
+            Ok(valuation::position_order(
+                read_role(&role)?,
+                orders::read_summary(db, &order_id)?,
+            ))
         })
         .collect()
 }
@@ -687,7 +714,7 @@ pub(crate) fn held_contracts(
 
 /// Builds inventory from whole-package fills. When the broker supplies
 /// executions, their leg totals must confirm every counted package.
-fn inventory(
+pub(crate) fn inventory(
     entries: &[api::PositionOrder],
     clock: DateTime<Utc>,
 ) -> (api::PositionState, Option<Vec<api::PositionContract>>) {

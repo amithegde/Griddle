@@ -258,7 +258,16 @@ pub struct OrderSummary {
     pub filled_quantity: Option<u32>,
     pub remaining_quantity: Option<u32>,
     pub midpoint: Option<Price>,
+    /// Net per strategy unit, without a sign.
     pub average_fill_price: Option<Price>,
+    /// Whether a Paper market fill paid or received `average_fill_price`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub fill_effect: Option<PriceEffect>,
+    /// Each ticket leg's mark when the order was reviewed. Empty for an
+    /// imported order and one saved before this field.
+    #[serde(default)]
+    pub leg_marks: Vec<Option<Price>>,
     pub fills: Vec<OrderFill>,
     /// The order's status still allows a cancel request.
     #[serde(default)]

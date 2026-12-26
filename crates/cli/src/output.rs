@@ -35,6 +35,7 @@ pub enum Table {
     Quotes,
     Orders,
     Positions,
+    TrackedPositions,
     Groups,
     Logs,
     Traces,
@@ -95,6 +96,25 @@ impl Table {
                     "/profitLossCents",
                 ],
             ),
+            // The response is the list itself.
+            Self::TrackedPositions => (
+                "",
+                &[
+                    "/positionId",
+                    "/name",
+                    "/symbol",
+                    "/mode",
+                    "/state",
+                    "/summary/strategyType",
+                    "/summary/units",
+                    "/summary/entryDebitCents",
+                    "/summary/exitCreditCents",
+                    "/summary/valueCents",
+                    "/summary/profitLossCents",
+                    "/summary/daysToExpiration",
+                    "/summary/openedAt",
+                ],
+            ),
             Self::Groups => (
                 "groups",
                 &[
@@ -148,7 +168,7 @@ impl Table {
             Self::Logs | Self::Traces => "%Y-%m-%d %H:%M:%S%.3f ET",
             _ => "%Y-%m-%d %H:%M ET",
         };
-        let entries = value[list]
+        let entries = if list.is_empty() { value } else { &value[list] }
             .as_array()
             .ok_or_else(|| Failure::protocol("host response is missing the requested list"))?;
         let mut output = columns

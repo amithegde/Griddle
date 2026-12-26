@@ -2,14 +2,17 @@
 import type { Api } from "./api";
 import {
   routes,
+  type AnalyzePositionResponse,
   type AnalyzeResponse,
   type HealthResponse,
   type OptionContract,
   type OrderPreviewRequest,
   type OrderPreviewResponse,
   type OrderSummary,
+  type PositionOrder,
   type Quote,
   type TokenStatus,
+  type TrackedPosition,
 } from "./api.gen";
 import { Desk } from "./desk";
 
@@ -158,7 +161,8 @@ export const analysis: AnalyzeResponse = {
   strategyType: "single",
   estimated: false,
   averageIvBps: null,
-  market: { natural: mid, mid, passive: mid, bid: mid, ask: mid },
+  market: { natural: mid, mid, passive: mid, bid: mid, ask: mid, stale: false },
+  legMarks: [105_000],
   limitVsMid: null,
   chanceOfProfit: null,
   greeks: null,
@@ -195,10 +199,60 @@ export const order = (over: Partial<OrderSummary> = {}): OrderSummary => ({
   remainingQuantity: null,
   midpoint: null,
   averageFillPrice: null,
+  legMarks: [],
   fills: [],
   cancelable: false,
   ...over,
 });
+
+/** A position that has filled nothing. */
+export const position = (over: Partial<TrackedPosition> = {}): TrackedPosition => ({
+  positionId: "pos_fixture",
+  strategyId: "strat_fixture",
+  name: "Fixture position",
+  symbol: "SPX",
+  mode: "paper",
+  createdAt: NOW,
+  state: "pending",
+  contracts: [],
+  orders: [],
+  summary: {
+    strategyType: null, units: null, entryDebitCents: null, exitCreditCents: null, valueCents: null,
+    profitLossCents: null, profitLossPercent: null, maxProfit: null, maxLoss: null, delta: null,
+    theta: null, openedAt: null, closedAt: null, daysInTrade: null, daysToExpiration: null,
+    markedAt: null, markFeed: null,
+  },
+  ...over,
+});
+
+/** A position that bought one 6000 call and still holds it. */
+export function heldPosition(over: Partial<TrackedPosition> = {}): TrackedPosition {
+  const bought = contract(6000, "call");
+  const closingLeg = { symbol: bought.symbol, quantity: 1, instruction: "sellToClose" as const };
+  const opening: PositionOrder = {
+    role: "opening",
+    order: order({
+      orderId: "order-open", status: "filled", positionId: "pos_fixture", orderRole: "opening",
+      filledQuantity: 1, averageFillPrice: 105_000,
+    }),
+    filledUnits: 1,
+    netDebitCents: 105_000,
+    filledAt: NOW,
+    legPrices: [{ price: 105_000, estimated: false }],
+    closingLegs: [closingLeg],
+  };
+  return position({
+    state: "open",
+    contracts: [{ symbol: bought.symbol, quantity: 1, contract: bought, expired: false, closingLeg }],
+    orders: [opening],
+    summary: {
+      ...position().summary, strategyType: "single", units: 1, entryDebitCents: 105_000,
+      valueCents: 120_000, profitLossCents: 15_000, profitLossPercent: 14.3, openedAt: NOW,
+      maxLoss: { kind: "finite", cents: 105_000 }, daysInTrade: 0, daysToExpiration: 7,
+    },
+    ...over,
+  });
+}
 
 /** Lets every queued reply and the requests that follow it finish. */
 export const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -232,6 +286,9 @@ export function workspace(storage = new MemoryStorage()) {
   api.on("GET", routes.STRATEGIES, () => [{ strategyId: "strat_fixture", name: "Fixture strategy" }]);
   api.on("GET", routes.TRACKED_POSITIONS, () => []);
   api.on("POST", routes.ANALYZE, () => analysis);
+  api.on("POST", routes.ANALYZE_POSITION, (): AnalyzePositionResponse => ({
+    view: "current", views: ["current"], contracts: [], analysis, closedProfitLossCents: null, warnings: [],
+  }));
   api.on<OrderPreviewRequest>("POST", routes.ORDER_PREVIEW, ({ ticket, trade }) => {
     const preview: OrderPreviewResponse = {
       previewId: "preview-1",

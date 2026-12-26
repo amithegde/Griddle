@@ -102,6 +102,7 @@ fn payoff_distinguishes_finite_unbounded_and_unknown_values() {
     let response = round_trip::<AnalyzeResponse>(json!({
         "averageIvBps": 1130,
         "market": null,
+        "legMarks": [10000, null],
         "limitVsMid": -5000,
         "chanceOfProfit": 0.625,
         "greeks": {"delta": -1.5, "gamma": 0.25, "theta": 90.5, "vega": 12.0, "rho": 0.5},
@@ -157,7 +158,7 @@ fn order_wire_contract_preserves_reconciliation_and_partial_fills() {
         "strategyType": "single", "ticket": ticket, "submissionState": "accepted",
         "status": "canceled", "rawStatus": "CANCELED", "statusMessage": null,
         "filledQuantity": 1, "remainingQuantity": 0, "midpoint": null,
-        "averageFillPrice": 10000,
+        "averageFillPrice": 10000, "fillEffect": "credit", "legMarks": [9900],
         "fills": [{"fillId": "fill-1", "symbol": "SPXW  270115P06900000",
                    "instruction": "sellToClose", "quantity": 1, "price": 10000, "filledAt": 1250}],
         "cancelable": false

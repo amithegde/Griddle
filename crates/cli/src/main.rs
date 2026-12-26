@@ -385,8 +385,86 @@ async fn execute(
             (value, None)
         }
         Command::TrackedPositions { command } => {
-            let value = match command.unwrap_or(TrackedPositionCommand::List) {
+            let command = command.unwrap_or(TrackedPositionCommand::List);
+            let table =
+                matches!(command, TrackedPositionCommand::List).then_some(Table::TrackedPositions);
+            let value = match command {
                 TrackedPositionCommand::List => host.get(TRACKED_POSITIONS, &EMPTY).await?,
+                TrackedPositionCommand::Show { position_id } => {
+                    serde_json::to_value(tracked_position(host, &position_id).await?)
+                        .map_err(|_| Failure::protocol("could not encode the position"))?
+                }
+                TrackedPositionCommand::Analyze {
+                    position_id,
+                    view,
+                    legs,
+                    quantity,
+                    limit,
+                    date_percent,
+                    range_percent,
+                    iv_multiplier,
+                } => {
+                    let limit = limit.read();
+                    if legs.is_empty() && limit.is_some() {
+                        return Err(Failure::input("a limit requires at least one --leg"));
+                    }
+                    if [date_percent, range_percent, iv_multiplier]
+                        .into_iter()
+                        .flatten()
+                        .any(|value| !value.is_finite())
+                    {
+                        return Err(Failure::input("percents and multipliers must be finite"));
+                    }
+                    let request = AnalyzePositionRequest {
+                        position_id,
+                        view: view.map(Into::into),
+                        draft: (!legs.is_empty()).then(|| PositionDraft {
+                            legs,
+                            quantity: quantity.unwrap_or(1),
+                            limit,
+                        }),
+                        iv_multiplier,
+                        date_percent,
+                        range_percent,
+                        table: None,
+                    };
+                    host.post(ANALYZE_POSITION, &request).await?
+                }
+                TrackedPositionCommand::PreviewClose {
+                    position_id,
+                    order_id,
+                    limit,
+                    market,
+                    time_in_force,
+                } => {
+                    let pricing = Pricing::read(limit, market, &time_in_force)?;
+                    let position = tracked_position(host, &position_id).await?;
+                    let legs = closing_legs(&position, order_id.as_deref())?;
+                    let request = pricing.request(position, OrderRole::Closing, legs);
+                    host.post(ORDER_PREVIEW, &request).await?
+                }
+                TrackedPositionCommand::PreviewRoll {
+                    position_id,
+                    order_id,
+                    date,
+                    limit,
+                    market,
+                    time_in_force,
+                } => {
+                    let pricing = Pricing::read(limit, market, &time_in_force)?;
+                    let position = tracked_position(host, &position_id).await?;
+                    let request = RollPositionRequest {
+                        position_id,
+                        order_id,
+                        date,
+                    };
+                    let roll: RollPositionResponse =
+                        serde_json::from_value(host.post(ROLL_POSITION, &request).await?)
+                            .map_err(|_| Failure::protocol("host returned an invalid roll"))?;
+                    let legs = roll.legs.into_iter().map(|leg| leg.order).collect();
+                    let request = pricing.request(position, OrderRole::Adjustment, legs);
+                    host.post(ORDER_PREVIEW, &request).await?
+                }
                 TrackedPositionCommand::Prices {
                     position_id,
                     before,
@@ -448,7 +526,7 @@ async fn execute(
                     .await?
                 }
             };
-            (value, None)
+            (value, table)
         }
         Command::StrategyGroups { command } => match command.unwrap_or(GroupCommand::List) {
             GroupCommand::List => (
@@ -479,6 +557,99 @@ async fn execute(
         },
     };
     Ok(Report { value, table })
+}
+
+/// How an order built from a position's own legs is priced.
+struct Pricing {
+    limit: Option<OrderLimit>,
+    market: bool,
+    time_in_force: TimeInForce,
+}
+
+impl Pricing {
+    fn read(limit: args::LimitInput, market: bool, time_in_force: &str) -> Result<Self, Failure> {
+        let limit = limit.read();
+        if limit.is_some() == market {
+            return Err(Failure::input(
+                "this order requires --limit-effect and --limit-price, or --market",
+            ));
+        }
+        Ok(Self {
+            limit,
+            market,
+            time_in_force: if time_in_force == "gtc" {
+                TimeInForce::Gtc
+            } else {
+                TimeInForce::Day
+            },
+        })
+    }
+
+    fn request(
+        self,
+        position: TrackedPosition,
+        role: OrderRole,
+        legs: Vec<OrderLeg>,
+    ) -> OrderPreviewRequest {
+        OrderPreviewRequest {
+            ticket: OrderTicket {
+                symbol: position.symbol,
+                legs,
+                // The host divides the contracts into strategy units.
+                quantity: 1,
+                limit: self.limit,
+                execution: self.market.then_some(OrderExecution::Market),
+                time_in_force: self.time_in_force,
+            },
+            trade: TradeIntent {
+                mode: position.mode,
+                role: Some(role),
+                strategy_id: None,
+                position_id: Some(position.position_id),
+            },
+        }
+    }
+}
+
+async fn tracked_position(host: &Host, id: &str) -> Result<TrackedPosition, Failure> {
+    const EMPTY: [(&str, &str); 0] = [];
+    let positions: Vec<TrackedPosition> =
+        serde_json::from_value(host.get(TRACKED_POSITIONS, &EMPTY).await?)
+            .map_err(|_| Failure::protocol("host returned invalid positions"))?;
+    positions
+        .into_iter()
+        .find(|position| position.position_id == id)
+        .ok_or_else(|| Failure::input("no position has that ID"))
+}
+
+/// The host's closing legs for a whole position, or for one of its orders.
+fn closing_legs(
+    position: &TrackedPosition,
+    order_id: Option<&str>,
+) -> Result<Vec<OrderLeg>, Failure> {
+    let contracts = position.contracts.as_ref().ok_or_else(|| {
+        Failure::input("the position's fills are incomplete, so what it holds is unknown")
+    })?;
+    let legs: Vec<_> = match order_id {
+        Some(id) => position
+            .orders
+            .iter()
+            .find(|entry| entry.order.order_id == id)
+            .ok_or_else(|| Failure::input("the position has no order with that ID"))?
+            .closing_legs
+            .clone(),
+        None => contracts
+            .iter()
+            .filter_map(|contract| contract.closing_leg.clone())
+            .collect(),
+    };
+    match legs.len() {
+        0 => Err(Failure::input("nothing is held to close")),
+        1..=4 => Ok(legs),
+        _ => Err(Failure::input(
+            "an order holds at most four legs; close one order at a time with --order-id",
+        )),
+    }
 }
 
 async fn telemetry(

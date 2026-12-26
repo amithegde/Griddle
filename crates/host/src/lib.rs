@@ -9,6 +9,7 @@ mod jobs;
 mod market;
 mod orders;
 mod positions;
+mod roll;
 mod session;
 mod sign_in;
 mod storage;
@@ -16,6 +17,7 @@ mod strip;
 mod table;
 mod telemetry;
 mod trades;
+mod valuation;
 
 use std::{
     io,
@@ -272,6 +274,8 @@ impl Host {
                 routes::TRACKED_POSITIONS,
                 get(trades::positions).post(trades::create_position),
             )
+            .route(routes::ANALYZE_POSITION, post(valuation::analyze))
+            .route(routes::ROLL_POSITION, post(roll::roll))
             .route(routes::POSITION_PRICE_HISTORY, get(capture::history))
             .route(routes::ASSIGN_ORDER, post(trades::assign_order))
             .route(

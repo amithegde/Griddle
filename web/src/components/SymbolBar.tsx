@@ -2,9 +2,10 @@ import type { RefObject } from "react";
 
 import type { FeedStatus } from "../api.gen";
 import type { Desk } from "../desk";
-import { groupedPrice, known, signed, time } from "../format";
+import { groupedPrice, known, signed, symbolName, time, title } from "../format";
+import { pageHref, positionHref } from "../pages";
 import { Badge } from "../ui/Badge";
-import { Button } from "../ui/Button";
+import { Button, ButtonLink } from "../ui/Button";
 import { Input } from "../ui/Field";
 import { Segmented } from "../ui/Segmented";
 import { cx, toneText, type Tone } from "../ui/tone";
@@ -36,12 +37,34 @@ export function SymbolBar({
 }) {
   const [feed, feedTone] = feeds[desk.feed];
   const quote = desk.underlying;
+  const position = desk.position;
   const change = quote?.change ?? null;
   const tone = !change ? "secondary" : change > 0 ? "pos" : "neg";
   return (
     // Its parts wrap with the rest of the header, not as one block.
     <div role="group" aria-label="Underlying" className="contents">
-      <form
+      {position && (
+        <span className="flex min-w-0 items-center gap-2">
+          <a
+            href={positionHref(position.positionId)}
+            title="Show this position on the Positions page"
+            className="truncate text-lg font-semibold text-accent hover:underline"
+          >
+            {position.name}
+          </a>
+          <Badge tone={position.mode === "live" ? "warn" : "info"}>{title(position.mode)}</Badge>
+          <ButtonLink
+            variant="soft"
+            size="xs"
+            href={pageHref("builder")}
+            title="Leave this position for an order without one. Its new order is kept."
+          >
+            New trade
+          </ButtonLink>
+          <strong className="text-lg font-semibold">{symbolName(desk.symbol)}</strong>
+        </span>
+      )}
+      {!position && <form
         className="flex items-center gap-1.5"
         onSubmit={(event) => {
           event.preventDefault();
@@ -60,7 +83,7 @@ export function SymbolBar({
           onChange={(event) => desk.setSymbolInput(event.target.value)}
         />
         <Button disabled={desk.builderLocked}>Load</Button>
-      </form>
+      </form>}
       <span className="text-2xl font-semibold">{known(desk.spot, groupedPrice)}</span>
       <span className={cx("font-medium", toneText[tone])}>
         {known(change, (value) => signed(value / 10_000, 2))}{" "}

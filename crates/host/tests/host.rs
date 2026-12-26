@@ -54,6 +54,7 @@ mod security;
 #[cfg(windows)]
 mod sign_in;
 mod telemetry;
+mod valuation;
 
 #[derive(Default)]
 enum QuoteMode {
@@ -421,13 +422,18 @@ async fn expirations(State(mock): State<Arc<Mock>>) -> Response {
         .pred_opt()
         .unwrap()
         .to_string();
-    Json(json!({"expirationList":[
+    let mut list = json!([
         {"expirationDate":yesterday,"daysToExpiration":0,"expirationType":"W","standard":true,"optionRoots":"SPXW","settlementType":"P"},
         {"expirationDate":"2030-01-17","daysToExpiration":29,"expirationType":"W","standard":true},
         {"expirationDate":"2030-01-18","daysToExpiration":30,"expirationType":"S","standard":true,"optionRoots":"SPX","settlementType":"A"},
         {"expirationDate":"2030-01-18","daysToExpiration":30,"expirationType":"S","standard":true,"optionRoots":["SPX","SPXW"],"settlementType":"P"}
-    ]}))
-    .into_response()
+    ]);
+    if mock.chain_priced.load(Ordering::SeqCst) {
+        list.as_array_mut().unwrap().push(json!(
+            {"expirationDate":"2030-01-25","daysToExpiration":37,"expirationType":"W","standard":true,"optionRoots":"SPXW","settlementType":"P"}
+        ));
+    }
+    Json(json!({"expirationList":list})).into_response()
 }
 
 const CARRY: pricing::Rates = pricing::Rates {
@@ -2258,7 +2264,13 @@ async fn pre_send_failures_persist_the_reason_for_rejection() {
 #[tokio::test]
 async fn preview_warns_when_a_quote_cannot_supply_the_market_check() {
     let fixture = Fixture::new().await;
-    for mode in [QuoteMode::Missing, QuoteMode::Stale, QuoteMode::Unavailable] {
+    let unknown = "Could not check against market with the available quotes";
+    let old = "The limit was checked against old quotes, so the market may have moved";
+    for (mode, expected) in [
+        (QuoteMode::Missing, unknown),
+        (QuoteMode::Stale, old),
+        (QuoteMode::Unavailable, unknown),
+    ] {
         *fixture.mock.quote_mode.lock().unwrap() = mode;
         let app = fixture.router(&fixture.host().await);
         let (status, preview) = request(
@@ -2270,11 +2282,59 @@ async fn preview_warns_when_a_quote_cannot_supply_the_market_check() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{preview}");
-        assert_eq!(
-            preview["warnings"],
-            json!(["Could not check against market with the available quotes"])
-        );
+        assert_eq!(preview["warnings"][0], expected, "{preview}");
     }
+}
+
+#[tokio::test]
+async fn old_quotes_price_a_package_for_a_limit_but_not_for_a_market_order() {
+    let fixture = Fixture::new().await;
+    *fixture.mock.quote_mode.lock().unwrap() = QuoteMode::Stale;
+    let app = fixture.router(&fixture.host().await);
+    let strategy = ok(
+        &app,
+        fixture.request(
+            api::routes::STRATEGIES,
+            Some(json!({"strategyId":null,"name":"Old quotes"})),
+        ),
+    )
+    .await;
+    let trade = json!({"mode":"paper","strategyId":strategy["strategyId"]});
+    let limit = ticket();
+    let analysis = ok(
+        &app,
+        fixture.request(
+            api::routes::ANALYZE,
+            Some(json!({
+                "symbol":limit["symbol"],"legs":limit["legs"],"quantity":1,"limit":null,
+                "valuationAt":null,"ivMultiplier":null,"range":null
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(analysis["market"]["stale"], true, "{analysis}");
+    assert_eq!(analysis["market"]["mid"]["price"], 200_000);
+    assert!(analysis["naturalDebitCents"].is_null(), "{analysis}");
+    let mut market = limit;
+    market["execution"] = json!("market");
+    market["limit"] = Value::Null;
+    market["timeInForce"] = json!("day");
+    let (status, refused) = request(
+        &app,
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({"ticket":market,"trade":trade})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("live bid and ask"),
+        "{refused}"
+    );
 }
 
 #[tokio::test]
@@ -2422,7 +2482,8 @@ async fn reduced_single_and_package_units_agree_across_preview_analysis_and_fill
         json!({
             "natural":{"effect":"even","price":0}, "mid":{"effect":"credit","price":20_000},
             "passive":{"effect":"credit","price":40_000},
-            "bid":{"effect":"even","price":0}, "ask":{"effect":"credit","price":40_000}
+            "bid":{"effect":"even","price":0}, "ask":{"effect":"credit","price":40_000},
+            "stale":false
         })
     );
     // A 10.00 debit limit against a 2.00 credit midpoint.

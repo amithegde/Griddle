@@ -53,6 +53,17 @@ type Drag = { pointer: number; x: number; moved: boolean; dismissing: boolean } 
 
 type Open = { anchor: Anchor } & ({ kind: "add"; strike: number } | { kind: "leg"; id: number });
 
+/** A contract the position already holds, shown behind the new order's legs. */
+interface Ghost {
+  symbol: string;
+  at: number;
+  long: boolean;
+  text: string;
+  width: number;
+  color: number;
+  right: "call" | "put";
+}
+
 interface Chip {
   leg: Leg;
   index: number;
@@ -258,7 +269,21 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
       doubt,
     };
   });
-  const inView = (chip: Chip) => chip.at >= 0 && chip.at <= width;
+  const inView = (chip: { at: number }) => chip.at >= 0 && chip.at <= width;
+  const ghosts: Ghost[] = desk.holdings.flatMap((holding) => {
+    if (!holding.contract || holding.expired) return [];
+    const count = Math.abs(holding.quantity) === 1 ? "" : `${Math.abs(holding.quantity)}x `;
+    const text = `${count}${contractName(holding.contract)}`;
+    return [{
+      symbol: holding.symbol,
+      at: x(holding.contract.strike),
+      long: holding.quantity > 0,
+      text,
+      width: Math.round(text.length * 6.6 + 16),
+      color: desk.expiryIndex(holding.contract.expiration.key) ?? 0,
+      right: holding.contract.right,
+    }];
+  }).filter(inView);
   // Chips out of view are pinned at the edge they left by. One dragged there goes
   // after the others, which keep their places.
   const out = chips
@@ -286,6 +311,30 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
     side.forEach((chip, at) => {
       const shift = chip.leg.id === held?.id ? -chip.width / 2 : held?.shifts.get(chip.leg.id);
       lefts.set(chip.leg.id, shift === undefined ? placed[at]! : chip.at + shift);
+    });
+  }
+  // What is held makes way for the new order's legs, and stays behind them where no gap is left.
+  const ghostLefts = new Map<string, number>();
+  for (const long of [true, false]) {
+    const side = ghosts.filter((ghost) => ghost.long === long);
+    const placed = spread(
+      side.map((ghost) => ({ center: ghost.at, width: ghost.width })), GAP, GAP, width - GAP,
+    );
+    const taken = [
+      ...chips.flatMap((chip): [number, number][] => {
+        const left = lefts.get(chip.leg.id);
+        return chip.buy === long && left !== undefined && chip.leg.id !== held?.id
+          ? [[left, left + chip.width + DATE]] : [];
+      }),
+      ...pins.flatMap(({ chip, left }): [number, number][] =>
+        chip.buy === long ? [[left, left + PIN]] : [],
+      ),
+    ];
+    side.forEach((ghost, at) => {
+      const wanted = placed[at]!;
+      const left = placeBeside(wanted + ghost.width / 2, ghost.width, taken, GAP, [GAP, width - GAP]) ?? wanted;
+      ghostLefts.set(ghost.symbol, left);
+      taken.push([left, left + ghost.width]);
     });
   }
 
@@ -322,6 +371,10 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
       ...pins.flatMap(({ chip, left }): [number, number][] =>
         chip.buy === buy ? [[left, left + PIN]] : [],
       ),
+      ...ghosts.flatMap((ghost): [number, number][] => {
+        const left = ghostLefts.get(ghost.symbol)!;
+        return ghost.long === buy ? [[left, left + ghost.width]] : [];
+      }),
     ];
     const left = placeBeside(spotAt, spotWidth, taken, GAP, [buy ? TITLE : GAP, width - GAP]);
     return left === null ? [] : [{ buy, left }];
@@ -449,6 +502,26 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
             </span>
           </span>
         )}
+        {ghosts.map((ghost) => (
+          <span
+            key={ghost.symbol}
+            data-held={ghost.symbol}
+            data-side={ghost.long ? "above" : "below"}
+            title="Held by this position"
+            className={cx(
+              "pointer-events-none absolute flex h-5 items-center justify-center rounded-full border border-dashed border-current bg-surface text-xs font-semibold whitespace-nowrap",
+              ghost.right === "call" ? "text-call" : "text-put",
+              ghost.long ? "top-2.5" : "top-[66px]",
+            )}
+            style={{ left: ghostLefts.get(ghost.symbol)!, width: ghost.width }}
+          >
+            <span className="sr-only">Holds {ghost.long ? "long" : "short"} </span>
+            {ghost.text}
+            <span
+              className={cx("absolute inset-x-2 h-0.5 rounded-full bg-expiry", expiryColor(ghost.color), ghost.long ? "-top-1" : "-bottom-1")}
+            />
+          </span>
+        ))}
         {chips.filter(inView).map((chip) => {
           const { date, className, label } = describe(chip);
           const { doubt } = chip;

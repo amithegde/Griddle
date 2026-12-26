@@ -2,41 +2,37 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 
 import { accessDown, tokenSummary } from "../connection";
 import type { Desk } from "../desk";
-import { openSettings, PAGES, replaceBuilderPosition, useBuilderPosition, usePage } from "../pages";
+import { openSettings, PAGES, useBuilderPosition, usePage } from "../pages";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { Page } from "../ui/Page";
 import { Toast } from "../ui/Toast";
-import { Builder } from "./Builder";
 import { Analytics } from "./Analytics";
-import { PositionBuilder } from "./PositionBuilder";
+import { BuilderPage } from "./BuilderPage";
 import { Dialog } from "./Dialog";
 import { Jobs } from "./Jobs";
+import { Orders } from "./Orders";
+import { Positions } from "./Positions";
 import { Settings } from "./Settings";
 import { Sidebar } from "./Sidebar";
 import { StrategyModal } from "./StrategyModal";
 import { SymbolBar } from "./SymbolBar";
-import { TradeLedger } from "./TradePages";
 
 export function App({ desk }: { desk: Desk }) {
   useSyncExternalStore(desk.subscribe, desk.getVersion);
   const page = usePage();
   const positionId = useBuilderPosition();
   const building = page === "builder";
-  const positionTicketId = desk.positionTicketId;
+  // Until the desk is on what the address names, its controls would act on another draft.
+  const attached = building && (desk.trade.positionId === positionId || desk.draftHeld);
   const [strategies, setStrategies] = useState(false);
   const symbol = useRef<HTMLInputElement>(null);
   // Each symbol's strike scroll, kept while the chain view hides the line.
   const [places] = useState(() => new Map<string, number>());
   const openAccount = useCallback(() => openSettings("schwab"), []);
   const closeStrategies = useCallback(() => setStrategies(false), []);
-  // The strategy dialog belongs to the builder and does not wait for its return.
-  if (strategies && !building) setStrategies(false);
-
-  // Navigation preserves the visible draft, including a position it was opened from.
-  useEffect(() => {
-    if (building && !positionId && positionTicketId) replaceBuilderPosition(positionTicketId);
-  }, [building, positionId, positionTicketId]);
+  // The strategy dialog belongs to the draft in view and does not wait for its return.
+  if (strategies && (!attached || desk.trade.positionId !== positionId)) setStrategies(false);
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
@@ -49,7 +45,7 @@ export function App({ desk }: { desk: Desk }) {
         } else if (desk.selectedLeg !== null) desk.selectLeg(null);
         return;
       }
-      if (!building || strategies || desk.confirmation) return;
+      if (!attached || strategies || desk.confirmation) return;
       if (event.altKey || event.ctrlKey || event.metaKey || isTyping(event.target)) return;
       if (event.key === "/") {
         symbol.current?.focus();
@@ -66,7 +62,7 @@ export function App({ desk }: { desk: Desk }) {
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  }, [desk, strategies, building]);
+  }, [desk, strategies, building, attached]);
 
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
@@ -87,7 +83,7 @@ export function App({ desk }: { desk: Desk }) {
           key={page}
           title={PAGES[page]}
           toolbar={
-            building && (
+            attached && (
               <SymbolBar
                 desk={desk}
                 symbolInput={symbol}
@@ -111,15 +107,15 @@ export function App({ desk }: { desk: Desk }) {
           }
         >
           {building ? (
-            positionId
-              ? <PositionBuilder key={positionId} desk={desk} positionId={positionId} places={places} />
-              : <Builder desk={desk} places={places} />
+            <BuilderPage key={positionId} desk={desk} positionId={positionId} places={places} />
           ) : page === "jobs" ? (
             <Jobs desk={desk} />
           ) : page === "settings" ? (
             <Settings desk={desk} />
-          ) : page === "positions" || page === "orders" ? (
-            <TradeLedger desk={desk} page={page} />
+          ) : page === "positions" ? (
+            <Positions desk={desk} />
+          ) : page === "orders" ? (
+            <Orders desk={desk} />
           ) : (
             <Analytics desk={desk} />
           )}

@@ -58,9 +58,9 @@ export function AccountPicker({ desk, connected }: { desk: Desk; connected: bool
       setSaving(false);
     }
   };
-  return <Card label="Schwab accounts" className="max-w-6xl">
-    <CardHeader title="Schwab accounts" />
-    <div className="flex flex-col gap-2 px-3 pb-3">
+  return <Card label="Schwab accounts">
+    <CardHeader title="Schwab accounts" note={connected ? accounts?.accounts.length : undefined} />
+    <div className="flex flex-col gap-2 border-t border-line p-3">
       {!connected ? <p className="text-muted">Connect to Schwab to choose a default account.</p>
         : loadError ? <>
           <Callout role="alert" tone="warn">{loadError}</Callout>

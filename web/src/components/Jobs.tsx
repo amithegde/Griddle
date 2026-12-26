@@ -7,6 +7,7 @@ import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { Card, CardHeader, Empty } from "../ui/Card";
+import { Copy } from "../ui/Copy";
 import { Field, Input } from "../ui/Field";
 import { Facts } from "../ui/Figures";
 import { cx, toneText, type Tone } from "../ui/tone";
@@ -41,8 +42,8 @@ const units: Record<JobId, [seconds: number, short: string, name: string]> = {
 const needs: Record<JobNeed, string> = {
   connection: "Waiting for a Schwab connection.",
   appCredentials:
-    "Waiting for the app key and secret: Schwab renews a token only with them. Add them under Schwab in the sidebar.",
-  signIn: "Waiting for a new sign-in: this token cannot be renewed. Connect under Schwab in the sidebar.",
+    "Waiting for the app key and secret: Schwab renews a token only with them. Add them under Schwab in Settings.",
+  signIn: "Waiting for a new sign-in: this token cannot be renewed. Connect under Schwab in Settings.",
   marketClosed: "Waiting for regular option market hours.",
   marketHours: "Waiting for Schwab to report option market hours.",
 };
@@ -123,9 +124,9 @@ function JobCard({ desk, job }: { desk: Desk; job: Job }) {
                 : "Active"}
         </Badge>
       </CardHeader>
-      <div className="flex flex-col gap-2 px-3 pb-3">
+      <div className="flex flex-col gap-2.5 px-3 pb-3">
         <p className="text-sm text-secondary">{does}</p>
-        {job.waitingFor && <p className="text-warn">{needs[job.waitingFor]}</p>}
+        {job.waitingFor && <Callout tone="warn">{needs[job.waitingFor]}</Callout>}
         <Facts
           facts={[
             ["Schedule", schedule(job)],
@@ -141,6 +142,7 @@ function JobCard({ desk, job }: { desk: Desk; job: Job }) {
               ),
             ],
             ["Next run", nextRun(job)],
+            ["Job ID", <Copy key="id" name="job ID" value={job.jobId} />],
           ]}
         />
         <div className="flex flex-wrap gap-2">
@@ -153,15 +155,15 @@ function JobCard({ desk, job }: { desk: Desk; job: Job }) {
           >
             Run now
           </Button>
-          <Button disabled={board.busy} onClick={toggle}>
+          <Button variant="soft" disabled={board.busy} onClick={toggle}>
             {job.enabled ? "Pause" : "Resume"}
           </Button>
           {job.intervalSeconds.min !== job.intervalSeconds.max && (
-            <Button aria-expanded={editing} onClick={() => setEditing(!editing)}>
+            <Button variant="soft" aria-expanded={editing} onClick={() => setEditing(!editing)}>
               Edit schedule
             </Button>
           )}
-          <Button aria-expanded={renaming} onClick={() => { setDraft(name); setRenaming(!renaming); }}>
+          <Button variant="soft" aria-expanded={renaming} onClick={() => { setDraft(name); setRenaming(!renaming); }}>
             Rename
           </Button>
           <Button
@@ -181,10 +183,6 @@ function JobCard({ desk, job }: { desk: Desk; job: Job }) {
           <Field label="Job name"><Input required maxLength={120} value={draft} onChange={(event) => setDraft(event.target.value)} /></Field>
           <Button type="submit" disabled={board.busy || !draft.trim()}>Save name</Button>
         </form>}
-        <details className="text-xs text-muted">
-          <summary className="cursor-pointer">Job identifier</summary>
-          <code className="wrap-anywhere">{job.jobId}</code>
-        </details>
       </div>
     </Card>
   );
@@ -295,7 +293,7 @@ function Run({ run, open, toggle }: { run: JobRun; open: boolean; toggle: () => 
         </span>
         <span className="col-start-2 wrap-anywhere text-secondary">{run.summary}</span>
       </button>
-      {open && <p className="bg-raised px-3 pb-1 text-xs text-muted">{run.runId}</p>}
+      {open && <p className="bg-raised pr-3 pb-1 pl-[100px] text-xs text-muted"><Copy name="run ID" value={run.runId} /></p>}
       {open &&
         (run.steps.length === 0 ? (
           <p className="bg-raised pr-3 pb-2 pl-[100px] text-muted">No steps.</p>

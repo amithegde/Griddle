@@ -4,21 +4,19 @@ import type { Desk } from "../desk";
 import { HOME_PAGES, SETTINGS_TABS, homeLabel, settingsHref, setHome, useHome, useSettingsTab, type SettingsTab } from "../pages";
 import { setTheme, THEMES, useTheme, type Theme } from "../theme";
 import { Card, CardHeader } from "../ui/Card";
+import { Icon } from "../ui/Icon";
 import { Segmented } from "../ui/Segmented";
-import { Select } from "../ui/Field";
+import { TabLinks } from "../ui/Tabs";
 import { SchwabSettings } from "./SchwabSettings";
-import { StrategySettings } from "./TradePages";
+import { StrategySettings } from "./StrategySettings";
 
 export function Settings({ desk }: { desk: Desk }) {
   const tab = useSettingsTab();
   return <>
-    <nav aria-label="Settings tabs" className="flex flex-wrap gap-1 self-start px-2 py-1">
-      {(Object.keys(SETTINGS_TABS) as SettingsTab[]).map((each) => <a key={each} href={settingsHref(each)}
-        aria-current={tab === each ? "page" : undefined}
-        className="inline-flex h-7 items-center rounded-full px-3 text-sm font-medium text-secondary hover:bg-hover hover:text-ink aria-[current=page]:bg-selected aria-[current=page]:text-ink">
-        {SETTINGS_TABS[each]}
-      </a>)}
-    </nav>
+    <Card>
+      <TabLinks label="Settings tabs" value={tab} href={settingsHref}
+        tabs={(Object.keys(SETTINGS_TABS) as SettingsTab[]).map((each) => ({ value: each, name: SETTINGS_TABS[each] }))} />
+    </Card>
     {tab === "schwab" ? <SchwabSettings desk={desk} /> : tab === "strategies"
       ? <StrategySettings key={desk.token?.connectionId} desk={desk} /> : <General />}
   </>;
@@ -28,7 +26,7 @@ function General() {
   const home = useHome();
   const theme = useTheme();
   return (
-    <Card label="General" className="max-w-[880px]">
+    <Card label="General">
       <CardHeader title="General" note="Kept in this browser" />
       <Setting
         name="Default page"
@@ -42,12 +40,41 @@ function General() {
         />
       </Setting>
       <Setting name="Theme" does="Applies across Griddle in this browser.">
-        <Select className="w-40" aria-label="Theme" value={theme}
-          onChange={(event) => setTheme(event.target.value as Theme)}>
-          {Object.entries(THEMES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </Select>
+        <div role="group" aria-label="Theme" className="grid w-full grid-cols-2 gap-2 @3xl:w-[640px] @3xl:grid-cols-4">
+          {(Object.keys(THEMES) as Theme[]).map((each) => (
+            <button key={each} type="button" aria-pressed={each === theme} onClick={() => setTheme(each)}
+              className="overflow-hidden rounded-md border border-line-strong text-left hover:border-accent aria-pressed:border-accent aria-pressed:inset-ring-1 aria-pressed:inset-ring-accent">
+              <Preview theme={each} />
+              <span className="flex h-8 items-center justify-between px-2.5 text-sm font-medium">
+                {THEMES[each]}
+                {each === theme && <Icon name="check" />}
+              </span>
+            </button>
+          ))}
+        </div>
       </Setting>
     </Card>
+  );
+}
+
+/** A page in small, in the theme's own colors whatever the current one. */
+function Preview({ theme }: { theme: Theme }) {
+  return (
+    <span data-theme={theme} aria-hidden="true" className="flex h-20 gap-1 bg-canvas p-1.5">
+      <span className="flex w-3 flex-col items-center gap-1 bg-sidebar py-1">
+        <span className="size-1.5 rounded-full bg-accent" />
+        <span className="size-1.5 rounded-full bg-sidebar-muted" />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col justify-between border border-line bg-surface p-1.5">
+        <span className="h-1 w-3/5 rounded-full bg-ink" />
+        <span className="h-1 w-4/5 rounded-full bg-muted" />
+        <span className="flex gap-1">
+          <span className="h-2 flex-1 rounded-full bg-pos" />
+          <span className="h-2 flex-1 rounded-full bg-neg" />
+        </span>
+        <span className="h-2.5 w-1/2 self-end rounded-full bg-primary" />
+      </span>
+    </span>
   );
 }
 

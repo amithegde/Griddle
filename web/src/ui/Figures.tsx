@@ -56,3 +56,33 @@ export function Facts({ facts, label }: { facts: Fact[]; label?: string }) {
     </dl>
   );
 }
+
+/** One number of a row, under its name, with what qualifies it below. */
+export function Metric({
+  name,
+  value,
+  note,
+  tone,
+  title,
+  className,
+}: {
+  name: string;
+  value: ReactNode;
+  note?: ReactNode;
+  tone?: Tone;
+  title?: string;
+  className?: string;
+}) {
+  return (
+    <div title={title} className={cx("flex min-w-0 flex-col items-end text-right", className)}>
+      <dt className="text-xs whitespace-nowrap text-muted">{name}</dt>
+      <dd
+        data-tone={tone}
+        className={cx("text-lg font-semibold whitespace-nowrap", tone && toneText[tone])}
+      >
+        {value}
+      </dd>
+      {note !== undefined && <dd className="text-xs whitespace-nowrap text-muted">{note}</dd>}
+    </div>
+  );
+}

@@ -54,25 +54,20 @@ const named = (): Page | undefined =>
   settingsTab() ? "settings" :
     (Object.keys(PAGES) as Page[]).find((page) => pageHref(page) === fragmentPath());
 
+/** The position named by the fragment's query. */
+const positionInQuery = (): string | null => {
+  const [, query = ""] = window.location.hash.split("?");
+  return new URLSearchParams(query).get("positionId") || null;
+};
+
+/** The position the builder works on. Without one it is for a new order. */
 const positionFromRoute = (): string | null => {
   if (fragmentPath() !== pageHref("builder")) return null;
-  const hash = window.location.hash;
-  const query = hash.includes("?") ? hash.slice(hash.indexOf("?") + 1) : window.location.search;
-  return new URLSearchParams(query).get("positionId") || null;
+  return positionInQuery();
 };
 
 export function openSettings(tab: SettingsTab): void {
   window.location.hash = settingsHref(tab);
-  for (const listener of listeners) listener();
-}
-
-/** Keep the current Builder route in sync without adding a history entry. */
-export function replaceBuilderPosition(positionId: string | null): void {
-  if (fragmentPath() !== pageHref("builder")) return;
-  const url = new URL(window.location.href);
-  url.searchParams.delete("positionId");
-  url.hash = positionId ? builderHref(positionId) : pageHref("builder");
-  window.history.replaceState(null, "", url);
   for (const listener of listeners) listener();
 }
 
@@ -106,8 +101,7 @@ export const useHome = (): HomePage => useSyncExternalStore(subscribe, home);
 
 export const usePage = (): Page => useSyncExternalStore(subscribe, current);
 export const useBuilderPosition = () => useSyncExternalStore(subscribe, positionFromRoute);
-export const usePositionFocus = () => useSyncExternalStore(subscribe, () => {
-  const hash = window.location.hash;
-  return fragmentPath() === pageHref("positions") && hash.includes("?")
-    ? new URLSearchParams(hash.slice(hash.indexOf("?") + 1)).get("positionId") : null;
-});
+export const usePositionFocus = () =>
+  useSyncExternalStore(subscribe, () =>
+    fragmentPath() === pageHref("positions") ? positionInQuery() : null,
+  );

@@ -20,6 +20,8 @@ export const routes = {
   STRATEGIES: "/v1/strategies",
   STRATEGY_ACCOUNT: "/v1/strategies/account",
   TRACKED_POSITIONS: "/v1/tracked-positions",
+  ANALYZE_POSITION: "/v1/tracked-positions/analyze",
+  ROLL_POSITION: "/v1/tracked-positions/roll",
   POSITION_PRICE_HISTORY: "/v1/tracked-positions/prices",
   ASSIGN_ORDER: "/v1/tracked-positions/assign",
   POSITION_STRATEGY: "/v1/tracked-positions/strategy",
@@ -45,6 +47,48 @@ export const routes = {
 } as const;
 
 export type AddAppRequest = { appKey: SecretText, appSecret: SecretText, remember: boolean, };
+
+export type AnalyzePositionRequest = { positionId: string,
+/**
+ * The host chooses one when this is omitted or unavailable: with a draft
+ * `combined`, or `order` when nothing would be left, and otherwise
+ * `current` or `entry`.
+ */
+view: PositionView | null, draft: PositionDraft | null, ivMultiplier: number | null,
+/**
+ * Valuation this far from now (0) to the front expiry (100).
+ */
+datePercent: number | null,
+/**
+ * Chart this many percent either side of spot.
+ */
+rangePercent: number | null, table: TableSize | null, };
+
+export type AnalyzePositionResponse = {
+/**
+ * The view that was valued. None when `views` is empty.
+ */
+view: PositionView | null,
+/**
+ * The views available, in display order.
+ */
+views: Array<PositionView>,
+/**
+ * The net contracts of `view`.
+ */
+contracts: Array<NetContract>,
+/**
+ * Its market and limit fields are present only for the `order` view.
+ */
+analysis: AnalyzeResponse | null,
+/**
+ * The whole position's result when the draft closes every contract.
+ */
+closedProfitLossCents: number | null,
+/**
+ * What the payoff leaves out, or why it is unknown.
+ */
+warnings: Array<string>, };
 
 export type AnalyzeRequest = { symbol: string, legs: Array<OrderLeg>, quantity: number, limit: OrderLimit | null, valuationAt: number | null, ivMultiplier: number | null, range: SpotRange | null,
 /**
@@ -91,6 +135,10 @@ naturalDebitCents?: number | null,
  */
 limitPricing?: LimitPricing | null,
 /**
+ * Each leg's midpoint, else its mark, in the request's order.
+ */
+legMarks: Array<number | null>,
+/**
  * Request limit minus package mid, signed with debit positive.
  */
 limitVsMid: number | null,
@@ -130,6 +178,8 @@ export type CancelOrderResponse = { cancellationState: CancellationState, order:
 export type CancellationState = "pending" | "confirmed" | "rejected" | "unknown";
 
 export type ChainContract = { contract: OptionContract, quote: Quote | null, };
+
+export type ContractLeg = { contract: OptionContract, order: OrderLeg, };
 
 export type CreateStrategyGroupRequest = { name: string, positionIds: Array<string>, };
 
@@ -318,7 +368,20 @@ orderId: string, brokerOrderId: string | null, tradeMode: TradeMode, positionId:
 /**
  * Quantities refer to strategy units.
  */
-filledQuantity: number | null, remainingQuantity: number | null, midpoint: number | null, averageFillPrice: number | null, fills: Array<OrderFill>,
+filledQuantity: number | null, remainingQuantity: number | null, midpoint: number | null,
+/**
+ * Net per strategy unit, without a sign.
+ */
+averageFillPrice: number | null,
+/**
+ * Whether a Paper market fill paid or received `average_fill_price`.
+ */
+fillEffect?: PriceEffect | null,
+/**
+ * Each ticket leg's mark when the order was reviewed. Empty for an
+ * imported order and one saved before this field.
+ */
+legMarks: Array<number | null>, fills: Array<OrderFill>,
 /**
  * The order's status still allows a cancel request.
  */
@@ -355,7 +418,12 @@ bid: OrderLimit,
 /**
  * Upper side of the quoted package.
  */
-ask: OrderLimit, };
+ask: OrderLimit,
+/**
+ * A leg's quote is old, as while the market is closed. Such prices can
+ * guide a limit but cannot price a market order.
+ */
+stale: boolean, };
 
 export type PayoffBound = { "kind": "finite", cents: number, } | { "kind": "unbounded" };
 
@@ -477,6 +545,22 @@ export type RefreshOutcome = "succeeded" | "rejected" | "authorizationRequired" 
 export type RenameStrategyGroupRequest = { groupId: string, name: string, };
 
 export type RenameJobRequest = { job: JobKey, name: string, };
+
+export type RollPositionRequest = { positionId: string,
+/**
+ * Only what is still held of this order.
+ */
+orderId: string | null,
+/**
+ * ET market date in YYYY-MM-DD. The next one listed when omitted.
+ */
+date: string | null, };
+
+export type RollPositionResponse = { expiration: Expiration,
+/**
+ * The closing legs, then in the same order the ones that replace them.
+ */
+legs: Array<ContractLeg>, };
 
 export type RunJobRequest = { job: JobKey, };
 
@@ -635,15 +719,116 @@ export type ImportOrdersResponse = { orders: Array<OrderSummary>, skipped: numbe
 
 export type OrderRole = "opening" | "adjustment" | "closing";
 
+export type LegPrice = { price: number | null,
+/**
+ * The leg's mark when the order was reviewed, not an execution.
+ */
+estimated: boolean, };
+
+export type NetContract = {
+/**
+ * Padded OSI symbol.
+ */
+symbol: string,
+/**
+ * Positive for long and negative for short.
+ */
+quantity: number, };
+
 export type PositionContract = { symbol: string,
 /**
  * Positive for long and negative for short.
  */
 quantity: number, contract: OptionContract | null, expired: boolean, closingLeg: OrderLeg | null, };
 
-export type PositionOrder = { role: OrderRole, order: OrderSummary, };
+export type PositionDraft = { legs: Array<OrderLeg>, quantity: number,
+/**
+ * Per reduced strategy unit. The legs' marks price the draft without one.
+ */
+limit: OrderLimit | null, };
+
+export type PositionOrder = { role: OrderRole, order: OrderSummary,
+/**
+ * Whole strategy units confirmed filled. None when the fills are unclear.
+ */
+filledUnits: number | null,
+/**
+ * Cash of the confirmed fills: positive was paid, negative was received.
+ * None without a fill or when a fill price is missing.
+ */
+netDebitCents: number | null,
+/**
+ * The last recorded execution.
+ */
+filledAt: number | null,
+/**
+ * One per ticket leg, in the ticket's order.
+ */
+legPrices: Array<LegPrice>,
+/**
+ * Closes what the position still holds of this order's opening legs, in
+ * contracts. Closing fills count against the oldest order first.
+ */
+closingLegs: Array<OrderLeg>, };
 
 export type PositionState = "pending" | "open" | "closed" | "expired" | "unfilled" | "unknown";
+
+export type PositionSummary = {
+/**
+ * The shape and size of the filled opening and adjustment orders.
+ */
+strategyType: StrategyType | null, units: number | null,
+/**
+ * Cash of those orders: positive was paid, negative was received.
+ */
+entryDebitCents: number | null,
+/**
+ * Cash of the filled closing orders: positive was received.
+ */
+exitCreditCents: number | null,
+/**
+ * The held contracts at their marks. Positive could be sold.
+ */
+valueCents: number | null,
+/**
+ * Final once the position is closed. Before that it includes the value of
+ * the held contracts, and is unknown while one has expired unsettled.
+ */
+profitLossCents: number | null,
+/**
+ * Of the entry cash.
+ */
+profitLossPercent: number | null,
+/**
+ * Of the entry orders at expiration. None when they expire on different dates.
+ */
+maxProfit: PayoffBound | null, maxLoss: PayoffBound | null,
+/**
+ * Share-equivalent dollars per point, and dollars per day, of the held contracts.
+ */
+delta: number | null, theta: number | null, openedAt: number | null,
+/**
+ * Set once the position is closed.
+ */
+closedAt: number | null,
+/**
+ * Calendar days in ET from the first fill until the close, or until now.
+ */
+daysInTrade: number | null,
+/**
+ * Until the held contracts' nearest expiration.
+ */
+daysToExpiration: number | null,
+/**
+ * The oldest mark behind `value_cents`.
+ */
+markedAt: number | null,
+/**
+ * The least current feed behind `value_cents`.
+ */
+markFeed: FeedStatus | null, };
+
+export type PositionView = "current" | "entry" | "closing" | "order" | "combined";
 
 export type SavePositionStrategyRequest = { positionId: string, strategyId: string | null, };
 
@@ -663,7 +848,11 @@ export type TrackedPosition = { positionId: string, strategyId: string | null, n
 /**
  * Remaining contracts from recorded executions, if known.
  */
-contracts: Array<PositionContract> | null, orders: Array<PositionOrder>, };
+contracts: Array<PositionContract> | null, orders: Array<PositionOrder>,
+/**
+ * Marks are read only when positions are listed.
+ */
+summary: PositionSummary, };
 
 export type TradeIntent = {
 /**

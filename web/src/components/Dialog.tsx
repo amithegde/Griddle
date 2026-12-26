@@ -5,7 +5,7 @@ import { symbolName } from "../format";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Field";
 import { Modal } from "../ui/Modal";
-import { orderTerms } from "./OrderRow";
+import { orderTerms } from "../orders";
 
 function heading(confirmation: Confirmation): string {
   switch (confirmation.kind) {
@@ -22,7 +22,7 @@ function heading(confirmation: Confirmation): string {
     case "pauseTracking":
       return "Pause order tracking? Order status and fills, and reconciliation of sends with unknown outcome, then update only when something lists orders.";
     case "replaceTicket":
-      return "Replace the builder ticket with this position order?";
+      return "Replace the legs already drafted for this position?";
   }
 }
 

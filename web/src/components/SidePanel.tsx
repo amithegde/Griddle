@@ -20,14 +20,17 @@ import {
 } from "../format";
 import { expiryColor } from "../expiry";
 import { Badge } from "../ui/Badge";
-import { Button, IconButton } from "../ui/Button";
+import { Button, ButtonLink, IconButton } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { Card, CardHeader } from "../ui/Card";
 import { Field, Input, Select } from "../ui/Field";
-import { Facts } from "../ui/Figures";
+import { Facts, type Fact } from "../ui/Figures";
 import { Segmented } from "../ui/Segmented";
 import { cx } from "../ui/tone";
-import { OrderMode, TradeFields } from "./TradePages";
+import { modeTone } from "../orders";
+import { builderHref } from "../pages";
+import { PositionLegs } from "./PositionLegs";
+import { OrderMode, PositionRole, TradeFields } from "./TradeFields";
 
 /** The legs and their order, beside the builder and in view while it scrolls. */
 export function SidePanel({ desk, className }: { desk: Desk; className?: string }) {
@@ -37,8 +40,19 @@ export function SidePanel({ desk, className }: { desk: Desk; className?: string 
       aria-label="Position and order"
       className={cx("flex min-h-0 flex-col gap-gutter", className)}
     >
+      {desk.trade.positionId && (
+        <Card label="Position orders" className="flex max-h-[34%] shrink-0 flex-col overflow-hidden">
+          <CardHeader title="Position orders" note={desk.position?.orders.length} />
+          {desk.positionError && (
+            <p className="px-3 pb-2 text-sm text-warn">{desk.positionError} What is shown may be old.</p>
+          )}
+          <div className="min-h-0 overflow-y-auto [scrollbar-width:thin]">
+            <PositionLegs desk={desk} />
+          </div>
+        </Card>
+      )}
       <Card label="Legs" className="flex max-h-[45%] shrink-0 flex-col overflow-hidden">
-        <CardHeader title="Legs" note={desk.legs.length}>
+        <CardHeader title={desk.trade.positionId ? "New order" : "Legs"} note={desk.legs.length}>
           <Button
             variant="soft"
             disabled={desk.builderLocked || desk.legs.length === 0}
@@ -48,7 +62,11 @@ export function SidePanel({ desk, className }: { desk: Desk; className?: string 
           </Button>
         </CardHeader>
         {desk.legs.length === 0 ? (
-          <p className="px-3 pb-3 text-muted">Add a leg from the strikes or the chain.</p>
+          <p className="px-3 pb-3 text-muted">
+            {desk.trade.positionId
+              ? "Legs you add, close or roll make the position's next order."
+              : "Add a leg from the strikes or the chain."}
+          </p>
         ) : (
           <ul className="min-h-0 overflow-y-auto [scrollbar-width:thin]">
             {desk.legs.map((leg, index) => (
@@ -59,7 +77,9 @@ export function SidePanel({ desk, className }: { desk: Desk; className?: string 
       </Card>
       <Card label="Order" className="flex min-h-0 flex-1 flex-col">
         <CardHeader title={review ? "Review order" : "Order"}>
-          {review && <Badge tone={review.trade.mode === "live" ? "warn" : "info"}>{title(review.trade.mode)}</Badge>}
+          {(review || desk.trade.positionId) && (
+            <Badge tone={modeTone(desk.trade.mode)}>{title(desk.trade.mode)}</Badge>
+          )}
         </CardHeader>
         <div className="flex min-h-0 flex-1 flex-col gap-2 px-3 pb-3">
           <Ticket desk={desk} />
@@ -111,7 +131,10 @@ function LegRow({ desk, leg, index }: { desk: Desk; leg: Leg; index: number }) {
       </span>
       <span className={cx("ml-1 flex min-w-0 flex-1 flex-col", faded)}>
         <span className="flex justify-between font-semibold">
-          <span className={cx(leg.excluded && "line-through")}>{contractName(leg.contract)}</span>
+          <span className={cx("flex items-center gap-1.5", leg.excluded && "line-through")}>
+            {contractName(leg.contract)}
+            {leg.order.instruction.endsWith("Close") && <Badge tone="secondary">Close</Badge>}
+          </span>
           <span>{known(quote?.mark, price)}</span>
         </span>
         <span className="flex justify-between text-xs text-muted">
@@ -168,7 +191,7 @@ function Ticket({ desk }: { desk: Desk }) {
     case "review":
       return <Review desk={desk} preview={ticket.preview} />;
     case "result":
-      return <Result desk={desk} order={ticket.order} />;
+      return <Result desk={desk} order={ticket.order} positionId={ticket.positionId} />;
     case "unknown":
       return (
         <div className={BODY}>
@@ -197,7 +220,7 @@ function Edit({ desk }: { desk: Desk }) {
   return (
     <>
       <div className={BODY}>
-        <OrderMode desk={desk} />
+        {!desk.trade.positionId && <OrderMode desk={desk} />}
         <Field label="Quantity" inline>
           <Input
             className="max-w-24 text-right"
@@ -229,7 +252,11 @@ function Edit({ desk }: { desk: Desk }) {
             onChange={(value) => desk.setTimeInForce(value)}
           />
         </div>
-        <TradeFields key={desk.trade.mode} desk={desk} />
+        {desk.trade.positionId ? (
+          <PositionRole desk={desk} />
+        ) : (
+          <TradeFields key={desk.trade.mode} desk={desk} />
+        )}
         {desk.ticketNote && (
           <Callout tone="warn" role="status">
             {desk.ticketNote}
@@ -237,8 +264,11 @@ function Edit({ desk }: { desk: Desk }) {
         )}
       </div>
       <div className="flex justify-between gap-2 border-t border-line pt-2 text-sm">
-        <span className="text-secondary">{atMarket ? "Estimated cost" : "Cost"}</span>
-        <strong>{known(cost, money)}</strong>
+        <span className="text-secondary">
+          {atMarket ? "Estimated " : "Net "}
+          {cost != null && cost < 0 ? "credit" : "debit"}
+        </span>
+        <strong>{known(cost, (cents) => money(Math.abs(cents)))}</strong>
       </div>
       <Button
         variant="primary"
@@ -272,7 +302,7 @@ function LimitFields({ desk }: { desk: Desk }) {
         <label htmlFor="limit" className="text-sm text-secondary">
           Limit per spread
         </label>
-        <span className="grid min-w-0 grid-cols-[minmax(0,1fr)_5.5rem] items-center gap-1.5">
+        <span className="grid shrink-0 grid-cols-[7.5rem_5.5rem] items-center gap-1.5">
           <Select
             aria-label="Price direction"
             className="w-full"
@@ -283,7 +313,7 @@ function LimitFields({ desk }: { desk: Desk }) {
             }}
           >
             <option value="auto">
-              {desk.manualEffect === null && direction ? `Auto (${effectName[direction]})` : "Auto"}
+              {desk.manualEffect === null && direction ? `Auto: ${effectName[direction].toLowerCase()}` : "Auto"}
             </option>
             {desk.limitPricing?.effects.map((effect) => (
               <option key={effect} value={effect}>{effectName[effect]}</option>
@@ -332,6 +362,7 @@ function LimitFields({ desk }: { desk: Desk }) {
               {distance === 0
                 ? "At mid"
                 : `${inDollars ? "$" : ""}${desk.formatLimit(distance)} ${distance > 0 ? "more expensive" : "less expensive"} than mid`}
+              {market.stale && ", from old quotes"}
             </p>
           )}
         </>
@@ -378,7 +409,7 @@ function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewResponse }
           variant="primary"
           size="lg"
           className="flex-1"
-          disabled={!desk.tradingFeed}
+          disabled={!desk.quotesSuffice}
           onClick={() => desk.submit()}
         >
           {preview.trade.mode === "live" ? "Submit live order" : "Submit order"}
@@ -407,8 +438,10 @@ function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewResponse }
         facts={[
           ["Trade mode", title(preview.trade.mode)],
           ["Order role", preview.trade.role ? title(preview.trade.role) : "Assign later"],
-          ["Position", preview.trade.positionId ?? (preview.trade.mode === "paper" ? "Create on submit" : "Assign from Orders")],
-          ["Strategy", preview.trade.strategyId ?? "Unassigned"],
+          ["Position", desk.position?.name ?? preview.trade.positionId ?? (preview.trade.mode === "paper" ? "Create on submit" : "Assign from Orders")],
+          ...(preview.trade.positionId
+            ? []
+            : [["Strategy", preview.trade.strategyId ?? "Unassigned"] satisfies Fact]),
           ["Schwab spread", preview.schwabStrategyType ?? UNKNOWN],
           ["Symbol", symbolName(ticket.symbol)],
           ["Strategy units", String(ticket.quantity)],
@@ -418,7 +451,10 @@ function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewResponse }
             reference ? `${limitPrice(reference.price)} points ${effectName[reference.effect]}` : UNKNOWN,
           ],
           ["Time in force", tifName[ticket.timeInForce]],
-          [atMarket ? "Estimated net cost" : "Net cost", known(preview.netDebitCents, money)],
+          [
+            `${atMarket ? "Estimated net" : "Net"} ${(preview.netDebitCents ?? 0) < 0 ? "credit" : "debit"}`,
+            known(preview.netDebitCents, (cents) => money(Math.abs(cents))),
+          ],
           ["Fees", known(preview.feesCents, money)],
           ["Buying power", known(preview.buyingPowerChangeCents, money)],
           ["Max loss", known(preview.maxLoss, bound)],
@@ -434,7 +470,11 @@ export function orderStatus(order: OrderSummary): string {
   return order.rawStatus ?? title(order.status ?? order.submissionState);
 }
 
-function Result({ desk, order }: { desk: Desk; order: OrderSummary }) {
+function Result({ desk, order, positionId }: {
+  desk: Desk;
+  order: OrderSummary;
+  positionId: string | null;
+}) {
   const uncertain = isUncertain(order);
   return (
     <div className={BODY}>
@@ -447,7 +487,7 @@ function Result({ desk, order }: { desk: Desk; order: OrderSummary }) {
           Status unresolved. Check your orders at Schwab before resubmitting.
         </Callout>
       )}
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-2">
         {isOpen(order) && (
           <Button
             disabled={!desk.canCancel(order)}
@@ -459,6 +499,9 @@ function Result({ desk, order }: { desk: Desk; order: OrderSummary }) {
         <Button disabled={uncertain} onClick={() => desk.editAfterResult()}>
           New order
         </Button>
+        {positionId && positionId !== desk.trade.positionId && !uncertain && (
+          <ButtonLink href={builderHref(positionId)}>Open position</ButtonLink>
+        )}
       </div>
     </div>
   );

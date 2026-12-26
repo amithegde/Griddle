@@ -46,6 +46,8 @@ pub mod routes {
     pub const STRATEGIES: &str = "/v1/strategies"; // GET, POST
     pub const STRATEGY_ACCOUNT: &str = "/v1/strategies/account"; // POST
     pub const TRACKED_POSITIONS: &str = "/v1/tracked-positions"; // GET, POST
+    pub const ANALYZE_POSITION: &str = "/v1/tracked-positions/analyze"; // POST
+    pub const ROLL_POSITION: &str = "/v1/tracked-positions/roll"; // POST
     pub const POSITION_PRICE_HISTORY: &str = "/v1/tracked-positions/prices"; // GET
     pub const ASSIGN_ORDER: &str = "/v1/tracked-positions/assign"; // POST
     pub const POSITION_STRATEGY: &str = "/v1/tracked-positions/strategy"; // POST

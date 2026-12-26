@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{OptionContract, OrderLeg, OrderSummary, UnixMillis};
+use crate::{
+    FeedStatus, MoneyCents, OptionContract, OrderLeg, OrderSummary, PayoffBound, Price,
+    StrategyType, UnixMillis,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Copy, Default)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -117,6 +120,67 @@ pub struct AssignOrderRequest {
 pub struct PositionOrder {
     pub role: OrderRole,
     pub order: OrderSummary,
+    /// Whole strategy units confirmed filled. None when the fills are unclear.
+    pub filled_units: Option<u32>,
+    /// Cash of the confirmed fills: positive was paid, negative was received.
+    /// None without a fill or when a fill price is missing.
+    pub net_debit_cents: Option<MoneyCents>,
+    /// The last recorded execution.
+    pub filled_at: Option<UnixMillis>,
+    /// One per ticket leg, in the ticket's order.
+    #[serde(default)]
+    pub leg_prices: Vec<LegPrice>,
+    /// Closes what the position still holds of this order's opening legs, in
+    /// contracts. Closing fills count against the oldest order first.
+    #[serde(default)]
+    pub closing_legs: Vec<OrderLeg>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct LegPrice {
+    pub price: Option<Price>,
+    /// The leg's mark when the order was reviewed, not an execution.
+    pub estimated: bool,
+}
+
+/// A position's result so far. An unknown amount is None, never zero.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PositionSummary {
+    /// The shape and size of the filled opening and adjustment orders.
+    pub strategy_type: Option<StrategyType>,
+    pub units: Option<u32>,
+    /// Cash of those orders: positive was paid, negative was received.
+    pub entry_debit_cents: Option<MoneyCents>,
+    /// Cash of the filled closing orders: positive was received.
+    pub exit_credit_cents: Option<MoneyCents>,
+    /// The held contracts at their marks. Positive could be sold.
+    pub value_cents: Option<MoneyCents>,
+    /// Final once the position is closed. Before that it includes the value of
+    /// the held contracts, and is unknown while one has expired unsettled.
+    pub profit_loss_cents: Option<MoneyCents>,
+    /// Of the entry cash.
+    pub profit_loss_percent: Option<f64>,
+    /// Of the entry orders at expiration. None when they expire on different dates.
+    pub max_profit: Option<PayoffBound>,
+    pub max_loss: Option<PayoffBound>,
+    /// Share-equivalent dollars per point, and dollars per day, of the held contracts.
+    pub delta: Option<f64>,
+    pub theta: Option<f64>,
+    pub opened_at: Option<UnixMillis>,
+    /// Set once the position is closed.
+    pub closed_at: Option<UnixMillis>,
+    /// Calendar days in ET from the first fill until the close, or until now.
+    pub days_in_trade: Option<u32>,
+    /// Until the held contracts' nearest expiration.
+    pub days_to_expiration: Option<u32>,
+    /// The oldest mark behind `value_cents`.
+    pub marked_at: Option<UnixMillis>,
+    /// The least current feed behind `value_cents`.
+    pub mark_feed: Option<FeedStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,7 +195,7 @@ pub struct PositionContract {
     pub closing_leg: Option<OrderLeg>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct TrackedPosition {
@@ -145,6 +209,9 @@ pub struct TrackedPosition {
     /// Remaining contracts from recorded executions, if known.
     pub contracts: Option<Vec<PositionContract>>,
     pub orders: Vec<PositionOrder>,
+    /// Marks are read only when positions are listed.
+    #[serde(default)]
+    pub summary: PositionSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

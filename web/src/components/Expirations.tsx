@@ -12,9 +12,11 @@ import { useDragScroll } from "../ui/useDragScroll";
 const FADE_PX = 48;
 const weekdayName = new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: "UTC" });
 
-/** Days to expiry of the legs' expiries, else of the active one. */
+/** Days to expiry of the legs' and holdings' expiries, else of the active one. */
 function dayCounts(desk: Desk, expirations: Expiration[]): string {
-  const keys = desk.legs.map((leg) => leg.contract.expiration.key);
+  const keys = [...desk.legs, ...desk.holdings].flatMap((each) =>
+    each.contract ? [each.contract.expiration.key] : [],
+  );
   const wanted = keys.length > 0 ? keys : desk.activeExpiry ? [desk.activeExpiry] : [];
   const days = expirations
     .filter((item) => wanted.some((key) => sameKey(item.key, key)))

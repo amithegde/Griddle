@@ -39,6 +39,24 @@ model prices once at the pricing boundary, to nearest with ties away from
 zero. Propagate model errors and out-of-range values explicitly. Use integer
 milliseconds and rational exact breakeven coordinates in core.
 
+### Position views
+
+A tracked position is priced from its confirmed fills. Each view nets a set of
+its orders into contracts and one entry amount:
+
+| View | Contracts | Entry |
+| --- | --- | --- |
+| `current` | held now | every fill, so closed legs count as realized |
+| `entry` | of all opening and adjustment orders | their fills |
+| `closing` | of the closing orders | their fills |
+| `order` | of the new order | its limit, else its legs' marks |
+| `combined` | held once the new order fills | `current` plus `order` |
+
+Opening and closing orders are never netted into one curve by `entry` or
+`closing`: a closed position would be a flat line. A view is absent when it
+holds no contract or a fill it needs is unknown, and `entry` also while it equals
+`current`.
+
 ## Time
 
 Use explicit `expirationAt` when it carries a UTC offset. Otherwise use the

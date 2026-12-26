@@ -48,7 +48,7 @@ export function DateSlider({
       max={100}
       step={1}
       value={unmodeled ? 100 : (date ?? 0)}
-      disabled={unmodeled || desk.includedLegs.length === 0}
+      disabled={unmodeled || !desk.charting}
       onChange={(event) => {
         const value = Number(event.target.value);
         desk.setScenario({ date: value === 0 ? null : value });
@@ -113,7 +113,7 @@ export function VolatilitySlider({ desk }: { desk: Desk }) {
       max={3}
       step={0.05}
       value={iv ?? 1}
-      disabled={desk.includedLegs.length === 0}
+      disabled={!desk.charting}
       onPointerDown={() => (dragging.current = true)}
       onPointerUp={() => (dragging.current = false)}
       onPointerCancel={() => (dragging.current = false)}

@@ -20,8 +20,10 @@ import {
   contract,
   expiration,
   flush,
+  heldPosition,
   NOW,
   order,
+  position,
   quote,
   ready,
   tokenStatus,
@@ -701,6 +703,21 @@ describe("builder", () => {
     );
   };
 
+  it("moves what the position holds clear of the new order's legs", async () => {
+    const { api, desk } = await ready();
+    api.on("GET", routes.TRACKED_POSITIONS, () => [heldPosition()]);
+    const host = render(<App desk={desk} />);
+    await visit("#/builder?positionId=pos_fixture");
+    await act(() => flush());
+    const ghost = () => host.querySelector<HTMLElement>("[data-held]")!;
+    const alone = ghost().style.left;
+    act(() => desk.addLeg(contract(6005, "call"), "buyToOpen"));
+    expect(ghost().style.left).not.toBe(alone);
+    expect(overlaps(host)).toEqual([]);
+    act(() => desk.clearLegs());
+    expect(ghost().style.left).toBe(alone);
+  });
+
   it("keeps the spot price and the legs around it clear of each other", async () => {
     const { host, desk } = await open();
     const label = () => line(host).querySelector<HTMLElement>("[data-spot-label]")!;
@@ -1105,7 +1122,7 @@ describe("pages", () => {
     ]);
     expect(current(host)).toBe("Analytics");
     await act(() => flush());
-    expect(host.querySelector("main")?.textContent).toContain("Position price history");
+    expect(host.querySelector('[aria-label="Position analytics"]')).not.toBeNull();
     await visit("#/unknown");
     expect(current(host)).toBe("Positions");
     await visit("#/builder");
@@ -1187,47 +1204,84 @@ describe("pages", () => {
     expect(button(host, "Submit order")).toBeDefined();
   });
 
-  it("opens the builder for an empty position and carries its identity", async () => {
+  it("opens the builder on a position from its row, and leaves it from the navigation", async () => {
     const { api, desk } = await ready();
-    desk.clearLegs();
-    desk.setView("chain");
-    const position = {
-      positionId: "pos_fixture",
-      strategyId: "strat_fixture",
-      name: "Empty position",
-      symbol: desk.symbol,
-      mode: "paper",
-      createdAt: NOW,
-      state: "pending",
-      contracts: [],
-      orders: [],
-    } as const;
-    api.on("GET", routes.TRACKED_POSITIONS, () => [position]);
+    const held = heldPosition();
+    api.on("GET", routes.TRACKED_POSITIONS, () => [held]);
     window.history.replaceState(null, "", "/#/positions");
     const host = render(<App desk={desk} />);
     await act(() => flush());
-    await navigate(() => button(host, "Add order").click());
-    expect(current(host)).toBe("Builder");
+    const row = host.querySelector(`[aria-label="${held.name}"]`)!;
+    await navigate(() => row.querySelector<HTMLAnchorElement>('a[href^="#/builder?"]')!.click());
+    await act(() => flush());
     expect(window.location.hash).toBe("#/builder?positionId=pos_fixture");
-    expect(desk.view).toBe("builder");
     expect(desk.trade).toEqual({
-      mode: "paper", role: null, positionId: position.positionId, strategyId: position.strategyId,
+      mode: "paper", role: null, positionId: "pos_fixture", strategyId: "strat_fixture",
     });
+    // The order drafted without a position is not part of this one.
+    expect(desk.legs).toEqual([]);
+    expect(host.querySelector('[aria-label="Position orders"] [data-order="order-open"]')?.textContent)
+      .toContain(contract(6000, "call").symbol);
+
+    await visit("#/orders");
+    await navigate(() => host.querySelector<HTMLAnchorElement>('nav [aria-label="Builder"]')!.click());
+    await act(() => flush());
+    expect(window.location.hash).toBe("#/builder");
+    expect(desk.trade.positionId).toBeNull();
+    expect(desk.legs.map((leg) => leg.order.symbol)).toEqual([contract(6000, "call").symbol]);
+    expect(host.querySelector('[aria-label="Position orders"]')).toBeNull();
+  });
+
+  it("builds a closing order from a position's row", async () => {
+    const { api, desk } = await ready();
+    api.on("GET", routes.TRACKED_POSITIONS, () => [heldPosition()]);
+    window.history.replaceState(null, "", "/#/positions");
+    const host = render(<App desk={desk} />);
+    await act(() => flush());
+    await navigate(() => button(host, "Close all").click());
+    expect(window.location.hash).toBe("#/builder?positionId=pos_fixture");
+    expect(desk.legs.map((leg) => leg.order)).toEqual([
+      { symbol: contract(6000, "call").symbol, quantity: 1, instruction: "sellToClose" },
+    ]);
+    // The host infers the role from the legs.
+    expect(desk.trade.role).toBeNull();
+  });
+
+  it("filters the positions by state, mode and name", async () => {
+    const { api, desk } = await ready();
+    const closed = position({ positionId: "pos_closed", name: "Finished", state: "closed", mode: "live" });
+    api.on("GET", routes.TRACKED_POSITIONS, () => [heldPosition({ name: "Held call" }), position({ positionId: "pos_waiting", name: "Waiting" }), closed]);
+    window.history.replaceState(null, "", "/#/positions");
+    const host = render(<App desk={desk} />);
+    await act(() => flush());
+    const names = () => [...host.querySelectorAll("main h2")].map((title) => title.textContent);
+    const press = (group: string, name: string) => act(() =>
+      [...host.querySelectorAll<HTMLButtonElement>(`[role="group"][aria-label="${group}"] button`)]
+        .find((each) => each.textContent!.startsWith(name))!.click());
+    expect(names()).toEqual(["Held call", "Waiting"]);
+    press("Show positions", "Closed");
+    expect(names()).toEqual(["Finished"]);
+    press("Trade mode", "Paper");
+    expect(names()).toEqual([]);
+    press("Show positions", "Active");
+    const search = host.querySelector<HTMLInputElement>('[aria-label="Search positions"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "wait");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(names()).toEqual(["Waiting"]);
   });
 
   it("assigns an untracked live order from the Orders page", async () => {
     const { api, desk } = await ready();
     const positionId = "pos_later";
     let liveOrder = order({ tradeMode: "live", submissionState: "accepted", orderRole: "adjustment" });
-    const position = {
-      positionId, name: "Tracked later", symbol: desk.symbol, mode: "live",
-      strategyId: "strat_fixture", createdAt: NOW, state: "pending", contracts: [], orders: [],
-    };
-    api.on("GET", routes.TRACKED_POSITIONS, () => [position]);
+    const later = position({ positionId, name: "Tracked later", mode: "live" });
+    api.on("GET", routes.TRACKED_POSITIONS, () => [later]);
     api.on("GET", routes.ORDER_HISTORY, () => ({ orders: [liveOrder] }));
     api.on("POST", routes.ASSIGN_ORDER, () => {
       liveOrder = { ...liveOrder, positionId };
-      return position;
+      return later;
     });
     window.history.replaceState(null, "", "/#/orders");
     const host = render(<App desk={desk} />);
@@ -1248,38 +1302,61 @@ describe("pages", () => {
     expect(host.textContent).toContain("Order assigned.");
   });
 
-  it("loads a bookmarked Builder position and refuses to fall through for a missing position", async () => {
+  it("loads a bookmarked Builder position and refuses to fall through for a missing one", async () => {
     const { api, desk } = await ready();
-    desk.clearLegs();
-    desk.setTimeInForce("gtc");
-    const position = {
-      positionId: "pos_saved", name: "Saved live position", symbol: desk.symbol, mode: "live",
-      strategyId: "strat_fixture", createdAt: NOW, state: "pending", contracts: [], orders: [],
-    };
-    api.on("GET", routes.TRACKED_POSITIONS, () => [position]);
+    const saved = position({ positionId: "pos_saved", name: "Saved live position", mode: "live" });
+    api.on("GET", routes.TRACKED_POSITIONS, () => [saved]);
     window.history.replaceState(null, "", "/#/builder?positionId=pos_saved");
     const host = render(<App desk={desk} />);
     await act(() => flush());
     expect(desk.trade).toEqual({ positionId: "pos_saved", mode: "live", role: null, strategyId: "strat_fixture" });
-    expect(desk.timeInForce).toBe("day");
-    act(() => desk.addStrategy([{ contract: contract(6000, "call"), instruction: "buyToOpen", quantity: 1 }], false));
-    act(() => desk.removeLeg(0));
-    expect(desk.trade.positionId).toBe("pos_saved");
-    act(() => desk.addStrategy([{ contract: contract(6000, "call"), instruction: "buyToOpen", quantity: 1 }], false));
+    act(() => desk.addLeg(contract(6000, "call"), "buyToOpen"));
     act(() => desk.clearLegs());
     expect(desk.trade.positionId).toBe("pos_saved");
     expect(window.location.hash).toBe("#/builder?positionId=pos_saved");
-    await visit("#/orders");
-    await navigate(() => host.querySelector<HTMLAnchorElement>('nav [aria-label="Builder"]')!.click());
-    expect(window.location.hash).toBe("#/builder?positionId=pos_saved");
-    await click(host, "Live");
-    expect(desk.trade.positionId).toBe("pos_saved");
-    await click(host, "Paper");
-    expect(desk.trade.positionId).toBeNull();
-    expect(window.location.hash).toBe("#/builder");
     await visit("#/builder?positionId=pos_missing");
+    await act(() => flush());
     expect(host.querySelector('[role="alert"]')?.textContent).toContain("could not be found");
     expect(() => button(host, "Review order")).toThrow();
+  });
+
+  it("moves the drafted legs to a position chosen in the ticket", async () => {
+    const { api, desk } = await ready();
+    api.on("GET", routes.TRACKED_POSITIONS, () => [position({ positionId: "pos_other", name: "Other" })]);
+    const host = render(<App desk={desk} />);
+    await act(() => flush());
+    const choice = [...host.querySelectorAll("select")].find((each) => each.labels?.[0]?.textContent?.startsWith("Position"))!;
+    await navigate(() => {
+      choice.value = "pos_other";
+      choice.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(window.location.hash).toBe("#/builder?positionId=pos_other");
+    expect(desk.legs).toHaveLength(1);
+    await visit("#/builder");
+    await act(() => flush());
+    expect(desk.legs).toEqual([]);
+  });
+
+  it("asks before the drafted legs replace a position's own draft", async () => {
+    const { api, desk } = await ready();
+    api.on("GET", routes.TRACKED_POSITIONS, () => [position({ positionId: "pos_other", name: "Other" })]);
+    const host = render(<App desk={desk} />);
+    await visit("#/builder?positionId=pos_other");
+    await act(() => flush());
+    act(() => desk.addLeg(contract(5990, "put"), "buyToOpen"));
+    await visit("#/builder");
+    await act(() => flush());
+    const choice = [...host.querySelectorAll("select")].find((each) => each.labels?.[0]?.textContent?.startsWith("Position"))!;
+    act(() => {
+      choice.value = "pos_other";
+      choice.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(host.textContent).toContain("Replace the legs already drafted for this position?");
+    expect(window.location.hash).toBe("#/builder");
+    await navigate(() => desk.confirm(""));
+    await act(() => flush());
+    expect(window.location.hash).toBe("#/builder?positionId=pos_other");
+    expect(desk.legs.map((leg) => leg.order.symbol)).toEqual([contract(6000, "call").symbol]);
   });
 
   it("shows the working order's terms and requests cancellation from Orders", async () => {
@@ -1525,11 +1602,19 @@ describe("the navigation", () => {
   });
 
   it.each([null, "pos_fixture"])("handles a default change during a Live review for %s", async (positionId) => {
-    const { api, desk } = await ready();
+    const setup = await ready();
+    const { api, desk } = setup;
     const accounts = [{ id: "first", lastFour: "1234" }, { id: "second", lastFour: "9876" }];
     api.on("GET", routes.SCHWAB_ACCOUNTS, () => ({ accounts, defaultId: "first", locked: false }));
     api.on("POST", routes.SCHWAB_ACCOUNTS, () => ({ accounts, defaultId: "second", locked: false }));
-    act(() => desk.setTrade({ ...desk.trade, mode: "live", positionId }));
+    act(() => desk.setTrade({ mode: "live" }));
+    if (positionId) {
+      const tracked = position({ positionId, mode: "live" });
+      api.on("GET", routes.TRACKED_POSITIONS, () => [tracked]);
+      act(() => void desk.moveDraftTo(tracked));
+      await act(() => analyze(setup));
+      window.history.replaceState(null, "", `/#/builder?positionId=${positionId}`);
+    }
     const host = render(<App desk={desk} />);
     await click(host, "Review order");
     expect(host.textContent).toContain("Schwab account ending in 1234");
@@ -1540,7 +1625,7 @@ describe("the navigation", () => {
       choice.dispatchEvent(new Event("change", { bubbles: true }));
       await flush();
     });
-    await visit("#/builder");
+    await visit(positionId ? `#/builder?positionId=${positionId}` : "#/builder");
     const submit = [...host.querySelectorAll("button")].some((each) => each.textContent === "Submit live order");
     expect(submit).toBe(positionId !== null);
   });

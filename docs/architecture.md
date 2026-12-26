@@ -225,6 +225,18 @@ end the schedule, and jobs stop when the host does.
   terminal positions and expired option positions have their own states.
   Expired contracts stay visible in history
   and are excluded from closing tickets. Legacy dry-run rows have no simulated fill.
+- The host values a position from its fills. The list and `GET` responses carry a
+  summary (entry, exit, value, profit or loss, delta, theta, risk at entry) and,
+  for each order, its cash, leg prices and the closing legs of what is still
+  held of it. A close counts against the oldest order first, so the closing legs
+  of all orders add up to the position. An amount that rests on an unknown fill
+  or a missing mark is null.
+- `POST /v1/tracked-positions/analyze` prices a position's
+  [views](payoff.md#position-views), with or without the legs of a new order.
+- `POST /v1/tracked-positions/roll` returns the legs that close what a position,
+  or one of its orders, holds and open the same strikes at a later expiration of
+  the same option series. The nearest is used unless the request names a date.
+  An order holds four legs, so at most two can be rolled at once.
 - Assigned closing and adjustment tickets with closing legs require tracked fills
   and reserve those contracts while the order is pending. Related filled
   orders stay together once a closing order reserves or uses their fills.
@@ -258,5 +270,7 @@ market hours, account selection, position reads, and order refreshes across
 polling requests. Load option chains on demand. Analysis reports natural,
 midpoint, and passive prices per reduced unit when every leg has a usable
 bid and ask. Provide a payoff chart with projected date and IV controls, order
-preview and submission, order tracking, and leg views. The CLI also lists positions, order
+preview and submission, order tracking, and leg views. Prices from old quotes are
+marked `stale`: they can guide a limit, and a market order still requires live
+quotes. The CLI also lists positions, order
 history, and strategy groups.

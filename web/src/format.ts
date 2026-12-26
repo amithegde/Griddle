@@ -52,6 +52,9 @@ export function money(cents: number): string {
   return `${cents < 0 ? "−" : ""}$${dollars}`;
 }
 
+/** A gain or loss, always with its sign: `+$120`, `−$45.00`. */
+export const gain = (cents: number): string => `${cents > 0 ? "+" : ""}${money(cents)}`;
+
 export const bound = (value: PayoffBound): string =>
   value.kind === "unbounded" ? "Unlimited" : money(value.cents);
 
@@ -65,12 +68,32 @@ export const expiry = (key: ExpirationKey): string =>
 export const contractName = (contract: OptionContract): string =>
   `${strike(contract.strike)}${contract.right === "call" ? "C" : "P"}`;
 
-/** Display an OSI symbol from order history, where full contract metadata may be absent. */
-export function optionLabel(symbol: string): string {
+export interface OptionParts {
+  root: string;
+  /** YYYY-MM-DD. */
+  date: string;
+  right: "call" | "put";
+  strike: number;
+}
+
+/** What an OSI symbol says, for order history, where full contract metadata may be absent. */
+export function optionParts(symbol: string): OptionParts | null {
   const parts = /^(.+?)\s*(\d{2})(\d{2})(\d{2})([CP])(\d{8})$/.exec(symbol);
-  if (!parts) return symbol;
-  const [, root, year, month, day, right, thousandths] = parts;
-  return `${root?.trimEnd()} ${strike(Number(thousandths) * 10)}${right} · ${dayName(`20${year}-${month}-${day}`)} ’${year}`;
+  if (!parts) return null;
+  const [, root = "", year, month, day, right, thousandths] = parts;
+  return {
+    root: root.trimEnd(),
+    date: `20${year}-${month}-${day}`,
+    right: right === "C" ? "call" : "put",
+    strike: Number(thousandths) * 10,
+  };
+}
+
+export function optionLabel(symbol: string): string {
+  const option = optionParts(symbol);
+  if (!option) return symbol;
+  const { root, date, right } = option;
+  return `${root} ${strike(option.strike)}${right === "call" ? "C" : "P"} · ${dayName(date)} ’${date.slice(2, 4)}`;
 }
 
 /** Capitalizes host enum values for display. */

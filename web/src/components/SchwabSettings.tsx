@@ -4,6 +4,7 @@ import { DEFAULT_CALLBACK_URL, type AppCredentialsSource, type TokenStatus } fro
 import type { Desk } from "../desk";
 import { duration, time, title, UNKNOWN } from "../format";
 import { hasApp, renewable, renewalFailed, tokenSummary } from "../connection";
+import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { Checkbox, control, Field, Input } from "../ui/Field";
@@ -180,13 +181,16 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
   const hasSavedApp = saved && !unreadable;
   const showAppFields = !hasSavedApp || editingApp;
   const pending = desk.token?.signInExpiresAt != null;
+  const [summary, summaryTone] = tokenSummary(status, now);
   return (
     <>
       <AccountPicker key={`${status?.connectionId}:${status?.accessIssuedAt}`} desk={desk}
         connected={status?.connected === true} />
-      <Card label="Schwab connection" className="max-w-6xl">
-        <CardHeader title="Schwab connection" />
-        <div className="flex flex-col gap-3 p-4">
+      <Card label="Schwab connection">
+        <CardHeader title="Schwab connection">
+          <Badge tone={summaryTone}>{summary}</Badge>
+        </CardHeader>
+        <div className="flex flex-col gap-3 border-t border-line p-3">
         {status && signInLeft !== null && (
           <Callout tone="warn">
             <p>
@@ -210,13 +214,11 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
         )}
         <div
           data-columns
-          className="grid gap-4 *:flex *:min-w-0 *:flex-col *:gap-3 md:grid-cols-[1.25fr_1.05fr_0.8fr] md:divide-x md:divide-line md:*:not-last:pr-4"
+          className="grid gap-4 *:flex *:min-w-0 *:flex-col *:gap-3 @4xl:grid-cols-[1.2fr_1fr_1fr] @4xl:divide-x @4xl:divide-line @4xl:*:not-last:pr-4"
         >
           <section aria-label="Status">
-            <details className="border-b border-line pb-2">
-              <summary className="cursor-pointer py-1 font-medium">{tokenSummary(status, now)[0]} · Connection details</summary>
-              <Status token={status} now={now} />
-            </details>
+            <h3 className="font-medium">Status</h3>
+            <Status token={status} now={now} />
             {desk.token?.connected &&
               (confirming ? (
                 <Callout tone="warn">
@@ -263,6 +265,7 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
             )}
           </section>
           <section aria-label="Sign in">
+            <h3 className="font-medium">Sign in</h3>
             <form className={FORM} onSubmit={signIn} autoComplete="off">
               {status?.appCredentials === "entered" && signInLeft === null && (
                 <p className="text-sm text-pos">
@@ -392,6 +395,7 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
             )}
           </section>
           <section aria-label="Token">
+            <h3 className="font-medium">Move a token</h3>
             <form className={FORM} onSubmit={connect} autoComplete="off">
               <Field label="Import token">
                 <textarea

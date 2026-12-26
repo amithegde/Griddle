@@ -36,12 +36,9 @@ On the Builder page the legs and ticket column is 320 wide and stays in view whi
 ### Navigation
 - `Griddle` with its mark opens the default page. The navigation lists `Positions`, `Orders`, `Builder`, `Analytics`, `Jobs` and `Settings`. The current page is marked. Theme and Schwab controls sit at the bottom.
 - The button at the top or `Ctrl+B` collapses it from 216 to 56: the mark and icons, with tooltips. The browser remembers the choice; until then it starts collapsed below a 1280 window.
-- The URL fragment (`#/positions`, `#/builder`, `#/analytics`, `#/jobs`, `#/settings`) names the page, so reload and Back work. Any other fragment opens the default page, `Positions` until [Settings](#settings) names another.
-- `Positions` shows active positions first and offers Active and Closed filters. Cards show remaining contracts, working orders, and expandable order history. `Close all` builds a ticket for all eligible contracts, or select specific contracts to close. Unassigned orders expand below the cards and can be dropped onto a position.
-- `Add order` opens `#/builder?positionId=<id>`. Griddle reads the position from the ledger and attaches its symbol, trade mode, and strategy to the ticket. A new position ticket uses Day. A saved link works on reload and prompts before replacing another draft. Clearing legs or starting another order keeps the attachment. Changing the symbol, mode, or position updates the link.
-- `Orders` leads with working orders and supports status, symbol, and trade-mode filters. Rows show order type, limit if present, Day or GTC, fill progress, and the linked position. Use `Assign…` on an unassigned order, or `Import orders` to choose ET dates. `Cancel order` asks for confirmation on orders the host can cancel. A pending cancel stays visible while Schwab settles it.
-- `Analytics` shows captured contract marks and the latest captured quote for a selected position. Missing samples break the chart line.
-- Switching pages keeps the builder's state, strike scroll and ticket. The strategy dialog closes on leaving `Builder`. The not-connected banner, notices and confirmations show on every page.
+- The URL fragment (`#/positions`, `#/orders`, `#/builder`, `#/analytics`, `#/jobs`, `#/settings`) names the page, so reload and Back work. Any other fragment opens the default page, `Positions` until [Settings](#settings) names another.
+- [Positions](#positions), [Orders](#orders) and [Analytics](#analytics) read the ledger. `Builder` in the navigation always opens a new trade; a position's own builder is at `#/builder?positionId=<id>`.
+- Switching pages keeps the builder's state, strike scroll and ticket. The new trade and each position keep a draft of their own. The strategy dialog closes on leaving `Builder`. The not-connected banner, notices and confirmations show on every page.
 - Theme switch: a swatch per [theme](#3-themes), applied on click; collapsed, a menu.
 - Schwab button: opens the Schwab tab in Settings. A light says the state, pulsing green while access works, amber, red, or gray when unknown, with the text below beside it, or as its tooltip when collapsed.
 
@@ -56,6 +53,32 @@ On the Builder page the legs and ticket column is 320 wide and stays in view whi
 
 A working token is `pos`; `Not connected` and every failed state are `neg`. It is `warn` near expiry and after a renewal that got no answer or was refused while access still works.
 
+### Positions
+- Tabs: `Active` and `Closed`, with counts. Beside them a search by name or symbol, `Expand all`, `Create position` for an empty one, and `New trade`.
+- Filters: when it opened (closed, on `Closed`), whether it opened on the day of its nearest expiration (`0DTE`) or earlier (`Multi-day`), and trade mode. Sort by newest, nearest expiration or highest profit.
+- A row gives the symbol, name, state, mode, working orders, an unsent `Draft order`, the opening strategy and units, and in columns: days to expiration, entry debit or credit with the risk at entry, value, delta with theta, and profit or loss with its percent of the entry. A closed one shows days held, exit and realized result. Marks that are not live say so.
+- `Close all` builds an order for every held contract, up to four. `Add order` opens the position's builder.
+- An open row has the position ID with a copy button, and the tabs `Orders`, `Payoff`, `Prices` and `Settings` (strategy, order counts, risk at entry). `Orders` lists what is held, then the orders, working ones first. `Close legs` closes what is still held of one order.
+- `Payoff` draws `Position now`, `As opened` (all opening and adjustment orders) and `Closing orders`, each apart: opening and closing orders in one chart would cancel into a flat line.
+- Orders without a position are in a card below, to drop on a position or `Assign…`.
+- `#/positions?positionId=<id>` shows one position, open.
+
+### Orders
+- Tabs for all, working, filled and unassigned orders, with a symbol search and a mode filter. Working orders come first.
+- A row gives the role, strategy, status and mode, the terms (type, limit, Day or GTC), fill progress, time, a link to its position, the price per unit, and the total paid or received. It expands to a table of legs and the order's IDs and times. `~` marks a leg price taken from the quote at the order, where fills give none.
+- `Cancel order` asks first, on orders the host can cancel. A pending cancel stays visible while Schwab settles it. `Assign…` links an unassigned order to a position. `Import orders` reads a range of ET dates from Schwab.
+
+### Analytics
+- A list of positions, those holding contracts first, with their profit or loss. Beside it the selected position's payoffs and its captured contract marks. Missing samples break the line.
+
+### Position builder
+- At `#/builder?positionId=<id>` the header names the position and its mode in place of the symbol input, and `New trade` leaves for the builder without a position. Symbol, mode and strategy are the position's. A reload keeps the position.
+- `Position orders` groups its orders, each with its role, strategy, amount and legs: the fill, the price now, and a button that closes that leg alone. `Close` adds the closing legs of what is still held of the order. `Roll` closes them and opens the same strikes at the active expiration when that is later, else at the next one listed of the same option series. Pressing either twice adds nothing more. `Cancel` cancels a working order.
+- `New order` holds the legs added since: they are sent as one order of this position. A leg that trades against a held contract becomes a closing leg.
+- Dashed chips on the strike line are contracts the position holds.
+- A row above the payoff chooses what it shows: `Position now`, `With new order` (the default once the order leaves any contract), `New order only`, `As opened` or `Closing orders`. Only those that apply are listed. Figures, chart and table follow the choice.
+- Sending the order clears its legs and adds it to the position. A refused one stays a draft.
+
 ### Page header
 - The title and controls scope the page. The builder ticket and review show their chosen trade mode.
 - While the connected token gives no access, a solid red button opens the Schwab tab. It reads `Access token expired`, `Access token rejected`, `Renewal refused` or `Sign-in expired`. An expired access token the host can still renew does not show it.
@@ -66,7 +89,7 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 - `Builder | Chain` switches between the payoff with the strikes and the [chain](#chain-view-builder--chain).
 
 ### Schwab connection
-- The Schwab tab puts the default account first, then connection status, sign-in, and token transfer. Account labels show only the last four digits. Griddle uses the first linked account from Schwab until the user picks a default. The host saves the choice and shows the destination account in each Live order review.
+- The Schwab tab puts the default account first, then connection status, sign-in, and token transfer side by side. Account labels show only the last four digits. Griddle uses the first linked account from Schwab until the user picks a default. The host saves the choice and shows the destination account in each Live order review.
 - The default applies to new Live orders and positions without a strategy account override, brokerage holdings, and Schwab order imports. Existing Live positions and orders keep their account. A change to the applicable account setting requires a new review for an unsubmitted Live order using it.
 - When app credentials are saved, the dialog shows their saved status and `Connect with Schwab` can reuse them. `Change app credentials` opens App key and App secret. `Remember this connection (encrypted)` saves the grant and app credentials after Schwab accepts them, so the host can restore the connection and refresh it after a restart. It starts checked for a saved connection. `Forget saved credentials` removes the encrypted grant and app credentials.
 - `Refresh the access token automatically` (off by default) is the host's setting and applies on change. When on and the connected token cannot be refreshed, it says what is missing.
@@ -102,7 +125,7 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 - Spot is a glowing line in the feed's color. A pill on it gives the symbol and price beside a light that pulses while quotes are live: above the line, or below it when a leg is in the way. With legs on both sides it steps aside to the nearest free place, joined to the line, and is left out only when there is none.
 - Drag, wheel, trackpad or `←`/`→` pan, within the listed strikes. It opens centered on spot once per symbol and then keeps its place.
 - The strike under the pointer is marked. Clicking it (less than 4px of movement) opens the add menu: header `7450 · Dec 31`, then Buy Call, Sell Call, Buy Put, Sell Put, `Call` and `Put` as pills in the leg chips' colors, with that contract's bid and ask. Unlisted contracts are disabled. A choice adds one contract at the active expiry.
-- Leg chip `5975P`: a pill pointing at its strike, long above the line and short below, call green and put red, with an expiry badge `4/14` in the expiry color and the quantity when not 1 (`2x 5975P`). Chips that would overlap, dates included, are offset. Excluded legs are dimmed. `!` + tooltip when bid is 0 or the quote is stale. A chip out of view is pinned small at that edge, clear of the others; clicking it scrolls there and leaves the focus on the line.
+- Leg chip `5975P`: a pill pointing at its strike, long above the line and short below, call green and put red, with an expiry badge `4/14` in the expiry color and the quantity when not 1 (`2x 5975P`). Chips that would overlap, dates included, are offset. What the position holds is outlined in dashes and makes way for the legs. Excluded legs are dimmed. `!` + tooltip when bid is 0 or the quote is stale. A chip out of view is pinned small at that edge, clear of the others; clicking it scrolls there and leaves the focus on the line.
 - Drag a chip: snaps to strikes listed for the leg's own expiry, skipping a contract another leg holds on that side; stats and chart follow. It passes over the other legs, which keep their places until it is let go. A selection on another leg moves to the dragged one. Click opens the leg menu and selects the leg.
 
 ### Leg menu
@@ -160,7 +183,7 @@ Both menus open below their anchor, or above it, inside the window. Arrows, `Hom
 
 | State | UI | Next |
 |---|---|---|
-| Editing | Quantity, `Limit` or `Market`, price direction, clickable Bid/Mid/Ask for limits, `Day` or `GTC` for limits, and estimated cost. `Review order` shows why it is disabled. | Review |
+| Editing | Quantity, `Limit` or `Market`, price direction, clickable Bid/Mid/Ask for limits, `Day` or `GTC` for limits, and the net debit or credit. `Review order` shows why it is disabled. | Review |
 | Review | Read-only host ticket with reduced leg quantities, order type, limit or market estimate per reduced spread, time in force, net cost, risk, and warnings. Buttons `Back` and `Submit order`. | Submitting / Editing |
 | Submitting | "Submitting order…"; builder locked; closing the tab warns | Result |
 | Accepted | Order ID and status, `Cancel order` while the host allows it, and `New order`, which asks first while the order is open. The Orders page can manage working orders after leaving the Builder. | Editing |
@@ -170,17 +193,18 @@ Both menus open below their anchor, or above it, inside the window. Arrows, `Hom
 Rules:
 - The limit defaults to dollars per reduced spread when all legs have a common multiplier. `Points` switches to the broker premium without changing the price. For a 100 multiplier, $955 is 9.55 points. Quantity scales the total cost separately.
 - The host prices the actual buy and sell legs. An untouched limit follows the midpoint. Typing a price keeps its amount while `Auto` follows the host's direction. Selecting a direction or a Bid/Mid/Ask preset sets an explicit direction. A mixed-side spread with an unknown midpoint needs an explicit direction before review.
+- With old quotes, as while the market is closed, Bid/Mid/Ask are of those quotes and the limit starts empty: choose or type one to review. The review warns that the quotes are old.
 - Market orders use `Day` and require live bid and ask prices on every leg for review. The host shows a natural-price estimate. Paper fills use the reviewed estimate. Schwab determines the live fill price.
 - `New order` and removing all legs return the ticket to `Limit`.
-- Leaving Review: any leg/qty/price change, symbol switch, the host's review deadline, an order-mode or token change, or feed `Stale`/`Offline`. Say why.
+- Leaving Review: any leg/qty/price change, symbol switch, the host's review deadline, an order-mode or token change, or quotes that go old while the limit follows them. Say why.
 - One idempotency key per reviewed preview. A submission is marked in `localStorage` before it is sent; after a reload an unresolved one opens in Unknown.
 - Each reviewed leg starts with a pill: `BTO` or `BTC` in `pos`, `STO` or `STC` in `neg`, with the full wording as its tooltip.
-- The ticket puts mode, quantity, pricing, and time in force first. `Track as` groups the position, role, and strategy fields. Cost and `Review order` stay pinned at the bottom.
+- The ticket puts mode, quantity, pricing, and time in force first. `Track as` groups the position, role, and strategy fields; in a position only the role remains. Choosing a position moves the legs to its builder, and asks first when that would replace a draft there. The net debit or credit and `Review order` stay pinned at the bottom.
 - `Submit order` sits away from where `Review order` was (no double-click-through), is not focused by default, and has no single-key shortcut.
 - Primary button: accent. Do not color it by buy/sell for multi-leg orders.
 
 ### Jobs
-- Job cards stay beside the selected job's history when the content area has room. Each card shows the state, schedule, last result, next run (ET), and its controls. The automatic refresh setting on the Schwab tab also pauses and resumes `Token refresh`. A waiting job shows what it needs and disables `Run now`.
+- Job cards stay beside the selected job's history when the content area has room. Each card shows the state, schedule, last result, next run (ET), job ID, and its controls. The automatic refresh setting on the Schwab tab also pauses and resumes `Token refresh`. A waiting job shows what it needs and disables `Run now`.
 - `Edit schedule` opens in the card: the interval, in seconds for `Order tracking`, minutes for `Token refresh` and hours for `Telemetry cleanup`, with the host's range. A refusal shows the host's message and keeps what was typed.
 - `Position price capture` has a fixed three-minute interval. It waits for a Schwab connection and regular option market hours. Use History to see each capture's outcome and steps.
 - Pausing `Order tracking` asks first: order status and fills, and reconciliation of sends with unknown outcome, then update only when something lists orders.
@@ -188,7 +212,7 @@ Rules:
 - Read again every 3 s while the page is open. A failed read says that what is shown may be old.
 
 ### Settings
-- `General` (`#/settings/general`, also `#/settings`): the default page and theme apply on selection.
+- `General` (`#/settings/general`, also `#/settings`): the default page and the theme, from a small preview of each, apply on selection.
 - `Schwab` (`#/settings/schwab`): linked accounts and Schwab connection controls.
 - `Strategies` (`#/settings/strategies`): create or rename strategy labels, see position usage, and map each strategy to a linked Schwab account or the default. Old `#/strategies` bookmarks open this tab.
 - `Default page`: `Positions`, `Orders`, `Builder`, `Strategies` (in Settings), `Analytics` or `Jobs`. It opens when Griddle starts without a page in its address, and from `Griddle` in the navigation. A reload keeps the current page and tab.
@@ -260,6 +284,6 @@ Prices 2 dp; strikes without trailing zeros; money `$2,850` (cents only under $1
 - Fill and reject toasts; loading skeletons.
 
 ## 6. Not in v1
-Tracked-position P/L and Greeks · brokerage holdings and legacy strategy groups, available through the CLI · custom themes · candlesticks, indicators, order book, trades tape · expected move, greeks over price · optimizer, flow · saved/shared trades · stop, bracket, conditional order entry · modify-in-place · more than four legs and stock legs in the builder · multi-window, detachable or rearrangeable panels · watchlists, alerts, social, deposits/transfers · mobile/compact layout · tips and promo popups.
+Brokerage holdings and legacy strategy groups, available through the CLI · custom themes · candlesticks, indicators, order book, trades tape · expected move, greeks over price · optimizer, flow · saved/shared trades · stop, bracket, conditional order entry · modify-in-place · more than four legs and stock legs in the builder · multi-window, detachable or rearrangeable panels · watchlists, alerts, social, deposits/transfers · mobile/compact layout · tips and promo popups.
 
 The ticket selects Paper or Live and can carry a strategy, a position, and an order role. Paper books a simulated fill at the reviewed limit. A standalone paper opening requires a strategy and creates its position when submitted. A standalone Live order can be assigned from Orders. Pricing inputs are in [payoff.md](payoff.md).

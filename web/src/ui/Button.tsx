@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes } from "react";
+import type { AnchorHTMLAttributes, ButtonHTMLAttributes } from "react";
 
 import { Icon, type IconName } from "./Icon";
 import { cx } from "./tone";
@@ -21,6 +21,9 @@ const SIZES = {
   lg: "h-9 px-4 text-base",
 } as const;
 
+const SHAPE =
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full font-medium whitespace-nowrap transition-colors";
+
 export function Button({
   variant = "secondary",
   size = "sm",
@@ -37,7 +40,8 @@ export function Button({
     <button
       {...rest}
       className={cx(
-        "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full font-medium whitespace-nowrap transition-colors disabled:opacity-40 aria-pressed:bg-selected aria-pressed:text-ink",
+        SHAPE,
+        "disabled:opacity-40 aria-pressed:bg-selected aria-pressed:text-ink",
         VARIANTS[variant],
         SIZES[size],
         className,
@@ -46,6 +50,33 @@ export function Button({
       {icon && <Icon name={icon} />}
       {children}
     </button>
+  );
+}
+
+const LINKS = {
+  primary: "bg-primary text-on-primary hover:bg-primary-hover",
+  secondary: "border border-line-strong bg-surface text-ink hover:bg-hover",
+  soft: "bg-raised text-ink hover:bg-hover",
+} as const;
+
+/** Goes to another page, looking like a button. */
+export function ButtonLink({
+  variant = "secondary",
+  size = "sm",
+  icon,
+  className,
+  children,
+  ...rest
+}: AnchorHTMLAttributes<HTMLAnchorElement> & {
+  variant?: keyof typeof LINKS;
+  size?: keyof typeof SIZES;
+  icon?: IconName;
+}) {
+  return (
+    <a {...rest} className={cx(SHAPE, LINKS[variant], SIZES[size], className)}>
+      {icon && <Icon name={icon} />}
+      {children}
+    </a>
   );
 }
 

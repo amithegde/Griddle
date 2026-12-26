@@ -147,6 +147,34 @@ fn mock_server(
     (addr, task)
 }
 
+/// Answers one request with each response, in order.
+fn mock_answers(responses: Vec<Value>) -> (String, JoinHandle<Vec<Request>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let server_addr = addr.clone();
+    let task = thread::spawn(move || {
+        responses
+            .into_iter()
+            .map(|response| {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let request = read_request(&mut socket, &server_addr);
+                let body = response.to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                request
+            })
+            .collect()
+    });
+    (addr, task)
+}
+
 fn run(config: &TestConfig, args: &[&str], response: Value) -> (Output, Request) {
     let (addr, server) = mock_server("200 OK", String::new(), response.to_string());
     let output = config.cli(&addr, args).output().unwrap();
@@ -370,6 +398,205 @@ fn preview_and_analyze_forward_padded_and_compact_legs() {
             "valuationAt": 1000, "ivMultiplier": 1.5, "range": {"low": 68000000, "high": 70000000},
         })
     );
+}
+
+/// Two spreads opened by one order, and one contract more by another.
+fn position() -> Value {
+    let long = "SPXW  270115P06900000";
+    let short = "SPXW  270115P06800000";
+    let close = |symbol: &str, quantity: u32, instruction: &str| json!({"symbol": symbol, "quantity": quantity, "instruction": instruction});
+    let order = |id: &str, legs: Value| {
+        json!({"role": "opening", "closingLegs": legs, "order": {
+            "orderId": id, "ticket": ticket(), "submissionState": "accepted", "fills": []
+        }})
+    };
+    let held = |symbol: &str, quantity: i64, leg: Value| json!({"symbol": symbol, "quantity": quantity, "expired": false, "closingLeg": leg});
+    json!({
+        "positionId": "pos-1", "name": "Hedge", "symbol": "$SPX", "mode": "live",
+        "createdAt": 0, "state": "open",
+        "summary": {"units": 2, "entryDebitCents": 240000, "openedAt": 1_804_989_600_000_i64},
+        "contracts": [
+            held(short, -2, close(short, 2, "buyToClose")),
+            held(long, 3, close(long, 3, "sellToClose")),
+        ],
+        "orders": [
+            order("ord-1", json!([close(long, 2, "sellToClose"), close(short, 2, "buyToClose")])),
+            order("ord-2", json!([close(long, 1, "sellToClose")])),
+        ],
+    })
+}
+
+#[test]
+fn a_position_is_analyzed_with_the_legs_of_a_new_order() {
+    let config = TestConfig::new();
+    let (_, request) = run(
+        &config,
+        &[
+            "tracked-positions",
+            "analyze",
+            "--position-id",
+            "pos-1",
+            "--view",
+            "combined",
+            "--leg",
+            "sellToOpen,1,SPXW270115P06700000",
+            "--quantity",
+            "2",
+            "--limit-effect",
+            "credit",
+            "--limit-price",
+            "5000",
+            "--range-percent",
+            "4",
+        ],
+        json!({}),
+    );
+    assert_eq!(request.line, format!("POST {ANALYZE_POSITION} HTTP/1.1"));
+    assert_eq!(request.body["positionId"], "pos-1");
+    assert_eq!(request.body["view"], "combined");
+    assert_eq!(request.body["rangePercent"], 4.0);
+    assert_eq!(
+        request.body["draft"],
+        json!({
+            "legs": [{"symbol": "SPXW270115P06700000", "quantity": 1, "instruction": "sellToOpen"}],
+            "quantity": 2, "limit": {"effect": "credit", "price": 5000}
+        })
+    );
+    let (_, request) = run(
+        &config,
+        &["tracked-positions", "analyze", "--position-id", "pos-1"],
+        json!({}),
+    );
+    assert_eq!(request.body["draft"], Value::Null);
+}
+
+#[test]
+fn a_close_previews_the_hosts_closing_legs_in_the_positions_mode() {
+    let config = TestConfig::new();
+    let (output, _) = run(
+        &config,
+        &["tracked-positions", "--format", "table"],
+        json!([position()]),
+    );
+    let table = String::from_utf8(output.stdout).unwrap();
+    let row: Vec<_> = table.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(row[..5], ["pos-1", "Hedge", "$SPX", "live", "open"]);
+    assert_eq!(row[7], "240000");
+    assert_eq!(row[12], "2027-03-13 21:00 ET");
+
+    let all = json!([
+        {"symbol": "SPXW  270115P06800000", "quantity": 2, "instruction": "buyToClose"},
+        {"symbol": "SPXW  270115P06900000", "quantity": 3, "instruction": "sellToClose"},
+    ]);
+    let second =
+        json!([{"symbol": "SPXW  270115P06900000", "quantity": 1, "instruction": "sellToClose"}]);
+    for (order, legs) in [(None, all), (Some("ord-2"), second)] {
+        // The first answer lists positions and the second takes the preview.
+        let (addr, server) = mock_answers(vec![json!([position()]), json!({"previewId": "p"})]);
+        let mut args = vec![
+            "tracked-positions",
+            "preview-close",
+            "--position-id",
+            "pos-1",
+            "--limit-effect",
+            "credit",
+            "--limit-price",
+            "10000",
+        ];
+        args.extend(order.iter().flat_map(|id| ["--order-id", id]));
+        let output = config.cli(&addr, &args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests[1].line, format!("POST {ORDER_PREVIEW} HTTP/1.1"));
+        assert_eq!(requests[1].body["ticket"]["legs"], legs);
+        assert_eq!(
+            requests[1].body["trade"],
+            json!({"mode":"live","role":"closing","positionId":"pos-1","strategyId":null})
+        );
+    }
+
+    let market = [
+        "tracked-positions",
+        "preview-close",
+        "--position-id",
+        "pos-1",
+        "--market",
+    ];
+    let (addr, server) = mock_answers(vec![json!([position()]), json!({"previewId": "p"})]);
+    assert!(config.cli(&addr, &market).status().unwrap().success());
+    let ticket = &server.join().unwrap()[1].body["ticket"];
+    assert_eq!(ticket["execution"], "market");
+    assert_eq!(ticket["limit"], Value::Null);
+    // Without a price nothing is asked of the host.
+    let unpriced = config.cli("127.0.0.1:1", &market[..4]).output().unwrap();
+    assert_eq!(unpriced.status.code(), Some(2));
+
+    let mut unknown = position();
+    unknown["contracts"] = Value::Null;
+    for (listed, args, reason) in [
+        (position(), vec!["--position-id", "pos-9"], "no position"),
+        (
+            position(),
+            vec!["--position-id", "pos-1", "--order-id", "ord-9"],
+            "no order",
+        ),
+        (unknown, vec!["--position-id", "pos-1"], "incomplete"),
+    ] {
+        let (addr, server) = mock_answers(vec![json!([listed])]);
+        let mut command = vec!["tracked-positions", "preview-close", "--market"];
+        command.extend(args);
+        let output = config.cli(&addr, &command).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(reason), "{error}");
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn a_roll_previews_the_legs_the_host_chose() {
+    let config = TestConfig::new();
+    let leg = |symbol: &str, instruction: &str| {
+        let expiration = json!({"key": {"date": "2027-01-15", "root": "SPXW", "settlement": "pm"}});
+        json!({
+            "contract": {"symbol": symbol, "expiration": expiration, "strike": 69000000, "right": "put"},
+            "order": {"symbol": symbol, "quantity": 1, "instruction": instruction}
+        })
+    };
+    let close = leg("SPXW  270115P06900000", "sellToClose");
+    let open = leg("SPXW  270122P06900000", "buyToOpen");
+    let roll = json!({"expiration": open["contract"]["expiration"], "legs": [close, open]});
+    let (addr, server) = mock_answers(vec![json!([position()]), roll, json!({"previewId": "p"})]);
+    let args = [
+        "tracked-positions",
+        "preview-roll",
+        "--position-id",
+        "pos-1",
+        "--order-id",
+        "ord-2",
+        "--date",
+        "2027-01-22",
+        "--limit-effect",
+        "debit",
+        "--limit-price",
+        "10000",
+    ];
+    assert!(config.cli(&addr, &args).status().unwrap().success());
+    let requests = server.join().unwrap();
+    assert_eq!(requests[1].line, format!("POST {ROLL_POSITION} HTTP/1.1"));
+    assert_eq!(
+        requests[1].body,
+        json!({"positionId": "pos-1", "orderId": "ord-2", "date": "2027-01-22"})
+    );
+    assert_eq!(
+        requests[2].body["ticket"]["legs"],
+        json!([close["order"], open["order"]])
+    );
+    assert_eq!(requests[2].body["trade"]["role"], "adjustment");
 }
 
 #[test]

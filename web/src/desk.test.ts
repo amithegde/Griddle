@@ -35,7 +35,7 @@ describe("review and submit", () => {
     it(`starts a paper ticket after a ${status} live result`, async () => {
       const setup = await ready();
       const live = {
-        mode: "live", role: "adjustment", strategyId: "strat_previous", positionId: "pos_previous",
+        mode: "live", role: "adjustment", strategyId: "strat_previous",
       } as const;
       setup.desk.setTrade(live);
       setup.api.on("POST", routes.ORDER_SUBMIT, () => ({
@@ -43,7 +43,7 @@ describe("review and submit", () => {
           tradeMode: "live", status, submissionState: "accepted",
           brokerOrderId: "71", cancelable: status === "working",
         }),
-        positionId: live.positionId,
+        positionId: null,
       }));
       await setup.desk.review();
       await setup.desk.submit();
@@ -66,7 +66,7 @@ describe("review and submit", () => {
 
   it("clearing the legs discards the trade assignment", async () => {
     const { desk } = await ready();
-    desk.setTrade({ mode: "live", role: "closing", strategyId: "strat_previous", positionId: "pos_previous" });
+    desk.setTrade({ mode: "live", role: "closing", strategyId: "strat_previous" });
     desk.clearLegs();
     expect(desk.trade).toMatchObject({ mode: "paper", role: null, strategyId: null, positionId: null });
   });
@@ -280,7 +280,7 @@ describe("review and submit", () => {
     const credit = { effect: "credit", price: 95_500 } as const;
     const debit = { effect: "debit", price: 95_500 } as const;
     const price = (mid: typeof credit | typeof debit) => ({
-      ...analysis, market: { natural: mid, mid, passive: mid, bid: mid, ask: mid },
+      ...analysis, market: { natural: mid, mid, passive: mid, bid: mid, ask: mid, stale: false },
     });
     api.on("POST", routes.ANALYZE, () => price(credit));
     await analyze(setup);

@@ -74,6 +74,8 @@ struct Preview {
     #[serde(default)]
     routing: Option<crate::accounts::Routing>,
     order_type: OrderType,
+    #[serde(default)]
+    leg_marks: Vec<Option<api::Price>>,
 }
 
 fn preview_warnings(limit: &api::OrderLimit, market: Option<&api::PackageMarket>) -> Vec<String> {
@@ -82,6 +84,10 @@ fn preview_warnings(limit: &api::OrderLimit, market: Option<&api::PackageMarket>
         return vec!["Could not check against market with the available quotes".into()];
     };
     let mut warnings = Vec::new();
+    if market.stale {
+        warnings
+            .push("The limit was checked against old quotes, so the market may have moved".into());
+    }
     let opposite = matches!(
         (limit.effect, market.mid.effect),
         (Debit, Credit) | (Credit, Debit)
@@ -265,7 +271,7 @@ pub(crate) async fn preview(
         &session,
         &ticket,
         analysis::Options {
-            priced: true,
+            cost: analysis::Cost::Ticket,
             date: None,
             iv_multiplier: 1.0,
             span: None,
@@ -306,8 +312,14 @@ pub(crate) async fn preview(
                 .into(),
         );
     }
+    if let Some(id) = &trade.position_id
+        && let Some(warning) = crate::trades::holding_warning(&host, id, &ticket.api)?
+    {
+        warnings.push(warning.into());
+    }
     let preview = Preview {
         order_type,
+        leg_marks: result.leg_marks,
         response: api::OrderPreviewResponse {
             preview_id: Uuid::new_v4().to_string(),
             created_at,
@@ -647,7 +659,8 @@ pub(crate) async fn submit(
             broker_price: send.as_ref().and_then(|(_, wire)| wire.price.and_then(market::price)),
             submission_state: api::SubmissionState::Pending, status: None,
             raw_status: None, status_message: None, filled_quantity: None, remaining_quantity: None,
-            midpoint: None, average_fill_price: None, fills: Vec::new(), cancelable: false,
+            midpoint: None, average_fill_price: None, fill_effect: None, leg_marks: preview.leg_marks,
+            fills: Vec::new(), cancelable: false,
         };
         state.apply(&mut summary);
         if trade.mode == api::TradeMode::Paper {
@@ -656,7 +669,9 @@ pub(crate) async fn submit(
             summary.remaining_quantity = Some(0);
             let fill = summary.ticket.limit.as_ref()
                 .or(preview.response.market_estimate.as_ref()).ok_or_else(Failure::internal)?;
-            summary.average_fill_price = Some(fill.price);
+            let (price, effect) = (fill.price, fill.effect);
+            summary.average_fill_price = Some(price);
+            summary.fill_effect = summary.ticket.is_market().then_some(effect);
         }
         tx.execute("INSERT INTO order_intents(id, preview_id, idempotency_key, phase, state, account) VALUES(?1,?2,?3,?4,?5,?6)",
             params![id, input.preview_id, input.idempotency_key, state.phase(), json(&state)?, preview.account])?;
@@ -723,6 +738,25 @@ pub(crate) fn read_summary(db: &Connection, id: &str) -> Result<api::OrderSummar
     if summary.imported && summary.broker_order_type.as_deref() == Some("MARKET") {
         summary.ticket.execution = Some(api::OrderExecution::Market);
         summary.ticket.limit = None;
+    }
+    if summary.submission_state == api::SubmissionState::Paper
+        && summary.ticket.is_market()
+        && summary.fill_effect.is_none()
+    {
+        // Saved before the fill kept its direction, which its preview still has.
+        let preview: Option<String> = db
+            .query_row(
+                "SELECT body FROM previews JOIN order_intents ON preview_id=previews.id
+                 WHERE order_intents.id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        summary.fill_effect = preview
+            .map(|body| decode::<Preview>(&body))
+            .transpose()?
+            .and_then(|preview| preview.response.market_estimate)
+            .map(|fill| fill.effect);
     }
     if let Some((position_id, strategy_id, role)) = crate::trades::assignment(db, id)? {
         summary.position_id = Some(position_id);
@@ -1895,6 +1929,8 @@ fn imported_order(order: &broker::Order) -> Option<api::OrderSummary> {
         remaining_quantity: None,
         midpoint: None,
         average_fill_price: None,
+        fill_effect: None,
+        leg_marks: Vec::new(),
         fills: Vec::new(),
         cancelable: false,
     })

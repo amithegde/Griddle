@@ -368,6 +368,70 @@ pub enum JobCommand {
 #[derive(Subcommand)]
 pub enum TrackedPositionCommand {
     List,
+    /// One position with its orders, results and closing legs.
+    Show {
+        #[arg(long)]
+        position_id: String,
+    },
+    /// Value a position's payoffs, with or without the legs of a new order.
+    Analyze {
+        #[arg(long)]
+        position_id: String,
+        /// The host chooses one when this is omitted or unavailable.
+        #[arg(long, value_enum)]
+        view: Option<View>,
+        /// A leg of a new order. Repeat for each. Format is INSTRUCTION,QUANTITY,SYMBOL.
+        #[arg(long = "leg", value_parser = parse_leg)]
+        legs: Vec<OrderLeg>,
+        /// Strategy units of the new order. Defaults to 1.
+        #[arg(long, requires = "legs")]
+        quantity: Option<u32>,
+        #[command(flatten)]
+        limit: LimitInput,
+        /// Projected date from now (0) to the front expiration (100).
+        #[arg(long)]
+        date_percent: Option<f64>,
+        /// Percent either side of spot.
+        #[arg(long)]
+        range_percent: Option<f64>,
+        #[arg(long)]
+        iv_multiplier: Option<f64>,
+    },
+    /// Preview the order that closes what the position holds. Submit it with
+    /// `order submit`.
+    PreviewClose {
+        #[arg(long)]
+        position_id: String,
+        /// Close only what is still held of this order's opening legs.
+        #[arg(long)]
+        order_id: Option<String>,
+        #[command(flatten)]
+        limit: LimitInput,
+        /// Request a Day market order with no limit price.
+        #[arg(long, conflicts_with_all = ["limit_effect", "limit_price"])]
+        market: bool,
+        #[arg(long, value_parser = ["day", "gtc"], default_value = "day")]
+        time_in_force: String,
+    },
+    /// Preview the order that closes what is held and opens the same strikes at a
+    /// later expiration of the same option series.
+    PreviewRoll {
+        #[arg(long)]
+        position_id: String,
+        /// Roll only what is still held of this order.
+        #[arg(long)]
+        order_id: Option<String>,
+        /// Expiration to roll into, YYYY-MM-DD. Defaults to the next one listed.
+        #[arg(long)]
+        date: Option<String>,
+        #[command(flatten)]
+        limit: LimitInput,
+        /// Request a Day market order with no limit price.
+        #[arg(long, conflicts_with_all = ["limit_effect", "limit_price"])]
+        market: bool,
+        #[arg(long, value_parser = ["day", "gtc"], default_value = "day")]
+        time_in_force: String,
+    },
     /// Read recorded option leg prices, newest first.
     Prices {
         #[arg(long)]
@@ -439,11 +503,58 @@ pub struct TicketInput {
     /// Number of strategy units. Defaults to 1 with flags.
     #[arg(long)]
     quantity: Option<u32>,
+    #[command(flatten)]
+    limit: LimitInput,
+}
+
+#[derive(Args)]
+pub struct LimitInput {
     #[arg(long, requires = "limit_price", value_parser = ["debit", "credit", "even"])]
     limit_effect: Option<String>,
     /// Limit per strategy unit in fixed-point API units.
     #[arg(long, requires = "limit_effect", allow_negative_numbers = true)]
     limit_price: Option<Price>,
+}
+
+impl LimitInput {
+    pub fn read(self) -> Option<OrderLimit> {
+        self.limit_effect
+            .zip(self.limit_price)
+            .map(|(effect, price)| OrderLimit {
+                effect: match effect.as_str() {
+                    "debit" => PriceEffect::Debit,
+                    "credit" => PriceEffect::Credit,
+                    _ => PriceEffect::Even,
+                },
+                price,
+            })
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum View {
+    /// What the position holds now.
+    Current,
+    /// What its opening and adjustment orders built.
+    Entry,
+    /// Its closing orders on their own.
+    Closing,
+    /// The new order on its own.
+    Order,
+    /// The position once the new order fills.
+    Combined,
+}
+
+impl From<View> for griddle_api::PositionView {
+    fn from(value: View) -> Self {
+        match value {
+            View::Current => Self::Current,
+            View::Entry => Self::Entry,
+            View::Closing => Self::Closing,
+            View::Order => Self::Order,
+            View::Combined => Self::Combined,
+        }
+    }
 }
 
 impl TicketInput {
@@ -469,22 +580,11 @@ impl TicketInput {
         let symbol = self
             .symbol
             .ok_or_else(|| Failure::input("--symbol is required"))?;
-        let limit = self
-            .limit_effect
-            .zip(self.limit_price)
-            .map(|(effect, price)| OrderLimit {
-                effect: match effect.as_str() {
-                    "debit" => PriceEffect::Debit,
-                    "credit" => PriceEffect::Credit,
-                    _ => PriceEffect::Even,
-                },
-                price,
-            });
         Ok(TicketParts {
             symbol,
             legs: self.legs,
             quantity: self.quantity.unwrap_or(1),
-            limit,
+            limit: self.limit.read(),
             execution: None,
             time_in_force: None,
         })

@@ -36,6 +36,15 @@ for market and account commands. Never handle the token or app credentials.
   `assign --position-id ID --order-id ID [--role opening|adjustment|closing]`,
   or `set-strategy --position-id ID --strategy-id ID`. Use
   `prices --position-id ID [--limit N] [--before MS]` for recorded leg prices.
+- `griddle tracked-positions show --position-id ID` gives one position's
+  profit, orders, and each order's `closingLegs`. `analyze --position-id ID
+  [--view current|entry|closing|order|combined]` values its payoffs; add
+  `--leg` flags to test a new order against it. `preview-close --position-id ID
+  [--order-id ID]` previews the order that closes the position, or what is held
+  of one order, with `--limit-effect` and `--limit-price`, or `--market`.
+  `preview-roll` takes the same flags plus `[--date YYYY-MM-DD]` and moves up to
+  two held legs to that expiration, or to the next one listed.
+  Submit either result with `order submit`.
 - `griddle orders import --from YYYY-MM-DD [--to YYYY-MM-DD]` imports Schwab
   option orders. The end defaults to today, and dates are inclusive in ET.
 - `griddle jobs` lists IDs for `jobs history`, `run`, `schedule`, and `rename` with `--job ID`.

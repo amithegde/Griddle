@@ -191,33 +191,27 @@ pub(crate) async fn analyze(
     State(host): State<Host>,
     Body(request): Body<api::AnalyzeRequest>,
 ) -> Result<Json<api::AnalyzeResponse>> {
-    let iv_multiplier = request.iv_multiplier.unwrap_or(1.0);
-    if !pricing::IV_MULTIPLIERS.contains(&iv_multiplier) {
-        return Err(Failure::invalid("IV multiplier must be from 0.1 to 3.0"));
+    let mut options = scenario(
+        request.iv_multiplier,
+        request.date_percent,
+        request.range_percent,
+        request.table,
+    )?;
+    if let Some(at) = request.valuation_at {
+        if options.date.is_some() {
+            return Err(Failure::invalid("Invalid valuation date"));
+        }
+        options.date = Some(When::At(at));
     }
-    if request.table.is_some_and(|size| {
-        !(5..=41).contains(&size.rows) || size.rows % 2 == 0 || !(2..=16).contains(&size.columns)
-    }) {
-        return Err(Failure::invalid(
-            "A table needs an odd number of rows from 5 to 41 and 2 to 16 columns",
-        ));
+    if let Some(range) = request.range {
+        if options.span.is_some() || range.low < 0 || range.high <= range.low {
+            return Err(Failure::invalid("Invalid spot range"));
+        }
+        options.span = Some(Span::Bounds(range));
     }
-    if request
-        .range
-        .is_some_and(|range| range.low < 0 || range.high <= range.low)
-    {
-        return Err(Failure::invalid("Invalid spot range"));
+    if request.limit.is_some() {
+        options.cost = Cost::Ticket;
     }
-    let date = match (request.valuation_at, request.date_percent) {
-        (at, None) => at.map(When::At),
-        (None, Some(percent)) if (0.0..=100.0).contains(&percent) => Some(When::Percent(percent)),
-        _ => return Err(Failure::invalid("Invalid valuation date")),
-    };
-    let span = match (request.range, request.range_percent) {
-        (range, None) => range.map(Span::Bounds),
-        (None, Some(percent)) if (0.5..=20.0).contains(&percent) => Some(Span::Percent(percent)),
-        _ => return Err(Failure::invalid("Invalid spot range")),
-    };
     let ticket = normalize(api::OrderTicket {
         symbol: request.symbol,
         quantity: request.quantity,
@@ -231,28 +225,101 @@ pub(crate) async fn analyze(
         ),
         legs: request.legs,
     })?;
-    let requested = ticket
-        .api
-        .limit
-        .as_ref()
-        .filter(|_| request.limit.is_some());
-    let mut response = evaluate(
-        &host.session(),
-        &ticket,
-        Options {
-            priced: request.limit.is_some(),
-            date,
-            iv_multiplier,
-            span,
-            table: request.table,
-            chart: true,
-        },
-    )
-    .await?;
-    response.limit_vs_mid = requested
-        .zip(response.market.as_ref())
-        .and_then(|(limit, market)| signed(limit).checked_sub(signed(&market.mid)));
+    let mut response = evaluate(&host.session(), &ticket, options).await?;
+    if request.limit.is_some() {
+        response.limit_vs_mid = limit_vs_mid(&ticket, &response);
+    }
     Ok(Json(response))
+}
+
+/// How far the ticket's limit is above the package's midpoint.
+pub(crate) fn limit_vs_mid(ticket: &Ticket, value: &api::AnalyzeResponse) -> Option<i64> {
+    let limit = signed(ticket.api.limit.as_ref()?);
+    limit.checked_sub(signed(&value.market.as_ref()?.mid))
+}
+
+/// Checks a client's valuation choices. The cost is the legs' marks and the
+/// chart is included until the caller says otherwise.
+pub(crate) fn scenario(
+    iv_multiplier: Option<f64>,
+    date_percent: Option<f64>,
+    range_percent: Option<f64>,
+    table: Option<api::TableSize>,
+) -> Result<Options> {
+    let iv_multiplier = iv_multiplier.unwrap_or(1.0);
+    if !pricing::IV_MULTIPLIERS.contains(&iv_multiplier) {
+        return Err(Failure::invalid("IV multiplier must be from 0.1 to 3.0"));
+    }
+    if table.is_some_and(|size| {
+        !(5..=41).contains(&size.rows) || size.rows % 2 == 0 || !(2..=16).contains(&size.columns)
+    }) {
+        return Err(Failure::invalid(
+            "A table needs an odd number of rows from 5 to 41 and 2 to 16 columns",
+        ));
+    }
+    if date_percent.is_some_and(|percent| !(0.0..=100.0).contains(&percent)) {
+        return Err(Failure::invalid("Invalid valuation date"));
+    }
+    if range_percent.is_some_and(|percent| !(0.5..=20.0).contains(&percent)) {
+        return Err(Failure::invalid("Invalid spot range"));
+    }
+    Ok(Options {
+        cost: Cost::Marks,
+        date: date_percent.map(When::Percent),
+        iv_multiplier,
+        span: range_percent.map(Span::Percent),
+        table,
+        chart: true,
+    })
+}
+
+/// A position's net contracts as one package for [`evaluate`], with any number
+/// of legs. `quantity` is positive for long. None without a contract or when a
+/// quantity does not fit a leg.
+pub(crate) fn holdings(symbol: &str, contracts: &[api::NetContract]) -> Option<Ticket> {
+    let legs = contracts
+        .iter()
+        .map(|contract| {
+            Some(api::OrderLeg {
+                symbol: contract.symbol.clone(),
+                quantity: u32::try_from(contract.quantity.unsigned_abs())
+                    .ok()
+                    .filter(|quantity| *quantity > 0)?,
+                instruction: if contract.quantity > 0 {
+                    api::Instruction::BuyToOpen
+                } else {
+                    api::Instruction::SellToOpen
+                },
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|legs| !legs.is_empty())?;
+    let ticket = api::OrderTicket {
+        symbol: symbol.to_owned(),
+        quantity: 1,
+        limit: None,
+        execution: None,
+        time_in_force: api::TimeInForce::Day,
+        legs,
+    };
+    // Up to four legs can form a named strategy.
+    normalize(api::OrderTicket {
+        limit: Some(classification_limit(&ticket.legs)),
+        ..ticket.clone()
+    })
+    .ok()
+    .or(Some(Ticket {
+        api: ticket,
+        order_type: core::OrderType::NetDebit,
+        strategy: api::StrategyType::Custom,
+    }))
+}
+
+/// A leg's price from its quote: the midpoint, else the mark.
+pub(crate) fn leg_mark(quote: &api::Quote) -> Option<i64> {
+    core::quote_midpoint(quote.bid, quote.ask)
+        .or(quote.mark)
+        .filter(|mark| *mark > 0)
 }
 
 /// Debit positive, credit negative.
@@ -271,10 +338,22 @@ pub(crate) enum When {
     Percent(f64),
 }
 
+/// What the legs cost to enter.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Cost {
+    /// The legs' marks.
+    Marks,
+    /// The ticket's limit, or the executable side for a market order.
+    Ticket,
+    /// Cash already paid (positive) or received. No profit is known without it.
+    /// The legs are then holdings rather than an order, so the response has no
+    /// package market or limit pricing.
+    Paid(Option<core::Cash>),
+}
+
 /// What [`evaluate`] is asked to value.
 pub(crate) struct Options {
-    /// The ticket's limit is the entry cost. Otherwise the legs' marks are.
-    pub priced: bool,
+    pub cost: Cost,
     /// The projected curve's date, midway to the front expiry by default.
     pub date: Option<When>,
     pub iv_multiplier: f64,
@@ -327,9 +406,7 @@ async fn legs(
             .map_err(|_| Failure::invalid("Unsupported expiry instant"))?;
         let quote = quotes.get(&leg.symbol);
         let mid = quote.and_then(|quote| core::quote_midpoint(quote.bid, quote.ask));
-        let mark = mid
-            .or_else(|| quote.and_then(|quote| quote.mark))
-            .filter(|mark| *mark > 0);
+        let mark = quote.and_then(leg_mark);
         let american = info.exercise == core::ExerciseStyle::American;
         let marked_at = quote.and_then(|quote| quote.quote_at);
         output.push(Leg {
@@ -393,13 +470,14 @@ fn settlement_close(session: market::OptionSession, required: bool) -> Result<Op
     }
 }
 
+/// Values a ticket, or a position's net contracts as [`holdings`] gives them.
 pub(crate) async fn evaluate(
     session: &Session,
     ticket: &Ticket,
     options: Options,
 ) -> Result<api::AnalyzeResponse> {
     let Options {
-        priced,
+        cost,
         date,
         iv_multiplier: multiplier,
         span,
@@ -442,7 +520,10 @@ pub(crate) async fn evaluate(
         .iter()
         .all(|leg| leg.core.multiplier == cash_multiplier)
         .then_some(cash_multiplier);
-    let market = package_market(&ticket.api, &quotes);
+    let paid = matches!(cost, Cost::Paid(_));
+    let market = (!paid)
+        .then(|| package_market(&ticket.api, &quotes))
+        .flatten();
     let cash_at = |limit: &api::OrderLimit| {
         cash_multiplier
             .map(|multiplier| {
@@ -462,6 +543,7 @@ pub(crate) async fn evaluate(
                 .is_some_and(|quote| quote.feed == api::FeedStatus::Live)
         })
     });
+    let priced = cost == Cost::Ticket;
     let entry_price = if priced && ticket.api.is_market() {
         if cash_multiplier.is_none() {
             return Err(Failure::invalid(
@@ -477,7 +559,9 @@ pub(crate) async fn evaluate(
     } else {
         ticket.api.limit.as_ref().filter(|_| priced)
     };
-    let entry = if let Some(limit) = entry_price {
+    let entry = if let Cost::Paid(cash) = cost {
+        Ok(cash)
+    } else if let Some(limit) = entry_price {
         cash_at(limit)
     } else {
         legs.iter()
@@ -771,12 +855,14 @@ pub(crate) async fn evaluate(
             pricing::profit_probability(&bands, points(spot), front_years, rates, &smile)
         });
     }
-    let effects = limit_effects(&ticket.api.legs);
-    let limit_pricing = api::LimitPricing {
-        cash_multiplier,
-        direction_without_quotes: direction_without_quotes(ticket, &effects),
-        effects,
-    };
+    let limit_pricing = (!paid).then(|| {
+        let effects = limit_effects(&ticket.api.legs);
+        api::LimitPricing {
+            cash_multiplier,
+            direction_without_quotes: direction_without_quotes(ticket, &effects),
+            effects,
+        }
+    });
     Ok(api::AnalyzeResponse {
         as_of: Some(as_of),
         front_expiry_at: Some(front),
@@ -798,7 +884,8 @@ pub(crate) async fn evaluate(
             .and_then(|market| cash_at(&market.natural).ok().flatten())
             .map(core::cash_to_cents),
         market,
-        limit_pricing: Some(limit_pricing),
+        limit_pricing,
+        leg_marks: legs.iter().map(|leg| leg.market_price).collect(),
         limit_vs_mid: None,
         chance_of_profit,
         greeks,
@@ -916,13 +1003,13 @@ fn package_market(
 ) -> Option<api::PackageMarket> {
     let mut natural = Vec::with_capacity(ticket.legs.len());
     let mut passive = Vec::with_capacity(ticket.legs.len());
+    let mut stale = false;
     for leg in &ticket.legs {
         let quote = quotes.get(&leg.symbol)?;
-        if matches!(
-            quote.feed,
-            api::FeedStatus::Stale | api::FeedStatus::Offline
-        ) {
-            return None;
+        match quote.feed {
+            api::FeedStatus::Offline => return None,
+            api::FeedStatus::Stale => stale = true,
+            api::FeedStatus::Live | api::FeedStatus::Delayed | api::FeedStatus::Unknown => {}
         }
         let (bid, ask) = (quote.bid?, quote.ask?);
         core::quote_midpoint(Some(bid), Some(ask))?;
@@ -971,6 +1058,7 @@ fn package_market(
         passive,
         bid,
         ask,
+        stale,
     })
 }
 
@@ -1014,7 +1102,7 @@ fn parity_pairs(legs: &[Leg], front: i64) -> Vec<pricing::ParityPair> {
         .collect()
 }
 
-fn api_bound(cents: Option<api::MoneyCents>) -> api::PayoffBound {
+pub(crate) fn api_bound(cents: Option<api::MoneyCents>) -> api::PayoffBound {
     match cents {
         Some(cents) => api::PayoffBound::Finite { cents },
         None => api::PayoffBound::Unbounded,
