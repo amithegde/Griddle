@@ -99,6 +99,23 @@ export interface StrikeRow {
   put?: OptionChainResponse["contracts"][number];
 }
 
+function strikeRows(contracts: OptionChainResponse["contracts"]): StrikeRow[] {
+  const rows = new Map<number, StrikeRow>();
+  for (const entry of contracts) {
+    const { strike, right } = entry.contract;
+    const row = rows.get(strike) ?? { strike };
+    row[right] = entry;
+    rows.set(strike, row);
+  }
+  return [...rows.values()].sort((a, b) => a.strike - b.strike);
+}
+
+export interface ChainSnapshot {
+  rows: StrikeRow[];
+  capturedAt: number;
+  spot: number | null;
+}
+
 export type TicketState =
   | { kind: "editing" }
   | { kind: "previewing" }
@@ -502,18 +519,8 @@ export class Desk {
   }
 
   private applyChain(key: ExpirationKey, data: OptionChainResponse): void {
-    const rows = new Map<number, StrikeRow>();
-    for (const entry of data.contracts) {
-      const { strike, right } = entry.contract;
-      const row = rows.get(strike) ?? { strike };
-      row[right] = entry;
-      rows.set(strike, row);
-    }
     this.chainErrors.delete(keyId(key));
-    this.chains.set(
-      keyId(key),
-      [...rows.values()].sort((a, b) => a.strike - b.strike),
-    );
+    this.chains.set(keyId(key), strikeRows(data.contracts));
     this.underlying ??= data.underlyingQuote;
     for (const [id, target] of this.moves) {
       if (sameKey(target, key)) this.applyMove(id, target);
@@ -576,6 +583,25 @@ export class Desk {
   chainError(key: ExpirationKey): string | null {
     if (sameKey(key, this.activeExpiry)) return this.marketError;
     return this.chainErrors.get(keyId(key)) ?? null;
+  }
+
+  /** Reads a fresh chain for a strike decision that must stay steady across polls. */
+  async readChainSnapshot(key: ExpirationKey): Promise<ChainSnapshot | string> {
+    const epoch = this.chainEpoch;
+    try {
+      const data = await this.api.get<OptionChainResponse>(routes.OPTION_CHAIN, {
+        symbol: this.symbol,
+        ...key,
+      });
+      if (epoch !== this.chainEpoch) return "The option chain changed. Refresh deltas to try again.";
+      return {
+        rows: strikeRows(data.contracts),
+        capturedAt: data.capturedAt,
+        spot: data.underlyingQuote?.price ?? null,
+      };
+    } catch (error) {
+      return message(error);
+    }
   }
 
   private async pollQuotes(): Promise<void> {

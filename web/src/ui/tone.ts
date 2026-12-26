@@ -1,6 +1,6 @@
 // What a color says. Components take a tone, never a color.
 
-export type Tone = "pos" | "neg" | "warn" | "info" | "accent" | "muted" | "secondary";
+export type Tone = "pos" | "neg" | "warn" | "info" | "accent" | "muted" | "secondary" | "call" | "put";
 
 /** Joins class names, dropping what a condition left out. */
 export const cx = (...names: (string | false | null | undefined)[]): string =>
@@ -14,6 +14,8 @@ export const toneText: Record<Tone, string> = {
   accent: "text-accent",
   muted: "text-muted",
   secondary: "text-secondary",
+  call: "text-call",
+  put: "text-put",
 };
 
 export const toneSoft: Record<Tone, string> = {
@@ -24,4 +26,6 @@ export const toneSoft: Record<Tone, string> = {
   accent: "bg-accent/10 text-accent",
   muted: "bg-raised text-muted",
   secondary: "bg-raised text-secondary",
+  call: "bg-call text-on-chip",
+  put: "bg-put text-on-chip",
 };

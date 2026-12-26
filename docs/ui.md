@@ -85,6 +85,8 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 - Right: description, inputs, the resulting legs, then the host's net cost, max loss, max profit, chance of profit, breakevens and payoff for one unit, read again every 3 s.
 - Expiration starts at the active one. Strategies with two dates also take a later one, by default the first at least two weeks on in the same series.
 - Center price starts at spot and does not follow it. Strikes are the listed ones nearest the center plus whole multiples of the strike width, by default about 0.35% of the center in whole strike steps. A strike shared by legs is one they all list. When two strikes would coincide the dialog says so and adds nothing.
+- Delta matches the nearest reported magnitude for a near-expiration leg. Enter delta points from 0 to 100, so 30 targets a call delta of 0.30 or a put delta of −0.30. Choose the reference leg when there are several in the near expiration. The other legs keep the strategy's strike offsets and width. The dialog reads a fresh chain when entering Delta mode or changing the near expiration, shows the time it read the chain, and holds that snapshot until `Refresh deltas` is pressed. If there are no usable deltas, use center price or choose another expiration.
+- The leg preview labels each contract with a Call or Put pill.
 - `Add to builder`, or with legs present `Replace current legs` and `Add to current legs`. Adding joins a leg with the same contract and side, and is disabled, with a warning that names the contract or how many legs to remove, past four legs or when a current leg has the other side of a contract. Replacing resets the quantity, limit and what-if sliders. Either makes the near date the active expiry.
 
 ### Expirations

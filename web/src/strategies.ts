@@ -189,9 +189,56 @@ export interface Pick {
   quantity: number;
 }
 
+/** A decimal from 0 to 100 delta points, as an unsigned Greek in [0, 1]. */
+export function parseDeltaTarget(text: string): number | null {
+  const value = text.trim();
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) return null;
+  const points = Number(value);
+  return points <= 100 ? points / 100 : null;
+}
+
+function strikeBook(front: StrikeRow[], back: StrikeRow[]) {
+  const rowsAt = new Map<number, { front?: StrikeRow; back?: StrikeRow }>(
+    [...front, ...back].map((row) => [row.strike, {}]),
+  );
+  for (const row of front) rowsAt.get(row.strike)!.front = row;
+  for (const row of back) rowsAt.get(row.strike)!.back = row;
+  const at = (strike: number, part: Part) =>
+    rowsAt.get(strike)?.[part.back ? "back" : "front"]?.[part.right];
+  return { at, strikes: [...rowsAt.keys()] };
+}
+
 /**
- * The listed contracts closest to the strategy's strikes around `center`, or
- * null when two of its strikes would be one. Rows ascend by strike.
+ * A listed strike whose delta magnitude is closest to the target for the
+ * reference leg. A strike shared by legs must be listed for all of them.
+ * Missing or unusable deltas are skipped. A tie prefers the strike nearer
+ * spot when known. Null means there was no match.
+ */
+export function pickDeltaStrike(
+  { parts }: Strategy,
+  front: StrikeRow[],
+  back: StrikeRow[],
+  reference: Part,
+  target: number,
+  spot: number | null = null,
+): number | null {
+  const { at, strikes } = strikeBook(front, back);
+  const shared = parts.filter((part) => part.offset === reference.offset);
+  const candidates = strikes.flatMap((strike) => {
+    const quote = at(strike, reference)?.quote;
+    if (quote?.delta == null || quote.feed === "stale" || quote.feed === "offline") return [];
+    const magnitude = reference.right === "put" ? -quote.delta : quote.delta;
+    if (!(magnitude >= 0 && magnitude <= 1) || !shared.every((part) => at(strike, part))) return [];
+    return [{ strike, magnitude }];
+  });
+  if (spot !== null) candidates.sort((a, b) => Math.abs(a.strike - spot) - Math.abs(b.strike - spot));
+  return nearest(candidates, target, (candidate) => candidate.magnitude)?.strike ?? null;
+}
+
+/**
+ * The listed contracts nearest the strategy's strikes. `center` targets the
+ * reference offset, with the other strikes placed relative to it. Returns
+ * null when a strike is missing or would coincide with a different offset.
  */
 export function pickContracts(
   { parts }: Strategy,
@@ -199,34 +246,31 @@ export function pickContracts(
   back: StrikeRow[],
   center: number,
   width: number,
+  referenceOffset = 0,
 ): Pick[] | null {
-  const rowsAt = new Map([...front, ...back].map((row) => [row.strike, {} as Record<"front" | "back", StrikeRow>]));
-  for (const row of front) rowsAt.get(row.strike)!.front = row;
-  for (const row of back) rowsAt.get(row.strike)!.back = row;
-  const contractAt = (strike: number, part: Part) =>
-    rowsAt.get(strike)?.[part.back ? "back" : "front"]?.[part.right]?.contract;
+  const { at, strikes } = strikeBook(front, back);
 
   /** The nearest strike with every contract the strategy needs at `offset`. */
   const strikeFor = (offset: number, wanted: number) => {
     const needed = parts.filter((part) => part.offset === offset);
-    const strikes = [...rowsAt.keys()]
-      .filter((strike) => needed.every((part) => contractAt(strike, part)))
-      // A tie goes to the strike nearer the center.
-      .sort((a, b) => (offset < 0 ? b - a : a - b));
-    return nearest(strikes, wanted, (strike) => strike);
+    const available = strikes
+      .filter((strike) => needed.every((part) => at(strike, part)))
+      // A tie goes toward the reference strike.
+      .sort((a, b) => (offset < referenceOffset ? b - a : a - b));
+    return nearest(available, wanted, (strike) => strike);
   };
-  const middle = strikeFor(0, center);
+  const middle = strikeFor(referenceOffset, center);
   if (middle === undefined) return null;
   const chosen = new Map<number, number>();
   let last = -Infinity;
   for (const offset of [...new Set(parts.map((part) => part.offset))].sort((a, b) => a - b)) {
-    const strike = strikeFor(offset, middle + offset * width);
+    const strike = strikeFor(offset, middle + (offset - referenceOffset) * width);
     if (strike === undefined || strike <= last) return null;
     chosen.set(offset, strike);
     last = strike;
   }
   return parts.map((part) => ({
-    contract: contractAt(chosen.get(part.offset)!, part)!,
+    contract: at(chosen.get(part.offset)!, part)!.contract,
     instruction: part.quantity > 0 ? "buyToOpen" : "sellToOpen",
     quantity: Math.abs(part.quantity),
   }));

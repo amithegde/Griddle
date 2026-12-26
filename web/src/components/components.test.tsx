@@ -1729,7 +1729,7 @@ describe("the strategy dialog", () => {
       )!;
     act(() => item("Long Straddle").click());
     const legs = [...host.querySelectorAll('[aria-label="Resulting legs"] li')].map((each) => each.textContent);
-    expect(legs).toEqual(["Buy 16000P7/8", "Buy 16000C7/8"]);
+    expect(legs).toEqual(["Buy 16000Put7/8", "Buy 16000Call7/8"]);
     const before = api.sent("POST", routes.ANALYZE).length;
     await act(() => new Promise((resolve) => setTimeout(resolve, 200)));
     expect(api.sent("POST", routes.ANALYZE)).toHaveLength(before + 1);
@@ -1799,6 +1799,119 @@ describe("the strategy dialog", () => {
     expect(detail()).toContain("Enter a strike width.");
     choose("Long Straddle");
     expect(host.querySelectorAll('[aria-label="Resulting legs"] li')).toHaveLength(2);
+  });
+
+  it("previews and adds a spread at the typed delta, then allows choosing a different reference leg", async () => {
+    const { desk, api } = await ready();
+    api.on("GET", routes.OPTION_CHAIN, () => ({
+      symbol: "SPX",
+      expiration,
+      capturedAt: NOW,
+      underlyingQuote: quote("SPX"),
+      contracts: [[5980, -0.12], [5990, -0.27], [6000, -0.39], [6010, -0.52]].map(([strike, delta]) => {
+        const put = contract(strike!, "put");
+        return { contract: put, quote: quote(put.symbol, { delta, feed: "unknown" }) };
+      }),
+    }));
+    await desk.poll();
+    await flush();
+    const host = render(<App desk={desk} />);
+    await click(host, "Add strategy");
+    act(() =>
+      [...host.querySelectorAll<HTMLButtonElement>("[data-strategy]")]
+        .find((each) => each.textContent?.startsWith("Bull Put Spread"))!
+        .click(),
+    );
+    const legs = () => [...host.querySelectorAll('[aria-label="Resulting legs"] li')].map(
+      (row) => [row.querySelector("strong")?.textContent, row.querySelector("[data-badge]")?.textContent],
+    );
+    const enter = (label: string, value: string) => {
+      const input = field(host, label);
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    enter("Strike width", "10");
+    await click(host, "Delta");
+    enter("Delta target", "101");
+    expect(button(host, "Replace current legs").disabled).toBe(true);
+    expect(legs()).toEqual([]);
+    enter("Delta target", "28.5");
+    expect(legs()).toEqual([["5980", "Put"], ["5990", "Put"]]);
+    const match = field(host, "Match delta on");
+    act(() => {
+      match.value = "0";
+      match.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(legs()).toEqual([["5990", "Put"], ["6000", "Put"]]);
+    await click(host, "Center price");
+    expect(field(host, "Strike width").value).toBe("10");
+    await click(host, "Delta");
+    expect(field(host, "Delta target").value).toBe("28.5");
+    await click(host, "Replace current legs");
+    expect(desk.legs.map((leg) => leg.contract.symbol)).toEqual([
+      contract(5990, "put").symbol,
+      contract(6000, "put").symbol,
+    ]);
+  });
+
+  it("reads fresh deltas for a cached expiration and holds the preview until refreshed", async () => {
+    const { desk, api } = workspace();
+    const later = { ...expiration, key: { ...expiration.key, date: "2026-07-15" } };
+    api.on("GET", routes.EXPIRATIONS, () => ({ symbol: "SPX", expirations: [expiration, later] }));
+    let deltas = [0.3, 0.5];
+    let reject = false;
+    api.on<{ date: string }>("GET", routes.OPTION_CHAIN, ({ date }) => {
+      if (reject) throw new Error("down");
+      const expiry = date === later.key.date ? later : expiration;
+      return {
+        symbol: "SPX",
+        expiration: expiry,
+        capturedAt: NOW,
+        underlyingQuote: quote("SPX"),
+        contracts: [6000, 6010].map((strike, index) => {
+          const call = { ...contract(strike, "call"), expiration: expiry };
+          return { contract: call, quote: quote(call.symbol, { delta: deltas[index], feed: "unknown" }) };
+        }),
+      };
+    });
+    await desk.poll();
+    await flush();
+    desk.wantChains([later.key]);
+    await flush();
+    expect(desk.chainFor(later.key)[0]?.call?.quote?.delta).toBe(0.3);
+
+    deltas = [0.5, 0.3];
+    const host = render(<App desk={desk} />);
+    await click(host, "Add strategy");
+    const expirySelect = host.querySelector<HTMLSelectElement>('select[aria-label="Expiration"]')!;
+    await act(async () => {
+      expirySelect.value = "2026-07-15 SPXW pm";
+      expirySelect.dispatchEvent(new Event("change", { bubbles: true }));
+      await flush();
+    });
+    await click(host, "Delta");
+    const picked = () => host.querySelector('[aria-label="Resulting legs"] strong')?.textContent;
+    expect(picked()).toBe("6010");
+
+    deltas = [0.3, 0.5];
+    await act(async () => {
+      desk.selectExpiry(later.key);
+      await desk.poll();
+      await flush();
+    });
+    expect(desk.chainFor(later.key)[0]?.call?.quote?.delta).toBe(0.3);
+    expect(picked()).toBe("6010");
+    await click(host, "Refresh deltas");
+    expect(picked()).toBe("6000");
+
+    reject = true;
+    await click(host, "Refresh deltas");
+    expect(picked()).toBeUndefined();
+    expect(button(host, "Add to builder").disabled).toBe(true);
+    await click(host, "Center price");
+    expect(picked()).toBe("6000");
   });
 
   it("says so when the listed strikes cannot hold the strategy", async () => {

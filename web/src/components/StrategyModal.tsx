@@ -1,13 +1,14 @@
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 
 import type { AnalyzeResponse, ExpirationKey } from "../api.gen";
-import { keyId, sameKey, type Desk } from "../desk";
+import { keyId, sameKey, type ChainSnapshot, type Desk } from "../desk";
 import {
-  contractName,
+  clockTime,
   daysBetween,
   dayName,
   easternTime,
   limitPrice,
+  marketDate,
   parsePrice,
   shortDate,
   strike,
@@ -22,9 +23,12 @@ import {
   findStrategies,
   needsBack,
   OUTLOOKS,
+  parseDeltaTarget,
   pickContracts,
+  pickDeltaStrike,
   type Outlook,
   type Pick,
+  type Strategy,
 } from "../strategies";
 import { PayoffGraph } from "../charts/PayoffGraph";
 import { Badge } from "../ui/Badge";
@@ -34,6 +38,7 @@ import { Field, Input, Select } from "../ui/Field";
 import { Figures } from "../ui/Figures";
 import { Icon } from "../ui/Icon";
 import { Modal } from "../ui/Modal";
+import { Segmented, type Option } from "../ui/Segmented";
 import { cx, toneText, type Tone } from "../ui/tone";
 import { summary } from "./Stats";
 
@@ -41,6 +46,12 @@ const DEBOUNCE_MS = 150;
 const REFRESH_MS = 3_000;
 /** The category name that stays over the top of the list. */
 const HEADING_PX = 32;
+
+type StrikeTarget = "price" | "delta";
+const TARGETS: Option<StrikeTarget>[] = [
+  { value: "price", name: "Center price" },
+  { value: "delta", name: "Delta" },
+];
 
 const TONES: Record<Outlook, Tone> = {
   Bullish: "pos",
@@ -72,6 +83,32 @@ function useEstimate(desk: Desk, picks: Pick[] | null): AnalyzeResponse | string
   return estimate?.id === id ? estimate.result : null;
 }
 
+/** A snapshot belongs to one request, even when the user returns to an earlier expiry. */
+function useDeltaSnapshot(desk: Desk, key: ExpirationKey | null, enabled: boolean) {
+  const [revision, setRevision] = useState(0);
+  const symbol = desk.symbol;
+  const connection = desk.token?.connectionId;
+  const date = marketDate(desk.now());
+  const connected = desk.health?.auth.state === "authorized";
+  const request = useMemo(
+    () => enabled && connected && key ? { key, symbol, connection, date, revision } : null,
+    [enabled, connected, key, symbol, connection, date, revision],
+  );
+  const [read, setRead] = useState<{ request: typeof request; result: ChainSnapshot | string }>();
+  useEffect(() => {
+    if (!request) return;
+    let current = true;
+    void desk.readChainSnapshot(request.key).then((result) => {
+      if (current) setRead({ request, result });
+    });
+    return () => {
+      current = false;
+    };
+  }, [desk, request]);
+  const result = read?.request === request ? read.result : null;
+  return { result, connected, refresh: () => setRevision((value) => value + 1) };
+}
+
 export function StrategyModal({ desk, close }: { desk: Desk; close: () => void }) {
   const [query, setQuery] = useState("");
   const [outlook, setOutlook] = useState<Outlook | null>(null);
@@ -84,6 +121,14 @@ export function StrategyModal({ desk, close }: { desk: Desk; close: () => void }
   const [typed, setCenter] = useState<string | null>(null);
   const center = typed ?? (opened === null ? "" : limitPrice(opened));
   const [chosenWidth, setWidth] = useState<string | null>(null);
+  const [targetBy, setTargetBy] = useState<StrikeTarget>("price");
+  const [deltaText, setDelta] = useState("30");
+  const [chosenReference, setReference] = useState<number | null>(null);
+  const chooseStrategy = (next: Strategy) => {
+    if (next === strategy) return;
+    setStrategy(next);
+    setReference(null);
+  };
 
   const keys = desk.expirations?.map((item) => item.key) ?? [];
   // A listed choice stands; one that is gone or too early falls back.
@@ -95,42 +140,65 @@ export function StrategyModal({ desk, close }: { desk: Desk; close: () => void }
     ? null
     : (later.find((key) => sameKey(key, chosenBack)) ?? defaultBack(keys, front));
 
-  const wanted = [front, twoDates ? back : null].filter((key) => key !== null);
+  const deltaMode = targetBy === "delta";
+  const { result: deltaRead, connected, refresh: refreshDelta } = useDeltaSnapshot(desk, front, deltaMode);
+  const snapshot = typeof deltaRead === "object" ? deltaRead : null;
+  const wanted = [deltaMode ? null : front, twoDates ? back : null].filter((key) => key !== null);
   const wantedId = JSON.stringify(wanted);
   useEffect(() => desk.wantChains(JSON.parse(wantedId) as ExpirationKey[]), [desk, wantedId]);
   useEffect(() => () => desk.wantChains([]), [desk]);
 
-  const frontRows = desk.chainFor(front);
+  const frontRows = deltaMode ? (snapshot?.rows ?? []) : desk.chainFor(front);
   const backRows = desk.chainFor(twoDates ? back : null);
-  const target = parsePrice(center);
+  const references = strategy.parts
+    .map((part, index) => ({ part, index }))
+    .filter(({ part }) => !part.back);
+  const reference =
+    references.find(({ index }) => index === chosenReference) ??
+    references.find(({ part }) => part.offset === 0 && part.quantity < 0) ??
+    references.find(({ part }) => part.offset === 0) ??
+    references.find(({ part }) => part.quantity < 0) ??
+    references[0]!;
+  const delta = parseDeltaTarget(deltaText);
+  const referenceOffset = deltaMode ? reference.part.offset : 0;
+  const target = deltaMode
+    ? delta === null
+      ? null
+      : pickDeltaStrike(strategy, frontRows, backRows, reference.part, delta, snapshot?.spot ?? opened)
+    : parsePrice(center);
   const automatic = target ? defaultWidth(frontRows, target) : null;
-  const spaced = strategy.parts.some((part) => part.offset !== 0);
+  const spaced = strategy.parts.some((part) => part.offset !== referenceOffset);
   const width = !spaced ? 1 : chosenWidth === null ? automatic : parsePrice(chosenWidth);
   const missing = wanted.find((key) => desk.chainFor(key).length === 0);
-  const usable =
-    missing || (twoDates && !back) || !target || !width
-      ? null
-      : pickContracts(strategy, frontRows, backRows, target, width);
+  let problem: string | null = null;
+  if (!front) problem = "No expirations are listed.";
+  else if (twoDates && !back) problem = "No later expiration is listed.";
+  else if (deltaMode && !connected) problem = "Connect to Schwab to load deltas.";
+  else if (deltaMode && !snapshot) {
+    problem = typeof deltaRead === "string" ? deltaRead : "Loading deltas…";
+  }
+  else if (deltaMode && frontRows.length === 0) problem = "No strikes are listed for that expiration.";
+  else if (missing) {
+    problem = desk.hasChain(missing)
+      ? "No strikes are listed for that expiration."
+      : (desk.chainError(missing) ?? "Loading strikes…");
+  } else if (deltaMode && delta === null) problem = "Enter a delta from 0 to 100.";
+  else if (!target) {
+    problem = deltaMode ? "No matching strike has a usable delta." : "Enter a center price.";
+  } else if (!width) {
+    problem = chosenWidth === null ? "No listed strikes fit that target." : "Enter a strike width.";
+  }
+  const usable = !problem && target && width
+    ? pickContracts(strategy, frontRows, backRows, target, width, referenceOffset)
+    : null;
+  if (!problem && !usable) {
+    problem = deltaMode
+      ? "No listed strikes fit. Try another delta or strike width."
+      : "No listed strikes fit. Try another center or a larger width.";
+  }
   const result = useEstimate(desk, usable);
   const analysis = typeof result === "string" ? null : result;
 
-  const problem = !front
-    ? "No expirations are listed."
-    : twoDates && !back
-      ? "No later expiration is listed."
-      : missing
-        ? desk.hasChain(missing)
-          ? "No strikes are listed for that expiration."
-          : (desk.chainError(missing) ?? "Loading strikes…")
-        : !target
-          ? "Enter a center price."
-          : !width
-            ? chosenWidth === null
-              ? "No listed strikes fit that center."
-              : "Enter a strike width."
-            : !usable
-              ? "No listed strikes fit. Try another center or a larger width."
-              : null;
   const curve = analysis?.curves.find((each) => each.kind === "frontExpiry");
   const drawable = curve?.points.some((point) => point.profitLossCents !== null);
   const today = easternTime(desk.now()).date;
@@ -147,7 +215,7 @@ export function StrategyModal({ desk, close }: { desk: Desk; close: () => void }
     const to = at < 0 ? (by > 0 ? 0 : shown.length - 1) : at + by;
     const next = shown[to];
     if (!next) return;
-    setStrategy(next);
+    chooseStrategy(next);
     const row = event.currentTarget.querySelectorAll<HTMLElement>("[data-strategy]")[to];
     const list = row?.closest("[data-list]");
     if (row && list) {
@@ -172,8 +240,9 @@ export function StrategyModal({ desk, close }: { desk: Desk; close: () => void }
     value: ExpirationKey | null,
     choose: (key: ExpirationKey | null) => void,
   ) => (
-    <Field label={label} className="flex-[2]">
+    <Field label={label} className="grow-[2] basis-40">
       <Select
+        aria-label={label}
         value={value ? keyId(value) : ""}
         onChange={(event) =>
           choose(options.find((key) => keyId(key) === event.target.value) ?? null)
@@ -260,7 +329,7 @@ export function StrategyModal({ desk, close }: { desk: Desk; close: () => void }
                     key={each.name}
                     data-strategy
                     aria-pressed={each === strategy}
-                    onClick={() => setStrategy(each)}
+                    onClick={() => chooseStrategy(each)}
                     className="flex h-8 w-full items-center justify-between gap-2 rounded-md px-2 text-left whitespace-nowrap hover:bg-hover focus-visible:-outline-offset-2 aria-pressed:bg-selected aria-pressed:font-semibold"
                   >
                     <span>{each.name}</span>
@@ -290,18 +359,56 @@ export function StrategyModal({ desk, close }: { desk: Desk; close: () => void }
             </h2>
             <p className="text-secondary">{strategy.description}</p>
           </div>
-          <div className="flex gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Segmented label="Select strike by" options={TARGETS} value={targetBy} onChange={setTargetBy} />
+            {deltaMode && front && connected && (
+              <div className="flex items-center gap-2">
+                {snapshot && (
+                  <span className="text-xs text-muted">Chain read at {clockTime(snapshot.capturedAt)}</span>
+                )}
+                <Button size="xs" variant="soft" disabled={deltaRead === null} onClick={refreshDelta}>
+                  Refresh deltas
+                </Button>
+              </div>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-3">
             {dates(twoDates ? "Near expiration" : "Expiration", keys, front, setFront)}
             {twoDates && dates("Later expiration", later, back, setBack)}
-            <Field label="Center price" className="flex-1">
-              <Input
-                inputMode="decimal"
-                value={center}
-                onChange={(event) => setCenter(event.target.value)}
-              />
-            </Field>
+            {deltaMode ? (
+              <Field label="Delta target" hint="0–100. Use 30 for a 0.30 delta." className="grow basis-36">
+                <Input
+                  inputMode="decimal"
+                  value={deltaText}
+                  onChange={(event) => setDelta(event.target.value)}
+                />
+              </Field>
+            ) : (
+              <Field label="Center price" className="grow basis-28">
+                <Input
+                  inputMode="decimal"
+                  value={center}
+                  onChange={(event) => setCenter(event.target.value)}
+                />
+              </Field>
+            )}
+            {deltaMode && references.length > 1 && (
+              <Field label="Match delta on" className="grow basis-40">
+                <Select
+                  aria-label="Match delta on"
+                  value={reference.index}
+                  onChange={(event) => setReference(Number(event.target.value))}
+                >
+                  {references.map(({ part, index }) => (
+                    <option key={index} value={index}>
+                      {part.quantity > 0 ? "Buy" : "Sell"} {Math.abs(part.quantity)} {part.right} · leg {index + 1}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            )}
             {spaced && (
-              <Field label="Strike width" className="flex-1">
+              <Field label="Strike width" className="grow basis-28">
                 <Input
                   inputMode="decimal"
                   value={chosenWidth ?? (automatic ? strike(automatic) : "")}
@@ -321,7 +428,10 @@ export function StrategyModal({ desk, close }: { desk: Desk; close: () => void }
                   <span className={cx("text-left", buy ? "text-pos" : "text-neg")}>
                     {buy ? "Buy" : "Sell"} {quantity}
                   </span>
-                  <strong className="text-center font-semibold">{contractName(contract)}</strong>
+                  <span className="flex items-center justify-center gap-2">
+                    <strong className="font-semibold">{strike(contract.strike)}</strong>
+                    <Badge tone={contract.right}>{contract.right === "call" ? "Call" : "Put"}</Badge>
+                  </span>
                   <span className="text-right text-secondary">
                     {shortDate(contract.expiration.key.date, today)}
                   </span>

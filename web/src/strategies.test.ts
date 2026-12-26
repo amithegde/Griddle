@@ -9,11 +9,13 @@ import {
   findStrategies,
   needsBack,
   OUTLOOKS,
+  parseDeltaTarget,
   pickContracts,
+  pickDeltaStrike,
   type Outlook,
   type Pick,
 } from "./strategies";
-import { analyze, contract, flush, ready } from "./testing";
+import { analyze, contract, flush, quote, ready } from "./testing";
 
 const LATER: ExpirationKey = { date: "2026-07-15", root: "SPXW", settlement: "pm" };
 
@@ -119,6 +121,65 @@ describe("the strikes", () => {
     expect(defaultWidth(near, 60_000_000)).toBe(200_000);
     expect(defaultWidth(rows(range(10, 30, 1)), 200_000)).toBe(10_000);
     expect(defaultWidth([], 200_000)).toBeNull();
+  });
+});
+
+describe("delta targeting", () => {
+  it("converts delta points to a magnitude and refuses invalid input", () => {
+    expect(["0", " 30 ", "32.5", "100"].map(parseDeltaTarget)).toEqual([0, 0.3, 0.325, 1]);
+    expect(["", ".", "-30", "100.1", "3e1", "Infinity"].map(parseDeltaTarget)).toEqual(
+      Array(6).fill(null),
+    );
+  });
+
+  it("matches a put by magnitude and places the other leg relative to the selected leg", () => {
+    const strategy = named("Bull Put Spread");
+    const [wing, short] = strategy.parts;
+    const front = rows([5980, 5990, 6000, 6010]);
+    for (const [index, delta] of [-0.19, -0.31, -0.48, -0.7].entries()) {
+      const put = front[index]!.put!;
+      put.quote = quote(put.contract.symbol, { delta, feed: "unknown" });
+    }
+    const shortStrike = pickDeltaStrike(strategy, front, [], short!, 0.3);
+    expect(shortStrike).toBe(59_900_000);
+    expect(brief(pickContracts(strategy, front, [], shortStrike!, 100_000))).toEqual([
+      "+1 5980p",
+      "-1 5990p",
+    ]);
+    const wingStrike = pickDeltaStrike(strategy, front, [], wing!, 0.3);
+    expect(brief(pickContracts(strategy, front, [], wingStrike!, 100_000, wing!.offset))).toEqual([
+      "+1 5990p",
+      "-1 6000p",
+    ]);
+  });
+
+  it("matches only usable deltas at strikes shared by the legs at that offset", () => {
+    const strategy = named("Calendar Call Spread");
+    const [short] = strategy.parts;
+    const front = rows([5980, 5990, 6000, 6010, 6020, 6030]);
+    const back = rows([5990, 6000, 6010, 6020, 6030], true);
+    const deltas = [0.3, null, 0.3, -0.3, 0.36, 0.42];
+    for (const [index, delta] of deltas.entries()) {
+      const call = front[index]!.call!;
+      call.quote = quote(call.contract.symbol, { delta, feed: index === 2 ? "stale" : "live" });
+    }
+    const matched = pickDeltaStrike(strategy, front, back, short!, 0.3);
+    expect(matched).toBe(60_200_000);
+    expect(brief(pickContracts(strategy, front, back, matched!, 1))).toEqual([
+      "-1 6020c",
+      "+1 6020c later",
+    ]);
+    expect(pickDeltaStrike(strategy, front, back.slice(0, 3), short!, 0.3)).toBeNull();
+  });
+
+  it("prefers the strike nearer spot when both strikes report the same delta", () => {
+    const strategy = named("Short Put");
+    const front = rows([5980, 5990]);
+    for (const row of front) {
+      const put = row.put!;
+      put.quote = quote(put.contract.symbol, { delta: -0.1 });
+    }
+    expect(pickDeltaStrike(strategy, front, [], strategy.parts[0]!, 0.1, 60_000_000)).toBe(59_900_000);
   });
 });
 
