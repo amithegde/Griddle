@@ -15,8 +15,12 @@ function heading(confirmation: Confirmation): string {
       return `Cancel order ${confirmation.orderId}?`;
     case "legQuantity":
       return "Leg quantity";
-    case "leaveOrder":
-      return `Order ${confirmation.orderId} is still open. You can manage it on the Orders page. Start a new order?`;
+    case "leaveOrder": {
+      const [first, ...others] = confirmation.orderIds;
+      return others.length === 0
+        ? `Order ${first} is still open. You can manage it on the Orders page. Start a new order?`
+        : `${others.length + 1} orders are still open. You can manage them on the Orders page. Start a new order?`;
+    }
     case "reconciled":
       return "Have you verified the order status at Schwab?";
     case "pauseTracking":
@@ -30,12 +34,11 @@ export function Dialog({ desk }: { desk: Desk }) {
   const confirmation = desk.confirmation!;
   const prompt = confirmation.kind === "legQuantity";
   const cancelOrder = confirmation.kind === "cancel"
-    ? (desk.ticket.kind === "result" && desk.ticket.order.orderId === confirmation.orderId
-      ? desk.ticket.order : confirmation.order)
+    ? (desk.sentOrders.find((each) => each.orderId === confirmation.orderId) ?? confirmation.order)
     : null;
   const [input, setInput] = useState(() => {
     if (confirmation.kind === "legQuantity") {
-      return String(desk.legs[confirmation.index]?.order.quantity ?? "");
+      return String(desk.allLegs.find((leg) => leg.id === confirmation.leg)?.order.quantity ?? "");
     }
     return "";
   });

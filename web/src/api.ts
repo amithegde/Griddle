@@ -2,6 +2,8 @@ import { routes, type ApiError, type ErrorCode, type SessionResponse } from "./a
 
 export const READ_TIMEOUT_MS = 5_000;
 export const WRITE_TIMEOUT_MS = 15_000;
+/** The host works through a batch order by order, and Schwab may take its time over each. */
+export const BATCH_TIMEOUT_MS = 180_000;
 const SESSION_KEY = "griddle.session";
 
 export class HostError extends Error {
@@ -51,7 +53,8 @@ export class HttpApi implements Api {
   }
 
   post<T>(route: string, body: unknown): Promise<T> {
-    return this.request("POST", route, JSON.stringify(body), WRITE_TIMEOUT_MS);
+    const batch = route === routes.BATCH_PREVIEW || route === routes.BATCH_SUBMIT;
+    return this.request("POST", route, JSON.stringify(body), batch ? BATCH_TIMEOUT_MS : WRITE_TIMEOUT_MS);
   }
 
   delete<T>(route: string): Promise<T> {

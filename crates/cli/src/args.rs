@@ -78,6 +78,11 @@ pub enum Command {
         #[command(subcommand)]
         command: OrderCommand,
     },
+    /// Review and send several orders as one trade, up to eight of four legs each.
+    Batch {
+        #[command(subcommand)]
+        command: BatchCommand,
+    },
     Orders {
         #[command(subcommand)]
         command: OrdersCommand,
@@ -270,6 +275,62 @@ pub enum OrderCommand {
 }
 
 #[derive(Subcommand)]
+pub enum BatchCommand {
+    /// Value the payoff of all the orders together.
+    Analyze {
+        #[command(flatten)]
+        input: TicketsInput,
+        /// Value them with what this position holds.
+        #[arg(long)]
+        position_id: Option<String>,
+    },
+    /// Preview the orders. They are sent in the order given.
+    Preview {
+        #[command(flatten)]
+        input: TicketsInput,
+        #[arg(long, value_enum, default_value = "paper")]
+        mode: Mode,
+        #[arg(long)]
+        strategy_id: Option<String>,
+        /// Submitting creates a position without this.
+        #[arg(long)]
+        position_id: Option<String>,
+    },
+    /// Send a previewed batch. Live sending stops at the first order that Schwab
+    /// does not accept.
+    Submit {
+        #[arg(long)]
+        batch_id: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Args)]
+pub struct TicketsInput {
+    /// Read a JSON array of OrderTicket objects from a file or from stdin with '-'.
+    #[arg(long)]
+    tickets: PathBuf,
+}
+
+impl TicketsInput {
+    pub fn read(self) -> Result<Vec<OrderTicket>, Failure> {
+        serde_json::from_slice(&read_input(&self.tickets, "could not read the tickets")?)
+            .map_err(|_| Failure::input("the tickets are not a JSON array of order tickets"))
+    }
+}
+
+/// A file's bytes, or those of stdin for '-'.
+fn read_input(path: &std::path::Path, failure: &'static str) -> Result<Vec<u8>, Failure> {
+    if path.as_os_str() == "-" {
+        io::read_to_string(io::stdin()).map(String::into_bytes)
+    } else {
+        std::fs::read(path)
+    }
+    .map_err(|_| Failure::input(failure))
+}
+
+#[derive(Subcommand)]
 pub enum OrdersCommand {
     Open,
     /// Import orders entered in Schwab or thinkorswim using inclusive ET dates.
@@ -398,7 +459,8 @@ pub enum TrackedPositionCommand {
         iv_multiplier: Option<f64>,
     },
     /// Preview the order that closes what the position holds. Submit it with
-    /// `order submit`.
+    /// `order submit`. More than four contracts take several orders, previewed
+    /// with --market as a batch for `batch submit`.
     PreviewClose {
         #[arg(long)]
         position_id: String,
@@ -560,12 +622,7 @@ impl From<View> for griddle_api::PositionView {
 impl TicketInput {
     pub fn read(self) -> Result<TicketParts, Failure> {
         if let Some(path) = self.ticket {
-            let bytes = if path.as_os_str() == "-" {
-                io::read_to_string(io::stdin()).map(String::into_bytes)
-            } else {
-                std::fs::read(path)
-            }
-            .map_err(|_| Failure::input("could not read the ticket"))?;
+            let bytes = read_input(&path, "could not read the ticket")?;
             let ticket: OrderTicket = serde_json::from_slice(&bytes)
                 .map_err(|err| Failure::input(format!("invalid ticket JSON: {err}")))?;
             return Ok(TicketParts {

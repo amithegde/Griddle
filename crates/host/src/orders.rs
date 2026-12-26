@@ -29,6 +29,7 @@ const ADOPTION_LOOKBACK_MS: i64 = 2 * 60 * 1_000;
 const LATE_FILLS_MS: i64 = 15 * 60 * 1_000;
 pub(crate) const TRACKING_INTERVAL: Duration = Duration::from_secs(15);
 const LINKED_READS_PER_REFRESH: usize = 8;
+const REREAD_WAIT: Duration = Duration::from_secs(3);
 const SIGN_IN_NEEDED: &str = "Sign-in needed";
 
 /// The broker reads of one refresh that failed, by why. `log` hears of them
@@ -591,94 +592,242 @@ fn lifecycle_error(error: core::LifecycleError) -> Failure {
     }
 }
 
+pub(crate) fn check_key(key: &str) -> Result<()> {
+    if key.is_empty() || key.len() > 128 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(Failure::invalid("Invalid idempotency key"));
+    }
+    Ok(())
+}
+
+/// An order booked once, and what is left to do for it.
+pub(crate) struct Claimed {
+    pub summary: api::OrderSummary,
+    /// The Live order to send, with its account. Only a new claim has one.
+    send: Option<(String, broker::OrderRequest)>,
+    /// The phase of an order that this key had already claimed.
+    replayed: Option<&'static str>,
+}
+
+/// The account a preview was made for. None in Paper.
+pub(crate) fn preview_account(db: &Connection, id: &str) -> Result<Option<String>> {
+    let body: String = db.query_row("SELECT body FROM previews WHERE id=?1", [id], |row| {
+        row.get(0)
+    })?;
+    Ok(decode::<Preview>(&body)?.account)
+}
+
+/// The order that `key` claimed, if any.
+pub(crate) fn claimed(db: &Connection, key: &str) -> Result<Option<api::OrderSummary>> {
+    let id: Option<String> = db
+        .query_row(
+            "SELECT id FROM order_intents WHERE idempotency_key=?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    id.map(|id| read_summary(db, &id)).transpose()
+}
+
 pub(crate) async fn submit(
     State(host): State<Host>,
     Body(input): Body<api::SubmitOrderRequest>,
 ) -> Result<Json<api::SubmitOrderResponse>> {
-    if input.idempotency_key.is_empty()
-        || input.idempotency_key.len() > 128
-        || !input
-            .idempotency_key
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic())
-    {
-        return Err(Failure::invalid("Invalid idempotency key"));
-    }
+    check_key(&input.idempotency_key)?;
     let session = host.session();
-    let (summary, send, replayed) = host.0.db.write(|tx| {
-        let existing: Option<(String, String, String)> = tx.query_row(
+    let claimed = host.0.db.write(|tx| claim(tx, &session, &input, None))?;
+    let order = deliver(host, session, claimed, &input.preview_id).await?;
+    Ok(Json(api::SubmitOrderResponse {
+        position_id: order.position_id.clone(),
+        order,
+    }))
+}
+
+/// The batch that an order is booked for.
+pub(crate) struct Accepted<'a> {
+    /// Where an order goes whose preview named no position.
+    pub position: &'a str,
+    /// Previews have to be current at this time, not when their turn comes.
+    pub at: i64,
+    /// The batch's orders before this one, which trade none of the contracts it
+    /// closes. Their fills can still be unclear.
+    pub earlier: &'a [String],
+}
+
+/// Books a previewed order, once for its key and once for its preview.
+pub(crate) fn claim(
+    tx: &Connection,
+    session: &Session,
+    input: &api::SubmitOrderRequest,
+    batch: Option<&Accepted>,
+) -> Result<Claimed> {
+    let existing: Option<(String, String, String)> = tx
+        .query_row(
             "SELECT id, preview_id, state FROM order_intents WHERE idempotency_key = ?1",
             [&input.idempotency_key],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional()?;
-        if let Some((id, preview_id, state)) = existing {
-            let state: Persisted = decode(&state)?;
-            core::claim_preview(Some((preview_id == input.preview_id, state.into())), true, 0, 0, core::ExecutionMode::DryRun)
-                .map_err(lifecycle_error)?;
-            return Ok((read_summary(tx, &id)?, None, Some(state.phase())));
-        }
-        let body: String = tx.query_row("SELECT body FROM previews WHERE id = ?1", [&input.preview_id], |row| row.get(0))
-            .optional()?.ok_or_else(|| Failure::missing("Preview not found"))?;
-        let preview: Preview = decode(&body)?;
-        if preview.session != session.id {
-            return Err(Failure::stale("The Schwab token changed. Create a new preview."));
-        }
-        if let Some(routing) = &preview.routing {
-            routing.verify(tx, preview.response.trade.strategy_id.as_deref())?;
-        }
-        let already_claimed: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM order_intents WHERE preview_id = ?1)", [&input.preview_id], |row| row.get(0),
-        )?;
-        let time = now();
-        let trade = &preview.response.trade;
-        let mode = if trade.mode == api::TradeMode::Live { core::ExecutionMode::Live } else { core::ExecutionMode::DryRun };
-        let core::Claim::New(mut state) = core::claim_preview(None, already_claimed, preview.response.expires_at, time, mode)
-            .map_err(lifecycle_error)? else { return Err(Failure::internal()); };
-        if analysis::normalize(preview.response.ticket.clone())?.api != preview.response.ticket {
-            return Err(Failure::stale("Order units changed. Create a new preview."));
-        }
-        let strategy_id = crate::trades::validate(tx, trade, &preview.response.ticket, preview.account.as_deref())?;
-        if strategy_id != trade.strategy_id {
-            return Err(Failure::stale("The position's strategy changed. Create a new preview."));
-        }
-        let send = if mode == core::ExecutionMode::Live {
-            let account = preview.account.as_ref().ok_or_else(Failure::internal)?;
-            state = core::begin_send(state, time).map_err(lifecycle_error)?;
-            Some((account.clone(), broker_ticket(&preview.response.ticket, preview.response.strategy_type, preview.order_type)?))
-        } else { None };
-        let state = Persisted::from(state);
-        let id = crate::trades::id("ord");
-        let mut summary = api::OrderSummary {
-            order_id: id.clone(), ticket: preview.response.ticket, entered_at: Some(time),
-            strategy_type: Some(preview.response.strategy_type), broker_order_id: None,
-            trade_mode: trade.mode, imported: false,
-            position_id: trade.position_id.clone(), strategy_id, order_role: trade.role,
-            schwab_strategy_type: preview.response.schwab_strategy_type,
-            broker_order_type: send.as_ref().map(|(_, wire)| word(wire.order_type)),
-            broker_duration: send.as_ref().map(|(_, wire)| wire.duration.as_str().to_owned()),
-            broker_price: send.as_ref().and_then(|(_, wire)| wire.price.and_then(market::price)),
-            submission_state: api::SubmissionState::Pending, status: None,
-            raw_status: None, status_message: None, filled_quantity: None, remaining_quantity: None,
-            midpoint: None, average_fill_price: None, fill_effect: None, leg_marks: preview.leg_marks,
-            fills: Vec::new(), cancelable: false,
-        };
-        state.apply(&mut summary);
-        if trade.mode == api::TradeMode::Paper {
-            summary.status = Some(api::OrderStatus::Filled);
-            summary.filled_quantity = Some(summary.ticket.quantity);
-            summary.remaining_quantity = Some(0);
-            let fill = summary.ticket.limit.as_ref()
-                .or(preview.response.market_estimate.as_ref()).ok_or_else(Failure::internal)?;
-            let (price, effect) = (fill.price, fill.effect);
-            summary.average_fill_price = Some(price);
-            summary.fill_effect = summary.ticket.is_market().then_some(effect);
-        }
-        tx.execute("INSERT INTO order_intents(id, preview_id, idempotency_key, phase, state, account) VALUES(?1,?2,?3,?4,?5,?6)",
+        )
+        .optional()?;
+    if let Some((id, preview_id, state)) = existing {
+        let state: Persisted = decode(&state)?;
+        core::claim_preview(
+            Some((preview_id == input.preview_id, state.into())),
+            true,
+            0,
+            0,
+            core::ExecutionMode::DryRun,
+        )
+        .map_err(lifecycle_error)?;
+        return Ok(Claimed {
+            summary: read_summary(tx, &id)?,
+            send: None,
+            replayed: Some(state.phase()),
+        });
+    }
+    let body: String = tx
+        .query_row(
+            "SELECT body FROM previews WHERE id = ?1",
+            [&input.preview_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| Failure::missing("Preview not found"))?;
+    let mut preview: Preview = decode(&body)?;
+    if preview.response.trade.position_id.is_none() {
+        preview.response.trade.position_id = batch.map(|batch| batch.position.into());
+    }
+    if preview.session != session.id {
+        return Err(Failure::stale(
+            "The Schwab token changed. Create a new preview.",
+        ));
+    }
+    if let Some(routing) = &preview.routing {
+        routing.verify(tx, preview.response.trade.strategy_id.as_deref())?;
+    }
+    let already_claimed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM order_intents WHERE preview_id = ?1)",
+        [&input.preview_id],
+        |row| row.get(0),
+    )?;
+    let time = now();
+    let trade = &preview.response.trade;
+    let mode = if trade.mode == api::TradeMode::Live {
+        core::ExecutionMode::Live
+    } else {
+        core::ExecutionMode::DryRun
+    };
+    let core::Claim::New(mut state) = core::claim_preview(
+        None,
+        already_claimed,
+        preview.response.expires_at,
+        batch.map_or(time, |batch| batch.at),
+        mode,
+    )
+    .map_err(lifecycle_error)?
+    else {
+        return Err(Failure::internal());
+    };
+    if analysis::normalize(preview.response.ticket.clone())?.api != preview.response.ticket {
+        return Err(Failure::stale("Order units changed. Create a new preview."));
+    }
+    let strategy_id = crate::trades::validate(
+        tx,
+        trade,
+        &preview.response.ticket,
+        preview.account.as_deref(),
+        batch.map_or(&[], |batch| batch.earlier),
+    )?;
+    if strategy_id != trade.strategy_id {
+        return Err(Failure::stale(
+            "The position's strategy changed. Create a new preview.",
+        ));
+    }
+    let send = if mode == core::ExecutionMode::Live {
+        let account = preview.account.as_ref().ok_or_else(Failure::internal)?;
+        state = core::begin_send(state, time).map_err(lifecycle_error)?;
+        Some((
+            account.clone(),
+            broker_ticket(
+                &preview.response.ticket,
+                preview.response.strategy_type,
+                preview.order_type,
+            )?,
+        ))
+    } else {
+        None
+    };
+    let state = Persisted::from(state);
+    let id = crate::trades::id("ord");
+    let mut summary = api::OrderSummary {
+        order_id: id.clone(),
+        ticket: preview.response.ticket,
+        entered_at: Some(time),
+        strategy_type: Some(preview.response.strategy_type),
+        broker_order_id: None,
+        trade_mode: trade.mode,
+        imported: false,
+        position_id: trade.position_id.clone(),
+        strategy_id,
+        order_role: trade.role,
+        schwab_strategy_type: preview.response.schwab_strategy_type,
+        broker_order_type: send.as_ref().map(|(_, wire)| word(wire.order_type)),
+        broker_duration: send
+            .as_ref()
+            .map(|(_, wire)| wire.duration.as_str().to_owned()),
+        broker_price: send
+            .as_ref()
+            .and_then(|(_, wire)| wire.price.and_then(market::price)),
+        submission_state: api::SubmissionState::Pending,
+        status: None,
+        raw_status: None,
+        status_message: None,
+        filled_quantity: None,
+        remaining_quantity: None,
+        midpoint: None,
+        average_fill_price: None,
+        fill_effect: None,
+        leg_marks: preview.leg_marks,
+        fills: Vec::new(),
+        cancelable: false,
+    };
+    state.apply(&mut summary);
+    if trade.mode == api::TradeMode::Paper {
+        summary.status = Some(api::OrderStatus::Filled);
+        summary.filled_quantity = Some(summary.ticket.quantity);
+        summary.remaining_quantity = Some(0);
+        let fill = summary
+            .ticket
+            .limit
+            .as_ref()
+            .or(preview.response.market_estimate.as_ref())
+            .ok_or_else(Failure::internal)?;
+        let (price, effect) = (fill.price, fill.effect);
+        summary.average_fill_price = Some(price);
+        summary.fill_effect = summary.ticket.is_market().then_some(effect);
+    }
+    tx.execute("INSERT INTO order_intents(id, preview_id, idempotency_key, phase, state, account) VALUES(?1,?2,?3,?4,?5,?6)",
             params![id, input.preview_id, input.idempotency_key, state.phase(), json(&state)?, preview.account])?;
-        save_summary(tx, &summary)?;
-        summary.position_id = crate::trades::record(tx, &summary, time)?;
-        Ok((summary, send, None))
-    })?;
+    save_summary(tx, &summary)?;
+    summary.position_id = crate::trades::record(tx, &summary, time)?;
+    Ok(Claimed {
+        summary,
+        send,
+        replayed: None,
+    })
+}
+
+/// Sends a claimed Live order to Schwab, and returns it with the outcome. The
+/// send goes on when the caller does not wait for it.
+pub(crate) async fn deliver(
+    host: Host,
+    session: std::sync::Arc<Session>,
+    claimed: Claimed,
+    preview_id: &str,
+) -> Result<api::OrderSummary> {
+    let Claimed {
+        summary,
+        send,
+        replayed,
+    } = claimed;
     if let Some(phase) = replayed {
         tracing::info!(
             name: "order.replayed",
@@ -693,12 +842,12 @@ pub(crate) async fn submit(
             name: "order.submitted",
             {
                 "griddle.order.id" = summary.order_id.as_str(),
-                "griddle.preview.id" = input.preview_id.as_str()
+                "griddle.preview.id" = preview_id
             },
             "An order was submitted"
         );
     }
-    let order = if let Some((account, wire)) = send {
+    if let Some((account, wire)) = send {
         let id = summary.order_id.clone();
         let span = tracing::info_span!(
             "order.send",
@@ -714,14 +863,49 @@ pub(crate) async fn submit(
             host.send(&session, &id, &account, &wire).await
         };
         let task = tokio::spawn(task.instrument(span));
-        task.await.map_err(|_| Failure::internal())??
+        task.await.map_err(|_| Failure::internal())?
     } else {
-        summary
+        Ok(summary)
+    }
+}
+
+/// Whether Schwab took the order and has not ended it unfilled since.
+pub(crate) fn stands(order: &api::OrderSummary) -> bool {
+    order.submission_state == api::SubmissionState::Accepted
+        && (!terminal(order.status) || order.status == Some(api::OrderStatus::Filled))
+}
+
+/// Reads a sent order once, as Schwab can accept one and refuse it right after.
+/// A failed or slow read says nothing, so it leaves the order as it was: the
+/// next order of the trade is waiting.
+pub(crate) async fn reread(
+    host: &Host,
+    session: &Session,
+    order: api::OrderSummary,
+) -> Result<api::OrderSummary> {
+    let id = order.order_id.as_str();
+    let link: Option<(String, i64)> = host.0.db.read(|db| {
+        Ok(db
+            .query_row(
+                "SELECT account,broker_id FROM broker_links WHERE order_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    })?;
+    let Some((account, broker_id)) = link else {
+        return Ok(order);
     };
-    Ok(Json(api::SubmitOrderResponse {
-        position_id: order.position_id.clone(),
-        order,
-    }))
+    let read = session.broker.get_order(&account, broker_id);
+    let Ok(Ok(read)) = tokio::time::timeout(REREAD_WAIT, read).await else {
+        return Ok(order);
+    };
+    let (changed, order) = host
+        .0
+        .db
+        .write(|tx| Ok((observe(tx, id, &read)?, read_summary(tx, id)?)))?;
+    status_changed(id, changed);
+    Ok(order)
 }
 
 pub(crate) fn read_summary(db: &Connection, id: &str) -> Result<api::OrderSummary> {

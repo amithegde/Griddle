@@ -14,7 +14,7 @@ const weekdayName = new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone
 
 /** Days to expiry of the legs' and holdings' expiries, else of the active one. */
 function dayCounts(desk: Desk, expirations: Expiration[]): string {
-  const keys = [...desk.legs, ...desk.holdings].flatMap((each) =>
+  const keys = [...desk.allLegs, ...desk.holdings].flatMap((each) =>
     each.contract ? [each.contract.expiration.key] : [],
   );
   const wanted = keys.length > 0 ? keys : desk.activeExpiry ? [desk.activeExpiry] : [];

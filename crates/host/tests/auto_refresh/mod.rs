@@ -96,7 +96,7 @@ async fn a_version_1_database_gains_the_setting_and_keeps_its_rows() {
     assert_eq!(version(), 1);
 
     let app = fixture.router(&fixture.open(fixture.config.clone()));
-    assert_eq!(version(), 9);
+    assert_eq!(version(), 10);
     assert_eq!(status(&app, &fixture).await["autoRefresh"], false);
     assert_eq!(ok(&app, switch(&fixture, true)).await["autoRefresh"], true);
     let kept = db.query_row("SELECT id FROM previews", [], |row| row.get::<_, String>(0));
@@ -104,7 +104,7 @@ async fn a_version_1_database_gains_the_setting_and_keeps_its_rows() {
 
     // A database from a later version is left alone.
     drop(app);
-    db.pragma_update(None, "user_version", 10).unwrap();
+    db.pragma_update(None, "user_version", 11).unwrap();
     let later = Host::open(
         fixture.directory.path(),
         fixture.config.clone(),

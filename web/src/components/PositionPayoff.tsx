@@ -34,7 +34,7 @@ export function PositionPayoff({ desk, position }: { desk: Desk; position: Track
     let reading = false;
     const analyze = (view: PositionView | null) => {
       const request: AnalyzePositionRequest = {
-        positionId, view, draft: null, ivMultiplier: null, datePercent: 0, rangePercent: null, table: null,
+        positionId, view, drafts: [], ivMultiplier: null, datePercent: 0, rangePercent: null, table: null,
       };
       return desk.api.post<AnalyzePositionResponse>(routes.ANALYZE_POSITION, request);
     };

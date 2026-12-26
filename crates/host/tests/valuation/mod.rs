@@ -48,9 +48,14 @@ impl Paper {
     }
 
     async fn analyze(&self, view: Option<&str>, draft: Option<Value>) -> Value {
+        let drafts: Vec<_> = draft.into_iter().collect();
+        self.analyze_all(view, &drafts).await
+    }
+
+    async fn analyze_all(&self, view: Option<&str>, drafts: &[Value]) -> Value {
         let request = self.fixture.request(
             api::routes::ANALYZE_POSITION,
-            Some(json!({"positionId":self.position,"view":view,"draft":draft})),
+            Some(json!({"positionId":self.position,"view":view,"drafts":drafts})),
         );
         ok(&self.app, request).await
     }
@@ -151,7 +156,7 @@ async fn an_unknown_position_or_scenario_is_refused() {
             StatusCode::BAD_REQUEST,
         ),
         (
-            json!({"positionId":paper.position,"draft":{"legs":[],"quantity":1}}),
+            json!({"positionId":paper.position,"drafts":[{"legs":[],"quantity":1}]}),
             StatusCode::BAD_REQUEST,
         ),
     ] {

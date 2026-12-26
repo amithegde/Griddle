@@ -2,7 +2,7 @@ import { PayoffGraph } from "../charts/PayoffGraph";
 import type { Desk } from "../desk";
 import { gain, timeUntil, UNKNOWN } from "../format";
 import { MEASURES, measureScale, PLAIN } from "../measure";
-import { dated, payoffCurves, VIEWS } from "../payoff";
+import { dated, payoffCurves, VIEWS, VIEWS_OF_SEVERAL } from "../payoff";
 import { Card, CardHeader, Empty } from "../ui/Card";
 import { Icon } from "../ui/Icon";
 import { Segmented } from "../ui/Segmented";
@@ -15,6 +15,8 @@ function Views({ desk }: { desk: Desk }) {
   const valuation = desk.valuation;
   if (!valuation || valuation.view === null) return null;
   const closed = valuation.closedProfitLossCents;
+  const several = desk.placed.length > 1;
+  const names = several ? VIEWS_OF_SEVERAL : VIEWS;
   return (
     <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-line px-1.5 py-1">
       <Segmented
@@ -23,13 +25,13 @@ function Views({ desk }: { desk: Desk }) {
         onChange={(view) => desk.setPositionView(view)}
         options={valuation.views.map((value) => ({
           value,
-          name: VIEWS[value][0],
-          title: VIEWS[value][1],
+          name: names[value][0],
+          title: names[value][1],
         }))}
       />
       {closed !== null && (
         <span className="text-sm">
-          The new order closes the position for{" "}
+          {several ? "The new orders close" : "The new order closes"} the position for{" "}
           <strong className={cx("font-semibold", toneText[closed < 0 ? "neg" : "pos"])}>
             {gain(closed)}
           </strong>
@@ -58,7 +60,7 @@ export function Payoff({ desk }: { desk: Desk }) {
   const curves = analysis && !idle ? payoffCurves(analysis, now) : undefined;
   const curve = curves?.curve;
   const empty = idle
-    ? desk.legs.length === 0
+    ? desk.allLegs.length === 0
       ? "Add a strategy, or a leg from the strike line or the chain."
       : "Every leg is excluded."
     : (desk.shownError ??

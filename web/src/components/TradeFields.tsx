@@ -58,22 +58,25 @@ export function TradeFields({ desk }: { desk: Desk }) {
     position.mode === trade.mode && position.symbol === desk.symbol
   );
   const strategy = strategies.find((each) => each.strategyId === trade.strategyId);
-  const tracking = strategy?.name ?? (newPaperPosition ? "New paper position" : "Assign after submit");
+  // Several orders make one position, live as well, and the host tells each one's role.
+  const several = desk.placed.length > 1;
+  const tracking = strategy?.name
+    ?? (newPaperPosition ? "New paper position" : several ? "New position" : "Assign after submit");
   return <>
   <details className="rounded-md border border-line" open={expanded}
     onToggle={(event) => setExpanded(event.currentTarget.open)}>
     <summary className="cursor-pointer wrap-anywhere px-2 py-1.5 text-sm">
       <span className="text-secondary">Track as</span> <strong>{tracking}</strong>
-      {trade.role && <span className="text-muted"> · {title(trade.role)}</span>}
+      {trade.role && !several && <span className="text-muted"> · {title(trade.role)}</span>}
     </summary>
     <div className="flex flex-col gap-2 border-t border-line p-2">
-      <Field label="Order role">
+      {!several && <Field label="Order role">
         <Select value={trade.role ?? ""}
           onChange={(event) => desk.setTrade({ role: (event.target.value || null) as OrderRole | null })}>
           <option value="">{newPaperPosition ? "Opening (automatic)" : "Assign later"}</option>
           {ROLES.map((role) => <option key={role} value={role} disabled={newPaperPosition && role !== "opening"}>{title(role)}</option>)}
         </Select>
-      </Field>
+      </Field>}
     <Field label="Position">
       <Select value="" onChange={(event) => {
         const chosen = selectable.find((position) => position.positionId === event.target.value);
@@ -84,7 +87,7 @@ export function TradeFields({ desk }: { desk: Desk }) {
         if (desk.hasDraft(chosen.positionId)) desk.ask({ kind: "replaceTicket", apply });
         else apply();
       }}>
-        <option value="">{newPaperPosition ? "Create on submit" : "Assign later"}</option>
+        <option value="">{newPaperPosition || several ? "Create on submit" : "Assign later"}</option>
         {selectable.map((position) =>
           <option key={position.positionId} value={position.positionId}>{position.name} · {title(position.state)} · {position.positionId.slice(4, 12)}</option>
         )}

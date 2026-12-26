@@ -7,7 +7,7 @@ use griddle_api as api;
 use griddle_core as core;
 
 use crate::{
-    Body, Host, Result,
+    Body, Failure, Host, Result,
     analysis::{self, Cost, Ticket},
     market, now, orders, trades,
 };
@@ -168,6 +168,43 @@ fn share_holdings(orders: &mut [api::PositionOrder], contracts: &[api::PositionC
     }
 }
 
+/// The legs of each order that closes the position: one order while they fit,
+/// else one for each order that opened them. A close reserves its contract, so
+/// each is closed whole in one order.
+fn closing_orders(
+    orders: &[api::PositionOrder],
+    contracts: &[api::PositionContract],
+) -> Vec<Vec<api::OrderLeg>> {
+    const MOST_LEGS: usize = 4;
+    let legs: Vec<_> = contracts
+        .iter()
+        .filter_map(|contract| contract.closing_leg.clone())
+        .collect();
+    let together = || legs.chunks(MOST_LEGS).map(<[_]>::to_vec).collect();
+    if legs.len() <= MOST_LEGS {
+        return together();
+    }
+    let mut rest = legs.clone();
+    let mut closes: Vec<Vec<_>> = orders
+        .iter()
+        .map(|entry| {
+            let of_order = |leg: &mut api::OrderLeg| {
+                entry
+                    .closing_legs
+                    .iter()
+                    .any(|closing| closing.symbol == leg.symbol)
+            };
+            rest.extract_if(.., of_order).collect()
+        })
+        .filter(|legs: &Vec<_>| !legs.is_empty())
+        .collect();
+    closes.extend(rest.chunks(MOST_LEGS).map(<[_]>::to_vec));
+    if closes.len() > api::MAX_BATCH_ORDERS {
+        return together();
+    }
+    closes
+}
+
 /// Nets the filled orders it `includes`. None when none has filled or one's
 /// fills are unclear.
 fn net(
@@ -273,6 +310,7 @@ fn percent(profit: i64, entry: Option<i64>) -> Option<f64> {
 pub(crate) fn summarize(position: &mut api::TrackedPosition, clock: i64) {
     let held = position.contracts.as_deref().unwrap_or_default();
     share_holdings(&mut position.orders, held);
+    position.closing_orders = closing_orders(&position.orders, held);
     let orders = &position.orders;
     let entry = net(orders, builds);
     let exit = net(orders, |entry| !builds(entry));
@@ -471,10 +509,7 @@ impl Views {
 /// Decides which payoffs to offer. An opening and its close would cancel to a
 /// flat line, so the closing orders keep a payoff of their own, and a draft
 /// that closes everything gives a result instead of a combined payoff.
-fn views(
-    position: &api::TrackedPosition,
-    draft: Option<(&api::OrderTicket, Option<i64>)>,
-) -> Views {
+fn views(position: &api::TrackedPosition, draft: Option<&Net>) -> Views {
     let orders = &position.orders;
     let with_contracts = |net: &Net| !net.contracts.is_empty();
     let entry = net(orders, builds).filter(with_contracts);
@@ -495,29 +530,24 @@ fn views(
             debit: all.debit,
         })
         .filter(with_contracts);
-    let after = current
-        .as_ref()
-        .zip(draft)
-        .and_then(|(current, (ticket, cost))| {
-            let mut quantities: BTreeMap<&str, i64> = current
-                .contracts
-                .iter()
-                .map(|contract| (contract.symbol.as_str(), contract.quantity))
-                .collect();
-            for leg in &ticket.legs {
-                let change =
-                    trades::signed(leg.instruction, leg.quantity.checked_mul(ticket.quantity)?);
-                let sum = quantities.entry(&leg.symbol).or_default();
-                *sum = sum.checked_add(change)?;
-            }
-            Some(Net {
-                contracts: contracts(quantities),
-                debit: current
-                    .debit
-                    .zip(cost)
-                    .and_then(|(held, cost)| held.checked_add(cost)),
-            })
-        });
+    let after = current.as_ref().zip(draft).and_then(|(current, draft)| {
+        let mut quantities: BTreeMap<&str, i64> = current
+            .contracts
+            .iter()
+            .map(|contract| (contract.symbol.as_str(), contract.quantity))
+            .collect();
+        for contract in &draft.contracts {
+            let sum = quantities.entry(&contract.symbol).or_default();
+            *sum = sum.checked_add(contract.quantity)?;
+        }
+        Some(Net {
+            contracts: contracts(quantities),
+            debit: current
+                .debit
+                .zip(draft.debit)
+                .and_then(|(held, cost)| held.checked_add(cost)),
+        })
+    });
     let whole = position
         .contracts
         .iter()
@@ -551,6 +581,114 @@ fn views(
         default,
         closed_profit,
     }
+}
+
+/// The new orders under consideration, valued as one.
+pub(crate) struct Drafts {
+    net: Net,
+    /// A single draft, which can have a named strategy and a market of its own,
+    /// and whether it has a limit.
+    single: Option<(Ticket, bool)>,
+}
+
+impl Drafts {
+    /// None without a draft. Refuses drafts that cannot be one batch.
+    pub(crate) async fn read(
+        session: &crate::session::Session,
+        symbol: &str,
+        drafts: Vec<api::PositionDraft>,
+    ) -> Result<Option<Self>> {
+        if drafts.is_empty() {
+            return Ok(None);
+        }
+        let mut tickets = Vec::with_capacity(drafts.len());
+        for draft in drafts {
+            let priced = draft.limit.is_some();
+            let limit = draft
+                .limit
+                .unwrap_or_else(|| analysis::classification_limit(&draft.legs));
+            let ticket = analysis::normalize(api::OrderTicket {
+                symbol: symbol.to_owned(),
+                quantity: draft.quantity,
+                limit: Some(limit),
+                execution: None,
+                time_in_force: api::TimeInForce::Day,
+                legs: draft.legs,
+            })?;
+            tickets.push((ticket, priced));
+        }
+        crate::batches::check_together(tickets.iter().map(|(ticket, _)| &ticket.api))?;
+        let mut cash = Some(Vec::new());
+        for (ticket, priced) in &tickets {
+            let limit = ticket.api.limit.as_ref().filter(|_| *priced);
+            let cost = draft_cash(session, &ticket.api, limit).await;
+            cash = cash.zip(cost).map(|(mut cash, cost)| {
+                cash.push(cost);
+                cash
+            });
+        }
+        let net = Net {
+            contracts: ordered(tickets.iter().map(|(ticket, _)| &ticket.api))
+                .ok_or_else(|| Failure::invalid("Order quantity overflow"))?,
+            debit: cash.and_then(|cash| core::cash_total(&cash)),
+        };
+        let single = (tickets.len() == 1).then(|| tickets.pop()).flatten();
+        Ok(Some(Self { net, single }))
+    }
+
+    /// The payoff of the drafts on their own. Only a single draft has market
+    /// and limit fields.
+    pub(crate) async fn value(
+        &self,
+        session: &crate::session::Session,
+        symbol: &str,
+        mut options: analysis::Options,
+    ) -> Result<api::AnalyzeResponse> {
+        if let Some((ticket, priced)) = &self.single {
+            options.cost = if *priced { Cost::Ticket } else { Cost::Marks };
+            let mut value = analysis::evaluate(session, ticket, options).await?;
+            if *priced {
+                value.limit_vs_mid = analysis::limit_vs_mid(ticket, &value);
+            }
+            return Ok(value);
+        }
+        options.cost = paid(self.net.debit);
+        let ticket = analysis::holdings(symbol, &self.net.contracts)
+            .ok_or_else(|| Failure::invalid("Order quantity overflow"))?;
+        analysis::evaluate(session, &ticket, options).await
+    }
+}
+
+pub(crate) fn paid(cents: Option<i64>) -> Cost {
+    Cost::Paid(cents.and_then(|cents| core::cash_from_cents(cents).ok()))
+}
+
+/// The net contracts the tickets trade. None when a count overflows.
+pub(crate) fn ordered<'a>(
+    tickets: impl Iterator<Item = &'a api::OrderTicket>,
+) -> Option<Vec<api::NetContract>> {
+    let mut quantities = BTreeMap::<&str, i64>::new();
+    for ticket in tickets {
+        for leg in &ticket.legs {
+            let quantity =
+                trades::signed(leg.instruction, leg.quantity.checked_mul(ticket.quantity)?);
+            let sum = quantities.entry(&leg.symbol).or_default();
+            *sum = sum.checked_add(quantity)?;
+        }
+    }
+    Some(contracts(quantities))
+}
+
+/// Whether more calls are sold than bought, which loses without limit.
+pub(crate) fn uncovered(contracts: &[api::NetContract]) -> bool {
+    let calls: i128 = contracts
+        .iter()
+        .filter(|contract| {
+            market::osi(&contract.symbol).is_ok_and(|(_, parsed)| parsed.right == core::Right::Call)
+        })
+        .map(|contract| i128::from(contract.quantity))
+        .sum();
+    calls < 0
 }
 
 /// The draft's cash at its limit, or else at its legs' marks.
@@ -595,36 +733,9 @@ pub(crate) async fn analyze(
         .0
         .db
         .read(|db| trades::position(db, &request.position_id))?;
-    let priced = request
-        .draft
-        .as_ref()
-        .is_some_and(|draft| draft.limit.is_some());
-    let draft = request
-        .draft
-        .map(|draft| {
-            analysis::normalize(api::OrderTicket {
-                symbol: position.symbol.clone(),
-                quantity: draft.quantity,
-                limit: Some(
-                    draft
-                        .limit
-                        .unwrap_or_else(|| analysis::classification_limit(&draft.legs)),
-                ),
-                execution: None,
-                time_in_force: api::TimeInForce::Day,
-                legs: draft.legs,
-            })
-        })
-        .transpose()?;
     let session = host.session();
-    let cash = match &draft {
-        Some(draft) => {
-            let limit = draft.api.limit.as_ref().filter(|_| priced);
-            draft_cash(&session, &draft.api, limit).await
-        }
-        None => None,
-    };
-    let views = views(&position, draft.as_ref().map(|draft| (&draft.api, cash)));
+    let drafts = Drafts::read(&session, &position.symbol, request.drafts).await?;
+    let views = views(&position, drafts.as_ref().map(|drafts| &drafts.net));
     let list = views.list();
     let view = request
         .view
@@ -634,37 +745,17 @@ pub(crate) async fn analyze(
     let mut contracts = Vec::new();
     let mut analysis = None;
     if let Some(view) = view {
-        let package = match (view, &draft) {
-            (api::PositionView::Order, Some(draft)) => {
-                options.cost = if priced { Cost::Ticket } else { Cost::Marks };
-                contracts = draft
-                    .api
-                    .legs
-                    .iter()
-                    .filter_map(|leg| {
-                        let quantity = leg.quantity.checked_mul(draft.api.quantity)?;
-                        Some(api::NetContract {
-                            symbol: leg.symbol.clone(),
-                            quantity: trades::signed(leg.instruction, quantity),
-                        })
-                    })
-                    .collect();
-                None
-            }
-            _ => views.net(view).and_then(|net| {
-                contracts.clone_from(&net.contracts);
-                options.cost = Cost::Paid(
-                    net.debit
-                        .and_then(|cents| core::cash_from_cents(cents).ok()),
-                );
-                if net.debit.is_none() {
-                    warnings.push(
-                        "A price is missing, so this payoff's profit and loss is unknown".into(),
-                    );
-                }
-                analysis::holdings(&position.symbol, &net.contracts)
-            }),
+        let net = match (view, &drafts) {
+            (api::PositionView::Order, Some(drafts)) => Some(&drafts.net),
+            _ => views.net(view),
         };
+        if let Some(net) = net {
+            contracts.clone_from(&net.contracts);
+            if net.debit.is_none() {
+                warnings
+                    .push("A price is missing, so this payoff's profit and loss is unknown".into());
+            }
+        }
         if matches!(
             view,
             api::PositionView::Current | api::PositionView::Combined
@@ -678,18 +769,24 @@ pub(crate) async fn analyze(
                 "Expired contracts are left out, as their settlement value is not recorded".into(),
             );
         }
-        if let Some(ticket) = package.as_ref().or(draft.as_ref()) {
-            let mut value = analysis::evaluate(&session, ticket, options).await?;
-            if value.estimated && value.front_expiry_at.is_some_and(|front| front <= now()) {
-                warnings.push(
-                    "The nearer expiration has passed, so this payoff can no longer be modeled"
-                        .into(),
-                );
+        analysis = match (view, &drafts) {
+            (api::PositionView::Order, Some(drafts)) => {
+                Some(drafts.value(&session, &position.symbol, options).await?)
             }
-            if view == api::PositionView::Order && priced {
-                value.limit_vs_mid = analysis::limit_vs_mid(ticket, &value);
-            }
-            analysis = Some(value);
+            _ => match net.and_then(|net| analysis::holdings(&position.symbol, &net.contracts)) {
+                Some(ticket) => {
+                    options.cost = paid(net.and_then(|net| net.debit));
+                    Some(analysis::evaluate(&session, &ticket, options).await?)
+                }
+                None => None,
+            },
+        };
+        if analysis.as_ref().is_some_and(|value| {
+            value.estimated && value.front_expiry_at.is_some_and(|front| front <= now())
+        }) {
+            warnings.push(
+                "The nearer expiration has passed, so this payoff can no longer be modeled".into(),
+            );
         }
     }
     Ok(Json(api::AnalyzePositionResponse {
@@ -753,6 +850,7 @@ mod tests {
             state,
             contracts,
             orders,
+            closing_orders: Vec::new(),
             summary: Default::default(),
         };
         summarize(&mut position, CLOCK + 3 * 86_400_000);
@@ -945,18 +1043,76 @@ mod tests {
     }
 
     #[test]
+    fn a_position_closes_in_one_order_or_in_one_for_each_that_opened_it() {
+        let opening = |legs: &[(&str, Instruction, u32)]| {
+            filled(OrderRole::Opening, legs, 1, PriceEffect::Debit, 10_000)
+        };
+        let closes = |orders| -> Vec<Vec<_>> {
+            let position = position(orders);
+            let legs = |order: &Vec<api::OrderLeg>| {
+                let leg = |leg: &api::OrderLeg| (leg.symbol.clone(), leg.instruction, leg.quantity);
+                order.iter().map(leg).collect()
+            };
+            position.closing_orders.iter().map(legs).collect()
+        };
+        let sell = |symbol: &str| (symbol.to_owned(), Instruction::SellToClose, 1);
+        let short = |quantity| (HIGH.to_owned(), Instruction::BuyToClose, quantity);
+        assert_eq!(closes(vec![]), Vec::<Vec<_>>::new());
+        assert_eq!(
+            closes(vec![
+                vertical(1),
+                opening(&[(FAR, Instruction::BuyToOpen, 1)])
+            ]),
+            [[sell(NEAR), short(1), sell(FAR)]]
+        );
+        const PUTS: [&str; 3] = [
+            "SPXW  300118P04700000",
+            "SPXW  300118P04800000",
+            "SPXW  300118P04900000",
+        ];
+        let [low, middle, high] = PUTS.map(|put| (put, Instruction::BuyToOpen, 1));
+        // Both opened the short call. It is closed once, and whole.
+        assert_eq!(
+            closes(vec![
+                vertical(1),
+                opening(&[(HIGH, Instruction::SellToOpen, 1), low, middle, high]),
+            ]),
+            [
+                vec![sell(NEAR), short(2)],
+                PUTS.map(sell).into_iter().collect()
+            ]
+        );
+        // More orders than a batch takes are packed.
+        let strikes: Vec<_> = (1..=9)
+            .map(|n| format!("SPXW  300118P0{n}000000"))
+            .collect();
+        let singles = strikes
+            .iter()
+            .map(|put| opening(&[(put, Instruction::BuyToOpen, 1)]));
+        let sizes: Vec<_> = closes(singles.collect()).iter().map(Vec::len).collect();
+        assert_eq!(sizes, [4, 4, 1]);
+    }
+
+    #[test]
     fn a_draft_is_combined_when_it_opens_and_stands_alone_when_it_closes() {
         let position = position(vec![vertical(1)]);
-        let ticket = |legs: &[(&str, Instruction, u32)]| {
-            filled(OrderRole::Opening, legs, 1, PriceEffect::Debit, 10_000)
+        let draft = |legs: &[(&str, Instruction, u32)], debit| {
+            let ticket = filled(OrderRole::Opening, legs, 1, PriceEffect::Debit, 10_000)
                 .order
-                .ticket
+                .ticket;
+            Net {
+                contracts: ordered([&ticket].into_iter()).unwrap(),
+                debit,
+            }
         };
-        let roll = ticket(&[
-            (NEAR, Instruction::SellToClose, 1),
-            (FAR, Instruction::BuyToOpen, 1),
-        ]);
-        let rolled = views(&position, Some((&roll, Some(50_000))));
+        let roll = draft(
+            &[
+                (NEAR, Instruction::SellToClose, 1),
+                (FAR, Instruction::BuyToOpen, 1),
+            ],
+            Some(50_000),
+        );
+        let rolled = views(&position, Some(&roll));
         assert_eq!(rolled.default, Some(PositionView::Combined));
         assert_eq!(
             rolled.list(),
@@ -976,19 +1132,24 @@ mod tests {
         assert_eq!(held, [(HIGH, -1), (FAR, 1)]);
 
         // What a partial close leaves matters more than the close by itself.
-        let part = ticket(&[(HIGH, Instruction::BuyToClose, 1)]);
-        let partly = views(&position, Some((&part, Some(100_000))));
+        let part = draft(&[(HIGH, Instruction::BuyToClose, 1)], Some(100_000));
+        let partly = views(&position, Some(&part));
         assert_eq!(partly.default, Some(PositionView::Combined));
 
-        let exit = ticket(&[
-            (NEAR, Instruction::SellToClose, 1),
-            (HIGH, Instruction::BuyToClose, 1),
-        ]);
-        let closed = views(&position, Some((&exit, Some(-222_500))));
+        let exit = |debit| {
+            draft(
+                &[
+                    (NEAR, Instruction::SellToClose, 1),
+                    (HIGH, Instruction::BuyToClose, 1),
+                ],
+                debit,
+            )
+        };
+        let closed = views(&position, Some(&exit(Some(-222_500))));
         assert_eq!(closed.default, Some(PositionView::Order));
         assert_eq!(closed.list(), [PositionView::Current, PositionView::Order]);
         assert_eq!(closed.closed_profit, Some(-17_500));
-        let unpriced = views(&position, Some((&exit, None)));
+        let unpriced = views(&position, Some(&exit(None)));
         assert_eq!(unpriced.closed_profit, None);
     }
 

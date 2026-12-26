@@ -253,10 +253,10 @@ describe("review and submit", () => {
 
   it("follows the host midpoint until the limit is typed", async () => {
     const setup = await ready();
-    expect(setup.desk.limitText).toBe("1050.00");
+    expect(setup.desk.order.limitText).toBe("1050.00");
     setup.desk.setLimit("10.12345");
     await analyze(setup);
-    expect(setup.desk.limitText).toBe("10.12345");
+    expect(setup.desk.order.limitText).toBe("10.12345");
     expect(setup.desk.reviewReason).toBe("Enter a valid limit for the selected direction and unit.");
   });
 
@@ -264,9 +264,9 @@ describe("review and submit", () => {
     const { desk, api } = await ready();
     desk.setLimit("955");
     desk.setLimitUnit("points");
-    expect(desk.limitText).toBe("9.55");
+    expect(desk.order.limitText).toBe("9.55");
     desk.setLimitUnit("cash");
-    expect(desk.limitText).toBe("955.00");
+    expect(desk.order.limitText).toBe("955.00");
     await desk.review();
     expect(api.sent("POST", routes.ORDER_PREVIEW)).toMatchObject([
       { ticket: { quantity: 1, limit: { effect: "debit", price: 95_500 } } },
@@ -285,13 +285,13 @@ describe("review and submit", () => {
     api.on("POST", routes.ANALYZE, () => price(credit));
     await analyze(setup);
     desk.setLimit("955");
-    expect(desk.orderLimit).toEqual(credit);
+    expect(desk.order.orderLimit).toEqual(credit);
     api.on("POST", routes.ANALYZE, () => price(debit));
     await analyze(setup);
-    expect(desk.limitText).toBe("955");
-    expect(desk.orderLimit).toEqual(debit);
+    expect(desk.order.limitText).toBe("955");
+    expect(desk.order.orderLimit).toEqual(debit);
     desk.setPriceEffect("credit");
-    expect(desk.orderLimit).toEqual(credit);
+    expect(desk.order.orderLimit).toEqual(credit);
   });
 
   it("does not guess a direction for a priced spread when the package quotes are unavailable", async () => {
@@ -344,7 +344,7 @@ describe("review and submit", () => {
       const setup = await ready();
       setup.desk.setOrderExecution("market");
       remove(setup);
-      expect(setup.desk.orderExecution).toBe("limit");
+      expect(setup.desk.order.orderExecution).toBe("limit");
     });
   }
 });
@@ -408,7 +408,7 @@ describe("cancel", () => {
     const { setup, open } = await working();
     setup.desk.editAfterResult();
     expect(setup.desk.ticket.kind).toBe("result");
-    expect(setup.desk.confirmation).toEqual({ kind: "leaveOrder", orderId: open.orderId });
+    expect(setup.desk.confirmation).toEqual({ kind: "leaveOrder", orderIds: [open.orderId] });
     setup.desk.dismissConfirmation();
     expect(setup.desk.ticket.kind).toBe("result");
     setup.desk.editAfterResult();
@@ -521,21 +521,16 @@ describe("builder", () => {
     });
   });
 
-  it("keeps at most four legs and confirms before a symbol switch drops them", async () => {
+  it("confirms before a symbol switch drops the legs of every order", async () => {
     const setup = await ready();
-    for (const strike of [5995, 6000, 6005]) {
-      setup.desk.addLeg(contract(strike, "put"), "buyToOpen");
-    }
-    setup.desk.addLeg(contract(6005, "call"), "buyToOpen");
-    expect(setup.desk.legs).toHaveLength(4);
-    expect(setup.desk.notice?.text).toMatch("up to 4, so remove 1 first");
-
+    // The current order is empty, but the first is not.
+    setup.desk.addOrder();
     setup.desk.setSymbolInput("AAPL");
     setup.desk.loadSymbol();
     expect(setup.desk.symbol).toBe("SPX");
     setup.desk.confirm();
     expect(setup.desk.symbol).toBe("AAPL");
-    expect(setup.desk.legs).toEqual([]);
+    expect([setup.desk.allLegs, setup.desk.orders.length]).toEqual([[], 1]);
   });
 });
 

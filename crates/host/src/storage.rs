@@ -76,7 +76,7 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(2))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))?;
-        if !(0..=9).contains(&version) {
+        if !(0..=10).contains(&version) {
             return Err("Unsupported Griddle database version".into());
         }
         if version == 0 {
@@ -163,6 +163,18 @@ impl Store {
                      account TEXT NOT NULL
                  );
                  PRAGMA user_version = 9;",
+            )?;
+        }
+        if version < 10 {
+            tx.execute_batch(
+                "CREATE TABLE order_batches (
+                     id TEXT PRIMARY KEY NOT NULL,
+                     body TEXT NOT NULL,
+                     idempotency_key TEXT UNIQUE,
+                     position_id TEXT REFERENCES tracked_positions(id),
+                     stopped TEXT
+                 );
+                 PRAGMA user_version = 10;",
             )?;
         }
         tx.commit()?;

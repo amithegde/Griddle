@@ -41,10 +41,20 @@ for market and account commands. Never handle the token or app credentials.
   [--view current|entry|closing|order|combined]` values its payoffs; add
   `--leg` flags to test a new order against it. `preview-close --position-id ID
   [--order-id ID]` previews the order that closes the position, or what is held
-  of one order, with `--limit-effect` and `--limit-price`, or `--market`.
-  `preview-roll` takes the same flags plus `[--date YYYY-MM-DD]` and moves up to
+  of one order, with `--limit-effect` and `--limit-price`, or `--market`. More
+  than four contracts take several orders: `--market` previews them as a batch
+  for `batch submit`. `preview-roll` takes the same flags plus `[--date YYYY-MM-DD]` and moves up to
   two held legs to that expiration, or to the next one listed.
-  Submit either result with `order submit`.
+  Submit a single order with `order submit`.
+- `griddle batch` sends up to eight orders as one trade in one position, for
+  more than four legs. `--tickets FILE` (`-` for stdin) is a JSON array of
+  `OrderTicket`s in sending order. `batch analyze --tickets FILE
+  [--position-id ID]` values them together, `batch preview` takes the `--mode`,
+  `--strategy-id` and `--position-id` of `order preview`, and `batch submit
+  --batch-id ID --idempotency-key KEY` sends. Live stops at the first order not
+  accepted and exits nonzero, with the host's answer as `result` in the error.
+  It lists each order as `sent` or `unsent`. Preview only the refused and unsent
+  ones again, with its `positionId`.
 - `griddle orders import --from YYYY-MM-DD [--to YYYY-MM-DD]` imports Schwab
   option orders. The end defaults to today, and dates are inclusive in ET.
 - `griddle jobs` lists IDs for `jobs history`, `run`, `schedule`, and `rename` with `--job ID`.
@@ -78,7 +88,7 @@ stderr with `code`, `message`, and usually `traceId`.
 Exit codes are 0 for success, 2 for invalid input, 3 for configuration, 4 for
 transport, 5 for host API errors, 6 for an unexpected response or unavailable
 chain filter, 7 for an unknown order outcome, 8 for stdout errors, and 9 for an
-order submission or cancellation rejection.
+order submission or cancellation rejection, or a batch with an unsent order.
 
 ## Debug the host
 

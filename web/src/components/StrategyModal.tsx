@@ -229,7 +229,15 @@ export function StrategyModal({ desk, close }: { desk: Desk; close: () => void }
   };
   const adding = desk.legs.length > 0;
   const locked = !usable || !desk.health || desk.builderLocked;
-  const refusal = usable && adding ? desk.addRefusal(usable) : null;
+  const several = desk.orders.length > 1;
+  const current = several ? `order ${desk.orderNumber(desk.order)}` : "current legs";
+  const refusals = {
+    join: usable && adding ? desk.addRefusal(usable) : null,
+    order: usable && adding ? desk.orderRefusal(usable) : null,
+    replace: usable ? desk.replaceRefusal(usable) : null,
+  };
+  const refusal = refusals.order ?? refusals.join ?? refusals.replace;
+  const described = refusal ? "add-refusal" : undefined;
   const add = (replace: boolean) => {
     if (usable && desk.addStrategy(usable, replace)) close();
   };
@@ -273,19 +281,37 @@ export function StrategyModal({ desk, close }: { desk: Desk; close: () => void }
               {refusal}
             </span>
           )}
-          {adding && (
-            <Button
-              size="lg"
-              disabled={locked || refusal !== null}
-              aria-describedby={refusal ? "add-refusal" : undefined}
-              onClick={() => add(false)}
-            >
-              Add to current legs
-            </Button>
-          )}
-          <Button variant="primary" size="lg" disabled={locked} onClick={() => add(true)}>
-            {adding ? "Replace current legs" : "Add to builder"}
+          <Button
+            variant={adding ? "secondary" : "primary"}
+            size="lg"
+            disabled={locked || refusals.replace !== null}
+            aria-describedby={described}
+            onClick={() => add(true)}
+          >
+            {adding ? `Replace ${current}` : "Add to builder"}
           </Button>
+          {adding && (
+            <>
+              <Button
+                size="lg"
+                disabled={locked || refusals.join !== null}
+                aria-describedby={described}
+                onClick={() => add(false)}
+              >
+                Add to {current}
+              </Button>
+              <Button
+                variant="primary"
+                size="lg"
+                title="Sent with the others, as an order of its own"
+                disabled={locked || refusals.order !== null}
+                aria-describedby={described}
+                onClick={() => usable && desk.addStrategyOrder(usable) && close()}
+              >
+                Add as order {desk.orders.length + 1}
+              </Button>
+            </>
+          )}
         </>
       }
     >

@@ -213,7 +213,7 @@ describe("adding to the builder", () => {
     expect(desk.addStrategy(pick("Long Call Butterfly")!, true)).toBe(true);
     expect(desk.ticket.kind).toBe("editing");
     expect(desk.legs.map((leg) => leg.order.quantity)).toEqual([1, 2, 1]);
-    expect([desk.limitText, desk.quantityText, desk.manualEffect, desk.scenario.iv]).toEqual([
+    expect([desk.order.limitText, desk.order.quantityText, desk.order.manualEffect, desk.scenario.iv]).toEqual([
       "",
       "1",
       null,
@@ -230,10 +230,15 @@ describe("adding to the builder", () => {
     expect(desk.addStrategy(pick("Bull Call Spread")!, false)).toBe(true);
     expect(desk.legs.map((leg) => leg.order.quantity)).toEqual([2, 1]);
     expect(desk.addRefusal(pick("Iron Condor")!)).toBe(
-      "That would make 6 legs. An order holds up to 4, so remove 2 first.",
+      "That would make 6 legs. An order holds up to 4.",
     );
     expect(desk.addStrategy(pick("Iron Condor")!, false)).toBe(false);
     expect(desk.legs).toHaveLength(2);
+    // It fits as an order of its own unless that would trade against the first.
+    expect(desk.addStrategyOrder(pick("Long Straddle")!)).toBe(true);
+    expect(desk.orders.map((order) => order.legs.length)).toEqual([2, 2]);
+    expect(desk.addStrategyOrder(pick("Short Straddle")!)).toBe(false);
+    expect(desk.orderRefusal(pick("Short Straddle")!)).toMatch("Order 2 already trades");
   });
 
   it("refuses the other side of a contract already held, which no order can carry", async () => {

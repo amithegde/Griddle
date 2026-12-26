@@ -63,11 +63,13 @@ pub struct PositionDraft {
 #[serde(rename_all = "camelCase")]
 pub struct AnalyzePositionRequest {
     pub position_id: String,
-    /// The host chooses one when this is omitted or unavailable: with a draft
+    /// The host chooses one when this is omitted or unavailable: with drafts
     /// `combined`, or `order` when nothing would be left, and otherwise
     /// `current` or `entry`.
     pub view: Option<PositionView>,
-    pub draft: Option<PositionDraft>,
+    /// The new orders under consideration, valued together.
+    #[serde(default)]
+    pub drafts: Vec<PositionDraft>,
     pub iv_multiplier: Option<f64>,
     /// Valuation this far from now (0) to the front expiry (100).
     pub date_percent: Option<f64>,

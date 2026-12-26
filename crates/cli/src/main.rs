@@ -6,8 +6,8 @@ mod output;
 use std::{io::Write, process::ExitCode};
 
 use args::{
-    Cli, Command, GroupCommand, JobCommand, OrderCommand, OrdersCommand, StrategyCommand,
-    TelemetryCommand, TrackedPositionCommand,
+    BatchCommand, Cli, Command, GroupCommand, JobCommand, OrderCommand, OrdersCommand,
+    StrategyCommand, TelemetryCommand, TrackedPositionCommand,
 };
 use clap::{Parser, error::ErrorKind};
 use griddle_api::{routes::*, telemetry_routes, *};
@@ -24,6 +24,8 @@ struct Failure {
     message: String,
     status: Option<u16>,
     idempotency_key: Option<String>,
+    /// The host's answer, when it says what was done all the same.
+    result: Option<Box<serde_json::Value>>,
     /// Names the requests in the host's telemetry.
     trace_id: Option<String>,
 }
@@ -43,6 +45,7 @@ impl Failure {
             message: message.into(),
             status: None,
             idempotency_key: None,
+            result: None,
             trace_id: None,
         }
     }
@@ -66,6 +69,7 @@ impl Failure {
             message: error.message,
             status: None,
             idempotency_key: None,
+            result: None,
             trace_id: None,
         }
     }
@@ -110,6 +114,9 @@ impl Failure {
         }
         if let Some(key) = self.idempotency_key {
             body["idempotencyKey"] = json!(key);
+        }
+        if let Some(result) = self.result {
+            body["result"] = *result;
         }
         if let Some(trace_id) = self.trace_id {
             body["traceId"] = json!(trace_id);
@@ -283,6 +290,73 @@ async fn execute(
             };
             (value, None)
         }
+        Command::Batch { command } => {
+            let value = match command {
+                BatchCommand::Analyze { input, position_id } => {
+                    let tickets = input.read()?;
+                    let symbol = tickets
+                        .first()
+                        .map(|ticket| ticket.symbol.clone())
+                        .ok_or_else(|| Failure::input("a batch needs at least one ticket"))?;
+                    let drafts = tickets
+                        .into_iter()
+                        .map(|ticket| PositionDraft {
+                            legs: ticket.legs,
+                            quantity: ticket.quantity,
+                            limit: ticket.limit,
+                        })
+                        .collect();
+                    if let Some(position_id) = position_id {
+                        let request = AnalyzePositionRequest {
+                            position_id,
+                            view: None,
+                            drafts,
+                            iv_multiplier: None,
+                            date_percent: None,
+                            range_percent: None,
+                            table: None,
+                        };
+                        host.post(ANALYZE_POSITION, &request).await?
+                    } else {
+                        let request = AnalyzeBatchRequest {
+                            symbol,
+                            drafts,
+                            iv_multiplier: None,
+                            date_percent: None,
+                            range_percent: None,
+                            table: None,
+                        };
+                        host.post(ANALYZE_BATCH, &request).await?
+                    }
+                }
+                BatchCommand::Preview {
+                    input,
+                    mode,
+                    strategy_id,
+                    position_id,
+                } => {
+                    let request = BatchPreviewRequest {
+                        tickets: input.read()?,
+                        mode: mode.into(),
+                        strategy_id,
+                        position_id,
+                    };
+                    host.post(BATCH_PREVIEW, &request).await?
+                }
+                BatchCommand::Submit {
+                    batch_id,
+                    idempotency_key,
+                } => {
+                    let request = SubmitBatchRequest {
+                        batch_id,
+                        idempotency_key: idempotency_key
+                            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                    };
+                    host.submit_batch(&request).await?
+                }
+            };
+            (value, None)
+        }
         Command::Orders { command } => match command {
             OrdersCommand::Open => (host.get(OPEN_ORDERS, &EMPTY).await?, Some(Table::Orders)),
             OrdersCommand::Import { from, to } => (
@@ -418,11 +492,15 @@ async fn execute(
                     let request = AnalyzePositionRequest {
                         position_id,
                         view: view.map(Into::into),
-                        draft: (!legs.is_empty()).then(|| PositionDraft {
-                            legs,
-                            quantity: quantity.unwrap_or(1),
-                            limit,
-                        }),
+                        drafts: if legs.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![PositionDraft {
+                                legs,
+                                quantity: quantity.unwrap_or(1),
+                                limit,
+                            }]
+                        },
                         iv_multiplier,
                         date_percent,
                         range_percent,
@@ -439,9 +517,29 @@ async fn execute(
                 } => {
                     let pricing = Pricing::read(limit, market, &time_in_force)?;
                     let position = tracked_position(host, &position_id).await?;
-                    let legs = closing_legs(&position, order_id.as_deref())?;
-                    let request = pricing.request(position, OrderRole::Closing, legs);
-                    host.post(ORDER_PREVIEW, &request).await?
+                    let mut orders = closing_orders(&position, order_id.as_deref())?;
+                    if orders.len() > 1 {
+                        if !pricing.market {
+                            return Err(Failure::input(format!(
+                                "closing this position takes {} orders, which cannot share one limit; use --market, close one order at a time with --order-id, or price each with batch",
+                                orders.len()
+                            )));
+                        }
+                        let request = BatchPreviewRequest {
+                            tickets: orders
+                                .into_iter()
+                                .map(|legs| pricing.ticket(&position, legs))
+                                .collect(),
+                            mode: position.mode,
+                            strategy_id: None,
+                            position_id: Some(position.position_id),
+                        };
+                        host.post(BATCH_PREVIEW, &request).await?
+                    } else {
+                        let legs = orders.remove(0);
+                        let request = pricing.request(position, OrderRole::Closing, legs);
+                        host.post(ORDER_PREVIEW, &request).await?
+                    }
                 }
                 TrackedPositionCommand::PreviewRoll {
                     position_id,
@@ -585,6 +683,18 @@ impl Pricing {
         })
     }
 
+    fn ticket(&self, position: &TrackedPosition, legs: Vec<OrderLeg>) -> OrderTicket {
+        OrderTicket {
+            symbol: position.symbol.clone(),
+            legs,
+            // The host divides the contracts into strategy units.
+            quantity: 1,
+            limit: self.limit.clone(),
+            execution: self.market.then_some(OrderExecution::Market),
+            time_in_force: self.time_in_force,
+        }
+    }
+
     fn request(
         self,
         position: TrackedPosition,
@@ -592,15 +702,7 @@ impl Pricing {
         legs: Vec<OrderLeg>,
     ) -> OrderPreviewRequest {
         OrderPreviewRequest {
-            ticket: OrderTicket {
-                symbol: position.symbol,
-                legs,
-                // The host divides the contracts into strategy units.
-                quantity: 1,
-                limit: self.limit,
-                execution: self.market.then_some(OrderExecution::Market),
-                time_in_force: self.time_in_force,
-            },
+            ticket: self.ticket(&position, legs),
             trade: TradeIntent {
                 mode: position.mode,
                 role: Some(role),
@@ -622,34 +724,32 @@ async fn tracked_position(host: &Host, id: &str) -> Result<TrackedPosition, Fail
         .ok_or_else(|| Failure::input("no position has that ID"))
 }
 
-/// The host's closing legs for a whole position, or for one of its orders.
-fn closing_legs(
+/// The legs of the host's closing orders for a whole position, or of the one for
+/// what one of its orders opened. Never empty.
+fn closing_orders(
     position: &TrackedPosition,
     order_id: Option<&str>,
-) -> Result<Vec<OrderLeg>, Failure> {
-    let contracts = position.contracts.as_ref().ok_or_else(|| {
-        Failure::input("the position's fills are incomplete, so what it holds is unknown")
-    })?;
-    let legs: Vec<_> = match order_id {
-        Some(id) => position
-            .orders
-            .iter()
-            .find(|entry| entry.order.order_id == id)
-            .ok_or_else(|| Failure::input("the position has no order with that ID"))?
-            .closing_legs
-            .clone(),
-        None => contracts
-            .iter()
-            .filter_map(|contract| contract.closing_leg.clone())
-            .collect(),
-    };
-    match legs.len() {
-        0 => Err(Failure::input("nothing is held to close")),
-        1..=4 => Ok(legs),
-        _ => Err(Failure::input(
-            "an order holds at most four legs; close one order at a time with --order-id",
-        )),
+) -> Result<Vec<Vec<OrderLeg>>, Failure> {
+    if position.contracts.is_none() {
+        return Err(Failure::input(
+            "the position's fills are incomplete, so what it holds is unknown",
+        ));
     }
+    let mut orders = match order_id {
+        Some(id) => {
+            let mut entries = position.orders.iter();
+            let entry = entries
+                .find(|entry| entry.order.order_id == id)
+                .ok_or_else(|| Failure::input("the position has no order with that ID"))?;
+            vec![entry.closing_legs.clone()]
+        }
+        None => position.closing_orders.clone(),
+    };
+    orders.retain(|legs| !legs.is_empty());
+    if orders.is_empty() {
+        return Err(Failure::input("nothing is held to close"));
+    }
+    Ok(orders)
 }
 
 async fn telemetry(

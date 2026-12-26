@@ -2,6 +2,7 @@ mod access;
 mod accounts;
 mod analysis;
 mod assets;
+mod batches;
 mod capture;
 mod credentials;
 mod job_control;
@@ -196,6 +197,8 @@ struct Inner {
     session: RwLock<Arc<Session>>,
     sign_ins: sign_in::SignIns,
     tracking: tokio::sync::Mutex<orders::Tracking>,
+    /// Held while a batch sends, so that a repeated request reads its outcome.
+    batches: tokio::sync::Mutex<()>,
     jobs: [Arc<jobs::Slot>; job_control::JOBS.len()],
     capture_wait: std::sync::Mutex<Option<(griddle_api::JobNeed, i64)>>,
     telemetry: Telemetry,
@@ -230,6 +233,7 @@ impl Host {
             session: RwLock::new(session),
             sign_ins: sign_in::SignIns::new(cleanup_pending),
             tracking: Default::default(),
+            batches: Default::default(),
             jobs: Default::default(),
             capture_wait: Default::default(),
             telemetry,
@@ -256,6 +260,9 @@ impl Host {
             .route(routes::ANALYZE, post(analysis::analyze))
             .route(routes::ORDER_PREVIEW, post(orders::preview))
             .route(routes::ORDER_SUBMIT, post(orders::submit))
+            .route(routes::ANALYZE_BATCH, post(batches::analyze))
+            .route(routes::BATCH_PREVIEW, post(batches::preview))
+            .route(routes::BATCH_SUBMIT, post(batches::submit))
             .route("/v1/orders/preview", post(orders::preview))
             .route("/v1/orders/submit", post(orders::submit))
             .route(routes::OPEN_ORDERS, get(orders::open))

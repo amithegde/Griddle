@@ -4,6 +4,8 @@ import {
   routes,
   type AnalyzePositionResponse,
   type AnalyzeResponse,
+  type BatchPreviewRequest,
+  type BatchPreviewResponse,
   type HealthResponse,
   type OptionContract,
   type OrderPreviewRequest,
@@ -216,6 +218,7 @@ export const position = (over: Partial<TrackedPosition> = {}): TrackedPosition =
   state: "pending",
   contracts: [],
   orders: [],
+  closingOrders: [],
   summary: {
     strategyType: null, units: null, entryDebitCents: null, exitCreditCents: null, valueCents: null,
     profitLossCents: null, profitLossPercent: null, maxProfit: null, maxLoss: null, delta: null,
@@ -245,6 +248,7 @@ export function heldPosition(over: Partial<TrackedPosition> = {}): TrackedPositi
     state: "open",
     contracts: [{ symbol: bought.symbol, quantity: 1, contract: bought, expired: false, closingLeg }],
     orders: [opening],
+    closingOrders: [[closingLeg]],
     summary: {
       ...position().summary, strategyType: "single", units: 1, entryDebitCents: 105_000,
       valueCents: 120_000, profitLossCents: 15_000, profitLossPercent: 14.3, openedAt: NOW,
@@ -289,27 +293,41 @@ export function workspace(storage = new MemoryStorage()) {
   api.on("POST", routes.ANALYZE_POSITION, (): AnalyzePositionResponse => ({
     view: "current", views: ["current"], contracts: [], analysis, closedProfitLossCents: null, warnings: [],
   }));
-  api.on<OrderPreviewRequest>("POST", routes.ORDER_PREVIEW, ({ ticket, trade }) => {
-    const preview: OrderPreviewResponse = {
-      previewId: "preview-1",
-      createdAt: time.wall,
-      expiresAt: time.wall + 60_000,
-      reviewExpiresAt: time.wall + 30_000,
-      trade,
-      ...(trade.mode === "live" ? { accountLastFour: "1234" } : {}),
-      schwabStrategyType: "NONE",
-      ticket,
-      strategyType: "single",
-      netDebitCents: 105_000,
-      feesCents: null,
-      buyingPowerChangeCents: null,
-      maxProfit: null,
-      maxLoss: null,
-      estimated: false,
-      warnings: ["Limit is below the market."],
-    };
-    return preview;
+  api.on("POST", routes.ANALYZE_BATCH, () => ({ ...analysis, market: null, netDebitCents: 210_000 }));
+  const previewed = ({ ticket, trade }: OrderPreviewRequest): OrderPreviewResponse => ({
+    previewId: "preview-1",
+    createdAt: time.wall,
+    expiresAt: time.wall + 60_000,
+    reviewExpiresAt: time.wall + 30_000,
+    trade,
+    ...(trade.mode === "live" ? { accountLastFour: "1234" } : {}),
+    schwabStrategyType: "NONE",
+    ticket,
+    strategyType: "single",
+    netDebitCents: 105_000,
+    feesCents: null,
+    buyingPowerChangeCents: null,
+    maxProfit: null,
+    maxLoss: null,
+    estimated: false,
+    warnings: ["Limit is below the market."],
   });
+  api.on("POST", routes.ORDER_PREVIEW, previewed);
+  api.on<BatchPreviewRequest>("POST", routes.BATCH_PREVIEW, ({ tickets, ...trade }): BatchPreviewResponse => ({
+    batchId: "batch-1",
+    createdAt: time.wall,
+    expiresAt: time.wall + 60_000,
+    reviewExpiresAt: time.wall + 30_000,
+    orders: tickets.map((ticket, index) => ({
+      ...previewed({ ticket, trade: { ...trade, role: "opening" } }),
+      previewId: `preview-${index + 1}`,
+    })),
+    netDebitCents: 210_000,
+    maxProfit: null,
+    maxLoss: null,
+    estimated: false,
+    warnings: ["Orders fill separately."],
+  }));
   api.on("POST", routes.ORDER_SUBMIT, () => ({ order: order() }));
   const desk = new Desk(api, storage, {
     wall: () => time.wall,

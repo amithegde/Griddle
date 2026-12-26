@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { forgetSession, HostError, HttpApi, signIn } from "./api";
+import { routes } from "./api.gen";
 import { MemoryStorage } from "./testing";
 
 const reply = (status: number, body: unknown) => () =>
@@ -72,6 +73,16 @@ describe("host requests", () => {
     expect(storage.getItem("griddle.session")).toBe("newer");
     forgetSession(storage, "newer");
     expect(storage.getItem("griddle.session")).toBeNull();
+  });
+
+  it("waits as long for a batch as eight orders can take", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const api = new HttpApi("s", () => {}, reply(200, {}));
+    for (const route of [routes.BATCH_PREVIEW, routes.BATCH_SUBMIT, routes.ORDER_SUBMIT]) {
+      await api.post(route, {});
+    }
+    expect(timeout.mock.calls).toEqual([[180_000], [180_000], [15_000]]);
+    timeout.mockRestore();
   });
 
   it("does not count a failed transport as a refusal", async () => {

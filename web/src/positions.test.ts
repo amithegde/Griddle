@@ -34,11 +34,11 @@ describe("drafts", () => {
     desk.setQuantity("3");
     desk.setLimit("955");
     desk.openDraft(heldPosition());
-    expect([desk.legs, desk.quantityText, desk.limitText]).toEqual([[], "1", ""]);
+    expect([desk.legs, desk.order.quantityText, desk.order.limitText]).toEqual([[], "1", ""]);
     desk.addLeg(contract(6005, "call"), "sellToOpen");
 
     desk.openDraft(null);
-    expect([orders(setup), desk.quantityText, desk.limitText]).toEqual([
+    expect([orders(setup), desk.order.quantityText, desk.order.limitText]).toEqual([
       [{ symbol: call.symbol, quantity: 1, instruction: "buyToOpen" }], "3", "955",
     ]);
     expect(desk.trade).toMatchObject({ positionId: null, strategyId: "strat_fixture" });
@@ -58,15 +58,15 @@ describe("drafts", () => {
     }));
     await analyze(setup);
     desk.setLimit("955");
-    expect(desk.orderLimit).toEqual({ effect: "debit", price: 95_500 });
+    expect(desk.order.orderLimit).toEqual({ effect: "debit", price: 95_500 });
     desk.openDraft(heldPosition());
     desk.addLeg(contract(6005, "call"), "buyToOpen");
     await analyze(setup);
     desk.setLimitUnit("points");
     desk.openDraft(null);
     await analyze(setup);
-    expect([desk.limitUnit, desk.limitText]).toEqual(["cash", "955"]);
-    expect(desk.orderLimit).toEqual({ effect: "debit", price: 95_500 });
+    expect([desk.order.limitUnit, desk.order.limitText]).toEqual(["cash", "955"]);
+    expect(desk.order.orderLimit).toEqual({ effect: "debit", price: 95_500 });
   });
 
   it("keep legs added after an order was sent", async () => {
@@ -88,7 +88,7 @@ describe("drafts", () => {
     const { desk } = await ready();
     const { activeExpiry } = desk;
     desk.activeExpiry = { ...expiration.key, date: "2026-06-30" };
-    desk.ask({ kind: "legQuantity", index: 0 });
+    desk.ask({ kind: "legQuantity", leg: desk.legs[0]!.id });
     desk.openDraft(heldPosition());
     expect(desk.confirmation).toBeNull();
     desk.openDraft(null);
@@ -150,15 +150,15 @@ describe("an order for a position", () => {
     expect(api.sent("POST", routes.ANALYZE_POSITION).at(-1)).toMatchObject({
       positionId: "pos_fixture",
       view: null,
-      draft: {
+      drafts: [{
         legs: [{ symbol: contract(6005, "call").symbol, quantity: 1, instruction: "sellToOpen" }],
         quantity: 2,
         limit: null,
-      },
+      }],
     });
     expect(desk.shown).toMatchObject({ analysis: { netDebitCents: 40_000 }, pending: false });
     // The ticket still prices the new order alone.
-    expect(desk.analysis?.netDebitCents).toBe(105_000);
+    expect(desk.cost).toBe(105_000);
 
     desk.setPositionView("order");
     await analyze(setup);
@@ -166,7 +166,7 @@ describe("an order for a position", () => {
     // That choice was for an order that is gone.
     desk.clearLegs();
     await analyze(setup);
-    expect(api.sent("POST", routes.ANALYZE_POSITION).at(-1)).toMatchObject({ view: null, draft: null });
+    expect(api.sent("POST", routes.ANALYZE_POSITION).at(-1)).toMatchObject({ view: null, drafts: [] });
   });
 
   it("rolls with the host's legs, once however often it is asked", async () => {
@@ -192,6 +192,53 @@ describe("an order for a position", () => {
     expect(desk.rollDate(closingLegs)).toBe("2026-07-15");
     await desk.roll("order-open", "2026-07-15");
     expect(orders(setup)).toEqual([close, open]);
+  });
+
+  it("rolls to another date in place of the first, and says when a leg only closes", async () => {
+    const setup = await holding();
+    const { api, desk } = setup;
+    const close = { symbol: call.symbol, quantity: 1, instruction: "sellToClose" };
+    const to = (date: string) => {
+      const next = { ...expiration, key: { ...expiration.key, date }, daysToExpiration: 14 };
+      const later = { ...call, symbol: `SPXW  ${date}`, expiration: next };
+      api.on("POST", routes.ROLL_POSITION, () => ({
+        expiration: next,
+        legs: [
+          { contract: call, order: close },
+          { contract: later, order: { symbol: later.symbol, quantity: 1, instruction: "buyToOpen" } },
+        ],
+      }));
+      return later;
+    };
+    const first = to("2026-07-15");
+    await desk.roll("order-open", first.expiration.key.date);
+    const second = to("2026-07-22");
+    await desk.roll("order-open", second.expiration.key.date);
+    expect(orders(setup)).toEqual([
+      close, { symbol: second.symbol, quantity: 1, instruction: "buyToOpen" },
+    ]);
+
+    // The position is already short two of the contract the roll would buy three of.
+    desk.clearLegs();
+    desk.openDraft(heldPosition({
+      contracts: [
+        ...heldPosition().contracts!,
+        {
+          symbol: second.symbol, quantity: -2, contract: second, expired: false,
+          closingLeg: { symbol: second.symbol, quantity: 2, instruction: "buyToClose" },
+        },
+      ],
+    }));
+    api.on("POST", routes.ROLL_POSITION, () => ({
+      expiration: second.expiration,
+      legs: [
+        { contract: call, order: close },
+        { contract: second, order: { symbol: second.symbol, quantity: 3, instruction: "buyToOpen" } },
+      ],
+    }));
+    await desk.roll("order-open", null);
+    expect(orders(setup)[1]).toEqual({ symbol: second.symbol, quantity: 2, instruction: "buyToClose" });
+    expect(desk.notice?.text).toContain("holds the other side");
   });
 
   it("does not take the legs of a roll into another draft", async () => {
@@ -230,7 +277,7 @@ describe("an order for a position", () => {
     desk.addLeg(lower, "sellToOpen");
     desk.setQuantity("2");
     desk.addClosing("second", [one(call)]);
-    expect([quantities(), desk.quantityText]).toEqual([[[lower.symbol, 2], [call.symbol, 1]], "1"]);
+    expect([quantities(), desk.order.quantityText]).toEqual([[[lower.symbol, 2], [call.symbol, 1]], "1"]);
     // An edited leg is the user's: asking again fills it up to what is held.
     desk.setLegQuantity(1, 5);
     desk.addClosing("second", [one(call)]);
@@ -272,10 +319,10 @@ describe("with the market closed", () => {
     const setup = await closed();
     const { api, desk } = setup;
     expect(desk.reviewReason).toContain("Set a limit");
-    expect(desk.limitText).toBe("");
+    expect(desk.order.limitText).toBe("");
     await desk.review();
     expect(desk.ticket.kind).toBe("editing");
-    desk.applyPreset(desk.packageMarket!.mid);
+    desk.applyPreset(desk.order.packageMarket!.mid);
     await analyze(setup);
     expect(desk.reviewReason).toBeNull();
     await desk.review();

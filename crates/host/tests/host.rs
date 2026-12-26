@@ -49,6 +49,7 @@ fn grant(issued: DateTime<Utc>) -> TokenGrant {
 }
 
 mod auto_refresh;
+mod batches;
 mod jobs;
 mod security;
 #[cfg(windows)]
@@ -103,6 +104,14 @@ struct Mock {
     submitted: Mutex<Option<Value>>,
     extra_history_order: Mutex<Option<Value>>,
     captured_send: Mutex<Option<(String, String)>>,
+    /// Gives each order an ID of its own, from 71, and takes any contract.
+    many_orders: AtomicBool,
+    /// With `many_orders`, refuses the send that comes after this many.
+    refuse_after: Mutex<Option<usize>>,
+    /// The status that an order has by the time it is read, without executions.
+    status_on_read: Mutex<Option<&'static str>>,
+    /// The first contract of every order sent.
+    sent_symbols: Mutex<Vec<String>>,
     bearers: Mutex<Vec<String>>,
     refreshes: AtomicUsize,
     hold_next_refresh: AtomicBool,
@@ -155,6 +164,10 @@ impl Fixture {
             .route(
                 "/trader/v1/accounts/MockAccount/orders/71",
                 get(read_order).delete(cancel),
+            )
+            .route(
+                "/trader/v1/accounts/MockAccount/orders/{id}",
+                get(read_order),
             )
             .route("/marketdata/v1/quotes", get(quotes))
             .route("/marketdata/v1/expirationchain", get(expirations))
@@ -277,13 +290,18 @@ async fn send(
         )
         .expect("the send attempt and history must be committed before broker contact");
     *mock.captured_send.lock().unwrap() = Some(committed);
-    assert_eq!(
-        body["orderLegCollection"][0]["instrument"]["symbol"],
-        SYMBOL
-    );
+    let symbol = body["orderLegCollection"][0]["instrument"]["symbol"].clone();
+    let many = mock.many_orders.load(Ordering::SeqCst);
+    assert!(many || symbol == SYMBOL, "{symbol}");
+    let earlier = {
+        let mut sent = mock.sent_symbols.lock().unwrap();
+        sent.push(symbol.as_str().unwrap().to_owned());
+        sent.len() - 1
+    };
+    let id = if many { 71 + earlier } else { 71 };
     let mut order = body;
     order["enteredTime"] = json!(Utc::now().to_rfc3339());
-    order["orderId"] = json!(71);
+    order["orderId"] = json!(id);
     order["status"] = json!("WORKING");
     order["filledQuantity"] = json!(1);
     let quantity = order["orderLegCollection"][0]["quantity"].as_u64().unwrap();
@@ -304,7 +322,8 @@ async fn send(
     *mock.submitted.lock().unwrap() = Some(order);
     mock.sends.fetch_add(1, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    if mock.reject_send.load(Ordering::SeqCst) {
+    let refused = *mock.refuse_after.lock().unwrap() == Some(earlier);
+    if refused || mock.reject_send.load(Ordering::SeqCst) {
         (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
             "errors":[{"message":format!("Buying power too low for MockAccount. Authorization: Bearer loopback-only-access. {}", "extra ".repeat(100))}],
             "access_token":"this-field-is-private"
@@ -314,7 +333,7 @@ async fn send(
     } else {
         (
             StatusCode::CREATED,
-            [(header::LOCATION, format!("{}/71", uri.path()))],
+            [(header::LOCATION, format!("{}/{id}", uri.path()))],
         )
             .into_response()
     }
@@ -358,6 +377,11 @@ async fn read_order(State(mock): State<Arc<Mock>>) -> Response {
     let mut order = mock.submitted.lock().unwrap().as_ref().unwrap().clone();
     if mock.canceled.load(Ordering::SeqCst) {
         order["status"] = json!("CANCELED");
+    }
+    if let Some(status) = *mock.status_on_read.lock().unwrap() {
+        order["status"] = json!(status);
+        order["filledQuantity"] = json!(0);
+        order["orderActivityCollection"] = json!([]);
     }
     if mock.hold_next_order_read.swap(false, Ordering::SeqCst) {
         mock.order_read_held.notify_one();

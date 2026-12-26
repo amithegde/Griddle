@@ -3,6 +3,7 @@
 //! Authorization bearer: the per-install API token or a browser session token.
 //! `LOGIN_CODE` accepts only the API token.
 mod access;
+mod batches;
 mod jobs;
 mod market;
 mod orders;
@@ -13,6 +14,7 @@ mod trades;
 mod typescript;
 
 pub use access::*;
+pub use batches::*;
 pub use jobs::*;
 pub use market::*;
 pub use orders::*;
@@ -39,6 +41,9 @@ pub mod routes {
     // New clients use these routes so legacy hosts cannot silently ignore the trade intent.
     pub const ORDER_PREVIEW: &str = "/v1/trades/preview"; // POST
     pub const ORDER_SUBMIT: &str = "/v1/trades/submit"; // POST
+    pub const ANALYZE_BATCH: &str = "/v1/trades/batch/analyze"; // POST
+    pub const BATCH_PREVIEW: &str = "/v1/trades/batch/preview"; // POST
+    pub const BATCH_SUBMIT: &str = "/v1/trades/batch/submit"; // POST
     pub const OPEN_ORDERS: &str = "/v1/orders/open"; // GET
     pub const ORDER_HISTORY: &str = "/v1/orders/history"; // GET
     pub const CANCEL_ORDER: &str = "/v1/orders/cancel"; // POST

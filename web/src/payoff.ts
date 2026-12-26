@@ -72,3 +72,10 @@ export const VIEWS: Record<PositionView, [name: string, does: string]> = {
   entry: ["As opened", "Every filled opening and adjustment order together"],
   closing: ["Closing orders", "The filled closing orders on their own"],
 };
+
+/** The same, with several new orders. */
+export const VIEWS_OF_SEVERAL: typeof VIEWS = {
+  ...VIEWS,
+  combined: ["With new orders", "The position once all new orders fill"],
+  order: ["New orders only", "The new orders together, without the position"],
+};

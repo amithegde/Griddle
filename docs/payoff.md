@@ -49,8 +49,8 @@ its orders into contracts and one entry amount:
 | `current` | held now | every fill, so closed legs count as realized |
 | `entry` | of all opening and adjustment orders | their fills |
 | `closing` | of the closing orders | their fills |
-| `order` | of the new order | its limit, else its legs' marks |
-| `combined` | held once the new order fills | `current` plus `order` |
+| `order` | of all new orders | each one's limit, else its legs' marks |
+| `combined` | held once all new orders fill | `current` plus `order` |
 
 Opening and closing orders are never netted into one curve by `entry` or
 `closing`: a closed position would be a flat line. A view is absent when it

@@ -423,6 +423,7 @@ fn position() -> Value {
             order("ord-1", json!([close(long, 2, "sellToClose"), close(short, 2, "buyToClose")])),
             order("ord-2", json!([close(long, 1, "sellToClose")])),
         ],
+        "closingOrders": [[close(short, 2, "buyToClose"), close(long, 3, "sellToClose")]],
     })
 }
 
@@ -456,7 +457,7 @@ fn a_position_is_analyzed_with_the_legs_of_a_new_order() {
     assert_eq!(request.body["view"], "combined");
     assert_eq!(request.body["rangePercent"], 4.0);
     assert_eq!(
-        request.body["draft"],
+        request.body["drafts"][0],
         json!({
             "legs": [{"symbol": "SPXW270115P06700000", "quantity": 1, "instruction": "sellToOpen"}],
             "quantity": 2, "limit": {"effect": "credit", "price": 5000}
@@ -467,7 +468,7 @@ fn a_position_is_analyzed_with_the_legs_of_a_new_order() {
         &["tracked-positions", "analyze", "--position-id", "pos-1"],
         json!({}),
     );
-    assert_eq!(request.body["draft"], Value::Null);
+    assert_eq!(request.body["drafts"], json!([]));
 }
 
 #[test]
@@ -534,6 +535,33 @@ fn a_close_previews_the_hosts_closing_legs_in_the_positions_mode() {
     // Without a price nothing is asked of the host.
     let unpriced = config.cli("127.0.0.1:1", &market[..4]).output().unwrap();
     assert_eq!(unpriced.status.code(), Some(2));
+
+    // Several orders go as a batch, which one limit cannot price.
+    let mut wide = position();
+    let legs = wide["closingOrders"][0].clone();
+    wide["closingOrders"] = json!([[legs[0]], [legs[1]]]);
+    let (addr, server) = mock_answers(vec![json!([wide]), json!({"batchId": "b"})]);
+    assert!(config.cli(&addr, &market).status().unwrap().success());
+    let request = &server.join().unwrap()[1];
+    assert_eq!(request.line, format!("POST {BATCH_PREVIEW} HTTP/1.1"));
+    assert_eq!(request.body["mode"], "live");
+    assert_eq!(request.body["positionId"], "pos-1");
+    for (index, ticket) in request.body["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(ticket["legs"], json!([legs[index]]));
+        assert_eq!(ticket["execution"], "market");
+    }
+    let (addr, server) = mock_answers(vec![json!([wide])]);
+    let mut limited = market[..4].to_vec();
+    limited.extend(["--limit-effect", "credit", "--limit-price", "10000"]);
+    let output = config.cli(&addr, &limited).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("takes 2 orders"));
+    server.join().unwrap();
 
     let mut unknown = position();
     unknown["contracts"] = Value::Null;
@@ -758,6 +786,103 @@ fn cancel_reports_host_timeout_and_server_errors_as_unknown() {
         assert_eq!(error["status"], code);
         assert!(output.stdout.is_empty());
         server.join().unwrap();
+    }
+}
+
+#[test]
+fn a_batch_is_read_from_a_file_and_previewed_whole() {
+    let config = TestConfig::new();
+    let file = config.0.join("tickets.json");
+    let path = file.to_str().unwrap();
+    std::fs::write(path, json!([ticket(), ticket()]).to_string()).unwrap();
+    let (addr, server) = mock_answers(vec![json!({"batchId": "b1"})]);
+    let args = [
+        "batch",
+        "preview",
+        "--tickets",
+        path,
+        "--mode",
+        "live",
+        "--position-id",
+        "pos-1",
+    ];
+    assert!(config.cli(&addr, &args).status().unwrap().success());
+    let request = &server.join().unwrap()[0];
+    assert_eq!(request.line, format!("POST {BATCH_PREVIEW} HTTP/1.1"));
+    assert_eq!(request.body["tickets"].as_array().unwrap().len(), 2);
+    assert_eq!(request.body["mode"], "live");
+    assert_eq!(request.body["positionId"], "pos-1");
+
+    for (extra, route) in [
+        (vec![], ANALYZE_BATCH),
+        (vec!["--position-id", "pos-1"], ANALYZE_POSITION),
+    ] {
+        let (addr, server) = mock_answers(vec![json!({})]);
+        let mut args = vec!["batch", "analyze", "--tickets", path];
+        args.extend(extra);
+        assert!(config.cli(&addr, &args).status().unwrap().success());
+        let request = &server.join().unwrap()[0];
+        assert_eq!(request.line, format!("POST {route} HTTP/1.1"));
+        assert_eq!(request.body["drafts"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn a_batch_that_stops_part_way_fails_and_says_where() {
+    let config = TestConfig::new();
+    let sent = |state: &str| {
+        json!({"kind":"sent","order":{
+            "orderId":"order-1", "ticket":ticket(), "submissionState":state,
+            "statusMessage":"Buying power too low", "fills":[]
+        }})
+    };
+    let unsent = json!({"kind":"unsent","reason":"Preview expired"});
+    let mut late = sent("accepted");
+    late["order"]["status"] = json!("rejected");
+    for (orders, exit, says) in [
+        (vec![sent("accepted"), sent("accepted")], 0, ""),
+        (
+            vec![late, unsent.clone()],
+            9,
+            "Order 1 of 2 was rejected: Buying power too low",
+        ),
+        (
+            vec![sent("accepted"), sent("rejected"), unsent.clone()],
+            9,
+            "Order 2 of 3 was rejected: Buying power too low",
+        ),
+        (
+            vec![sent("accepted"), unsent.clone()],
+            9,
+            "Order 2 of 2 was not sent: Preview expired",
+        ),
+        (vec![sent("unknown"), unsent.clone()], 7, "Order 1 of 2"),
+    ] {
+        let answer = json!({"positionId":"pos-1","orders":orders});
+        let (addr, server) = mock_answers(vec![answer.clone()]);
+        let args = [
+            "batch",
+            "submit",
+            "--batch-id",
+            "b1",
+            "--idempotency-key",
+            "keep-this-key",
+        ];
+        let output = config.cli(&addr, &args).output().unwrap();
+        assert_eq!(output.status.code(), Some(exit));
+        let shown = if exit == 0 {
+            json_line(&output.stdout)
+        } else {
+            json_line(&output.stderr)
+        };
+        assert_eq!(shown["idempotencyKey"], "keep-this-key");
+        if exit != 0 {
+            let message = shown["message"].as_str().unwrap();
+            assert!(message.contains(says), "{message}");
+            assert_eq!(shown["result"], answer);
+        }
+        let request = &server.join().unwrap()[0];
+        assert_eq!(request.line, format!("POST {BATCH_SUBMIT} HTTP/1.1"));
     }
 }
 

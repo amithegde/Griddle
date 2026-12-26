@@ -66,7 +66,8 @@ interface Ghost {
 
 interface Chip {
   leg: Leg;
-  index: number;
+  /** The number of its order, when there are several. */
+  order: number | null;
   at: number;
   buy: boolean;
   text: string;
@@ -150,9 +151,16 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
     return { left: box.left + at, right: box.left + at, top: box.top + top, bottom: box.top + bottom };
   };
 
+  /** Its order becomes the current one, which the menu and a drag change. */
+  const select = (id: number) => {
+    const order = desk.orderOf(id);
+    if (order) desk.selectOrder(order);
+    desk.selectLeg(desk.legIndex(id));
+  };
+
   const openLeg = (id: number, element: HTMLElement) => {
     element.focus({ preventScroll: true });
-    desk.selectLeg(desk.legIndex(id));
+    select(id);
     const box = element.getBoundingClientRect();
     setOpen({ kind: "leg", id, anchor: box });
   };
@@ -161,7 +169,7 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
     // A second finger does not take over.
     if (event.button !== 0 || (drag.current && drag.current.pointer !== event.pointerId)) return;
     const chip = (event.target as Element).closest("[data-leg]")?.getAttribute("data-leg");
-    const leg = desk.legs[desk.legIndex(Number(chip ?? -1))];
+    const leg = desk.allLegs.find((each) => each.id === Number(chip ?? -1));
     const dismissing = dismissed.current === event.nativeEvent;
     dismissed.current = null;
     const start = { pointer: event.pointerId, x: event.clientX, moved: false, dismissing };
@@ -198,7 +206,8 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
         ),
       });
       // The ring marks the leg that moves, not the one it passes.
-      if (desk.selectedLeg !== null) desk.selectLeg(desk.legIndex(id));
+      if (desk.selectedLeg !== null) select(id);
+      else if (desk.legIndex(id) < 0) desk.selectOrder(desk.orderOf(id)!);
     }
     current.moved = true;
     setHover(null);
@@ -210,17 +219,12 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
     const leg = desk.legs[index];
     if (!leg) return;
     setOpen(null);
-    const occupied = new Set(
-      desk.legs
-        .filter((each) => each !== leg && each.order.instruction === leg.order.instruction)
-        .map((each) => each.order.symbol),
-    );
     // Only strikes listed for the leg's own expiry, past those of other legs.
     const listed = desk
       .chainFor(leg.contract.expiration.key)
       .flatMap((row) => {
         const contract = row[leg.contract.right]?.contract;
-        return contract && !occupied.has(contract.symbol) ? [contract] : [];
+        return contract && !desk.taken(leg, contract) ? [contract] : [];
       });
     const target = nearest(listed, current.strike + by / scale, (contract) => contract.strike);
     if (target) desk.moveStrike(index, target);
@@ -253,7 +257,7 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
 
   const every = labelStep(step);
   const today = easternTime(desk.now()).date;
-  const chips: Chip[] = desk.legs.map((leg, index) => {
+  const chips: Chip[] = desk.allLegs.map((leg) => {
     const count = leg.order.quantity === 1 ? "" : `${leg.order.quantity}x `;
     const text = `${count}${contractName(leg.contract)}`;
     const quote = desk.quote(leg.order.symbol);
@@ -261,7 +265,7 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
       quote?.bid === 0 ? "The bid is zero." : quote?.feed === "stale" ? "The quote is stale." : null;
     return {
       leg,
-      index,
+      order: desk.orders.length > 1 ? desk.orderNumber(desk.orderOf(leg.id)!) : null,
       at: x(leg.contract.strike),
       buy: isBuy(leg.order.instruction),
       text,
@@ -338,6 +342,7 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
     });
   }
 
+  const selected = desk.selectedLeg === null ? null : desk.legs[desk.selectedLeg]?.id;
   const describe = (chip: Chip) => {
     const color = desk.expiryIndex(chip.leg.contract.expiration.key) ?? 0;
     const date = shortDate(chip.leg.contract.expiration.key.date, today);
@@ -348,12 +353,12 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
         expiryColor(color),
         chip.leg.contract.right === "call" ? "bg-call" : "bg-put",
         chip.leg.excluded && "opacity-45",
-        desk.selectedLeg === chip.index && "ring-2 ring-ink",
+        selected === chip.leg.id && "ring-2 ring-ink",
         held?.id === chip.leg.id && "z-3",
         // An edge of its own over a leg of the same color.
-        held?.id === chip.leg.id && desk.selectedLeg !== chip.index && "ring-2 ring-surface",
+        held?.id === chip.leg.id && selected !== chip.leg.id && "ring-2 ring-surface",
       ),
-      label: `${chip.buy ? "Long" : "Short"} ${chip.text} ${date}${chip.leg.excluded ? ", excluded" : ""}`,
+      label: `${chip.buy ? "Long" : "Short"} ${chip.text} ${date}${chip.order ? `, order ${chip.order}` : ""}${chip.leg.excluded ? ", excluded" : ""}`,
     };
   };
 
@@ -536,7 +541,7 @@ export function Strikes({ desk, places }: { desk: Desk; places: Map<string, numb
               style={{ left, width: chip.width }}
               aria-label={label}
               aria-haspopup="menu"
-              title={doubt ?? undefined}
+              title={doubt ?? (chip.order ? `Order ${chip.order}` : undefined)}
               // A pointer click is handled on release; this is the keyboard's.
               onClick={(event) => event.detail === 0 && openLeg(chip.leg.id, event.currentTarget)}
             >

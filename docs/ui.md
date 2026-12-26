@@ -57,7 +57,7 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 - Tabs: `Active` and `Closed`, with counts. Beside them a search by name or symbol, `Expand all`, `Create position` for an empty one, and `New trade`.
 - Filters: when it opened (closed, on `Closed`), whether it opened on the day of its nearest expiration (`0DTE`) or earlier (`Multi-day`), and trade mode. Sort by newest, nearest expiration or highest profit.
 - A row gives the symbol, name, state, mode, working orders, an unsent `Draft order`, the opening strategy and units, and in columns: days to expiration, entry debit or credit with the risk at entry, value, delta with theta, and profit or loss with its percent of the entry. A closed one shows days held, exit and realized result. Marks that are not live say so.
-- `Close all` builds an order for every held contract, up to four. `Add order` opens the position's builder.
+- `Close all` builds one order for up to four held contracts. More of them make one order for each order that opened them, to review and send together. `Add order` opens the position's builder.
 - An open row has the position ID with a copy button, and the tabs `Orders`, `Payoff`, `Prices` and `Settings` (strategy, order counts, risk at entry). `Orders` lists what is held, then the orders, working ones first. `Close legs` closes what is still held of one order.
 - `Payoff` draws `Position now`, `As opened` (all opening and adjustment orders) and `Closing orders`, each apart: opening and closing orders in one chart would cancel into a flat line.
 - Orders without a position are in a card below, to drop on a position or `Assign…`.
@@ -73,10 +73,10 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 
 ### Position builder
 - At `#/builder?positionId=<id>` the header names the position and its mode in place of the symbol input, and `New trade` leaves for the builder without a position. Symbol, mode and strategy are the position's. A reload keeps the position.
-- `Position orders` groups its orders, each with its role, strategy, amount and legs: the fill, the price now, and a button that closes that leg alone. `Close` adds the closing legs of what is still held of the order. `Roll` closes them and opens the same strikes at the active expiration when that is later, else at the next one listed of the same option series. Pressing either twice adds nothing more. `Cancel` cancels a working order.
-- `New order` holds the legs added since: they are sent as one order of this position. A leg that trades against a held contract becomes a closing leg.
+- `Position orders` groups its orders, each with its role, strategy, amount and legs: the fill, the price now, and a button that closes that leg alone. `Close` adds the closing legs of what is still held of the order. `Roll` closes them and opens the same strikes at the active expiration when that is later, else at the next one listed of the same option series. Pressing either twice adds nothing more, and a roll to another date takes the place of the first. The legs join the current new order, or start another when it has no room. `Cancel` cancels a working order.
+- `New order` holds the legs added since, for the position's next order or [several](#legs-panel). A leg that trades against a held contract becomes a closing leg.
 - Dashed chips on the strike line are contracts the position holds.
-- A row above the payoff chooses what it shows: `Position now`, `With new order` (the default once the order leaves any contract), `New order only`, `As opened` or `Closing orders`. Only those that apply are listed. Figures, chart and table follow the choice.
+- A row above the payoff chooses what it shows: `Position now`, `With new order` (the default once the order leaves any contract), `New order only`, `As opened` or `Closing orders`. Several new orders count together. Only those that apply are listed. Figures, chart and table follow the choice.
 - Sending the order clears its legs and adds it to the position. A refused one stays a draft.
 
 ### Page header
@@ -110,7 +110,7 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 - Center price starts at spot and does not follow it. Strikes are the listed ones nearest the center plus whole multiples of the strike width, by default about 0.35% of the center in whole strike steps. A strike shared by legs is one they all list. When two strikes would coincide the dialog says so and adds nothing.
 - Delta matches the nearest reported magnitude for a near-expiration leg. Enter delta points from 0 to 100, so 30 targets a call delta of 0.30 or a put delta of −0.30. Choose the reference leg when there are several in the near expiration. The other legs keep the strategy's strike offsets and width. The dialog reads a fresh chain when entering Delta mode or changing the near expiration, shows the time it read the chain, and holds that snapshot until `Refresh deltas` is pressed. If there are no usable deltas, use center price or choose another expiration.
 - The leg preview labels each contract with a Call or Put pill.
-- `Add to builder`, or with legs present `Replace current legs` and `Add to current legs`. Adding joins a leg with the same contract and side, and is disabled, with a warning that names the contract or how many legs to remove, past four legs or when a current leg has the other side of a contract. Replacing resets the quantity, limit and what-if sliders. Either makes the near date the active expiry.
+- `Add to builder`, or with legs present `Replace current legs`, `Add to current legs` and `Add as order 2`. Adding to the current legs joins a leg with the same contract and side, and is disabled past four legs or when one of them has the other side of a contract. The last makes the strategy an [order of its own](#legs-panel). A warning says why a choice is disabled. Replacing resets the quantity, limit and what-if sliders. Each makes the near date the active expiry.
 
 ### Expirations
 - Expirations and their day counts are read again when the ET date changes.
@@ -126,12 +126,12 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 - Drag, wheel, trackpad or `←`/`→` pan, within the listed strikes. It opens centered on spot once per symbol and then keeps its place.
 - The strike under the pointer is marked. Clicking it (less than 4px of movement) opens the add menu: header `7450 · Dec 31`, then Buy Call, Sell Call, Buy Put, Sell Put, `Call` and `Put` as pills in the leg chips' colors, with that contract's bid and ask. Unlisted contracts are disabled. A choice adds one contract at the active expiry.
 - Leg chip `5975P`: a pill pointing at its strike, long above the line and short below, call green and put red, with an expiry badge `4/14` in the expiry color and the quantity when not 1 (`2x 5975P`). Chips that would overlap, dates included, are offset. What the position holds is outlined in dashes and makes way for the legs. Excluded legs are dimmed. `!` + tooltip when bid is 0 or the quote is stale. A chip out of view is pinned small at that edge, clear of the others; clicking it scrolls there and leaves the focus on the line.
-- Drag a chip: snaps to strikes listed for the leg's own expiry, skipping a contract another leg holds on that side; stats and chart follow. It passes over the other legs, which keep their places until it is let go. A selection on another leg moves to the dragged one. Click opens the leg menu and selects the leg.
+- Drag a chip: snaps to strikes listed for the leg's own expiry, skipping a contract another leg holds on that side; stats and chart follow. It passes over the other legs, which keep their places until it is let go. A selection on another leg moves to the dragged one. Click opens the leg menu and selects the leg. The line shows the legs of every order, and opening or dragging one makes its order the current one.
 
 ### Leg menu
 - Header `SPX 7405P 12/31/26`. Quantity stepper (fewer/more contracts, side kept, minimum 1) beside the mid or mark.
 - Bid, Ask, Volume, OI, IV, Delta, Theta, Gamma, Vega, Rho from the leg's quote, per contract, the greeks signed for the side held.
-- `Switch to Call/Put` (same strike and expiry; disabled when unlisted), `Switch to Buy/Sell`, open/close instruction, `Change expiration`, `Exclude`/`Include`, `Remove`. The menu stays open for quantity changes and quote updates.
+- `Switch to Call/Put` (same strike and expiry; disabled when unlisted), `Switch to Buy/Sell`, open/close instruction, `Change expiration`, `Exclude`/`Include`, `Move to order 2` or `Move to a new order` with the contracts it has, `Remove`. The menu stays open for quantity changes and quote updates.
 
 Both menus open below their anchor, or above it, inside the window. Arrows, `Home`, `End` move; `Enter` chooses; `Esc` closes and returns focus. They close on an outside press, when their anchor scrolls, when the builder locks and when the leg is gone.
 
@@ -149,7 +149,9 @@ Both menus open below their anchor, or above it, inside the window. Arrows, `Hom
 ### Legs panel
 - Row: side/qty, strike+type and mark over expiry, delta (signed for the side held) and IV, then include/exclude and remove. Click qty to edit, side sign toggles buy/sell.
 - An excluded leg stays, dimmed, and is left out of the analysis, ticket and review.
-- Max 4 legs in v1 (one combo order). A change that would give two legs one contract and side is refused. `Clear` removes all.
+- An order holds four legs, Schwab's limit. A fifth starts the next order, as does `+ Order`. Up to eight orders make one trade: they are charted, reviewed and sent together, and share a position.
+- With several, the legs are grouped by order under its number, quantity, limit and time in force. New legs join the current order, whose rows are open to changes and whose terms are in the ticket. Clicking another makes it current. Removing an order's last leg removes the order, and an empty one goes when another is chosen.
+- A change that would give two legs of an order one contract and side is refused, as is one that has two orders trade a contract unless both open the same side. `Clear` removes all orders.
 
 ### Figures
 - `Net debit`/`Net credit` (label follows sign), `Max loss`, `Max profit`, `Chance of profit`, `Breakevens at expiry`, over a smaller line with Delta, Theta, Gamma, Vega and Rho.
@@ -189,6 +191,12 @@ Both menus open below their anchor, or above it, inside the window. Arrows, `Hom
 | Accepted | Order ID and status, `Cancel order` while the host allows it, and `New order`, which asks first while the order is open. The Orders page can manage working orders after leaving the Builder. | Editing |
 | Rejected | Broker message verbatim, `New order` | Editing |
 | Unknown (timeout/disconnect) | "Status unknown. Check your orders at Schwab before resubmitting." Never auto-retry | Editing after reconciliation |
+
+Several orders go through the same states as one trade:
+
+- The ticket edits the current order, `Order 2 of 3`. Mode and strategy are the trade's. The net and `Review 3 orders` count every order with an included leg, and a reason names the order it is about.
+- The review gives the trade's net, risk and warnings, then each order's own. A Live one says that the orders are sent one after another, fill on their own, and are held back once one is not accepted.
+- The result lists each order's status, or why it was not sent, with `Cancel order` where the host allows it and `Open position`. Orders that were refused or not sent stay in the position's draft with their terms; the others leave it, and one that Schwab refuses later comes back. While an outcome is unresolved nothing leaves the draft and no other order can be started.
 
 Rules:
 - The limit defaults to dollars per reduced spread when all legs have a common multiplier. `Points` switches to the broker premium without changing the price. For a 100 multiplier, $955 is 9.55 points. Quantity scales the total cost separately.
@@ -284,6 +292,6 @@ Prices 2 dp; strikes without trailing zeros; money `$2,850` (cents only under $1
 - Fill and reject toasts; loading skeletons.
 
 ## 6. Not in v1
-Brokerage holdings and legacy strategy groups, available through the CLI · custom themes · candlesticks, indicators, order book, trades tape · expected move, greeks over price · optimizer, flow · saved/shared trades · stop, bracket, conditional order entry · modify-in-place · more than four legs and stock legs in the builder · multi-window, detachable or rearrangeable panels · watchlists, alerts, social, deposits/transfers · mobile/compact layout · tips and promo popups.
+Brokerage holdings and legacy strategy groups, available through the CLI · custom themes · candlesticks, indicators, order book, trades tape · expected move, greeks over price · optimizer, flow · saved/shared trades · stop, bracket, conditional order entry · modify-in-place · stock legs in the builder · multi-window, detachable or rearrangeable panels · watchlists, alerts, social, deposits/transfers · mobile/compact layout · tips and promo popups.
 
 The ticket selects Paper or Live and can carry a strategy, a position, and an order role. Paper books a simulated fill at the reviewed limit. A standalone paper opening requires a strategy and creates its position when submitted. A standalone Live order can be assigned from Orders. Pricing inputs are in [payoff.md](payoff.md).

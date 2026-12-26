@@ -801,6 +801,30 @@ describe("builder", () => {
     expect(menu()).toBeNull();
   });
 
+  it("turns to the order of a leg opened or dragged on the strike line", async () => {
+    const { host, desk } = await open();
+    const [first] = desk.orders;
+    await click(host, "Order");
+    tap(line(host), 412);
+    await choose("Sell Put");
+    expect([desk.orders.length, desk.order === first]).toEqual([2, false]);
+    expect(chip(host, "Short 6005P").getAttribute("aria-label")).toContain("order 2");
+
+    tap(chip(host, "Long 6000C"), 400);
+    expect([desk.order, desk.selectedLeg]).toEqual([first, 0]);
+    await choose("Move to order 2");
+    expect(desk.orders.map((each) => each.legs.length)).toEqual([2]);
+    await act(async () => { desk.moveLeg(0, null); await flush(); });
+
+    const other = chip(host, "Long 6000C");
+    pointer(other, "pointerdown", 400);
+    pointer(other, "pointermove", 388);
+    pointer(other, "pointerup", 388, 0);
+    expect(desk.orders.map((each) => each.legs.map((leg) => leg.contract.strike))).toEqual([
+      [59_950_000], [60_050_000],
+    ]);
+  });
+
   it("drags a chip to a listed strike", async () => {
     const { host, desk } = await open();
     const leg = chip(host, "Long 6000C");
@@ -1081,6 +1105,65 @@ describe("the sent order", () => {
     await click(host, "Confirm");
     expect(api.sent("POST", routes.CANCEL_ORDER)).toEqual([{ orderId: "order-1" }]);
     expect(button(host, "Cancel requested").disabled).toBe(true);
+  });
+});
+
+describe("several orders", () => {
+  const section = (host: HTMLElement, name: string) =>
+    host.querySelector<HTMLElement>(`section[aria-label="${name}"]`)!;
+
+  it("are edited one at a time, then reviewed and sent together", async () => {
+    const setup = await ready();
+    const { api, desk } = setup;
+    const host = render(<App desk={desk} />);
+    await click(host, "Order");
+    act(() => desk.addLeg(contract(6005, "put"), "sellToOpen"));
+    await act(() => analyze(setup));
+    const ticket = host.querySelector('aside [aria-label="Order"]')!;
+    const heading = () => ticket.querySelector("h2")?.textContent;
+    expect(heading()).toBe("Order 2 of 2");
+    expect(section(host, "Order 1").getAttribute("aria-current")).toBe("false");
+    act(() => section(host, "Order 1").querySelector("button")!.click());
+    expect(heading()).toBe("Order 1 of 2");
+    expect(section(host, "Order 1").querySelector('[aria-label="Quantity of leg 1"]')).not.toBeNull();
+    expect(ticket.textContent).toContain("debit of 2 orders$2,100");
+    expect(ticket.textContent).not.toContain("Order role");
+
+    await click(host, "Review 2 orders");
+    expect(heading()).toBe("Review orders");
+    expect(ticket.textContent).toContain("Orders fill separately.");
+    expect(ticket.querySelectorAll("section")).toHaveLength(2);
+    expect(section(ticket as HTMLElement, "Order 2").textContent).toContain("SPX 6005P 7/8/26");
+
+    const working = order({ orderId: "a", status: "working", submissionState: "accepted", cancelable: true });
+    api.on("POST", routes.BATCH_SUBMIT, () => ({
+      positionId: "pos_new",
+      orders: [{ kind: "sent", order: working }, { kind: "unsent", reason: "Held back." }],
+    }));
+    await click(host, "Submit 2 orders");
+    expect(ticket.querySelector('[role="status"]')?.textContent).toBe("1 of 2 orders accepted");
+    expect(ticket.querySelector('li[aria-label="Order 2"]')?.textContent).toContain("Held back.");
+    expect(ticket.querySelector('a[href="#/builder?positionId=pos_new"]')).not.toBeNull();
+    expect(desk.hasDraft("pos_new")).toBe(true);
+    await click(host, "Cancel order");
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Cancel SPX");
+  });
+
+  it("take a strategy that does not fit beside the current legs", async () => {
+    const { desk } = await ready();
+    const host = render(<App desk={desk} />);
+    act(() => {
+      for (const strike of [5995, 6000, 6005]) desk.addLeg(contract(strike, "put"), "buyToOpen");
+    });
+    await click(host, "Add strategy");
+    const spread = [...host.querySelectorAll<HTMLButtonElement>("[data-strategy]")]
+      .find((each) => each.textContent?.startsWith("Bull Call Spread"))!;
+    act(() => spread.click());
+    expect(button(host, "Add to current legs").disabled).toBe(true);
+    await click(host, "Add as order 2");
+    expect(host.querySelector('[aria-label="Add a strategy"]')).toBeNull();
+    expect(desk.orders.map((each) => each.legs.length)[0]).toBe(4);
+    expect(desk.orders).toHaveLength(2);
   });
 });
 

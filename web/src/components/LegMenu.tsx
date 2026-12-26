@@ -130,6 +130,16 @@ export function LegMenu({
       >
         {leg.excluded ? "Include" : "Exclude"}
       </MenuItem>
+      {desk.orders.filter((order) => order !== desk.order).map((order) => (
+        <MenuItem key={order.id} icon="orders" onClick={choose(() => desk.moveLeg(index, order))}>
+          Move to order {desk.orderNumber(order)}
+        </MenuItem>
+      ))}
+      {desk.legs.length > 1 && !desk.ordersFull && (
+        <MenuItem icon="orders" onClick={choose(() => desk.moveLeg(index, null))}>
+          Move to a new order
+        </MenuItem>
+      )}
       <MenuItem icon="close" onClick={choose(() => desk.removeLeg(index))}>
         Remove
       </MenuItem>

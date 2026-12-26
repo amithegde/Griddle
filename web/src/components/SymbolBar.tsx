@@ -94,7 +94,7 @@ export function SymbolBar({
       </Badge>
       <Button
         icon="plus"
-        variant={desk.legs.length === 0 ? "primary" : "secondary"}
+        variant={desk.allLegs.length === 0 ? "primary" : "secondary"}
         disabled={desk.builderLocked || !desk.health || !desk.expirations}
         onClick={openStrategies}
       >

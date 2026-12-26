@@ -1,14 +1,25 @@
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use griddle_api::{
-    API_TOKEN_FILE, ApiError, CancelOrderRequest, CancelOrderResponse, CancellationState,
-    SubmissionState, SubmitOrderRequest, SubmitOrderResponse, telemetry_routes,
+    API_TOKEN_FILE, ApiError, BatchOrder, CancelOrderRequest, CancelOrderResponse,
+    CancellationState, OrderStatus, OrderSummary, SubmissionState, SubmitBatchRequest,
+    SubmitBatchResponse, SubmitOrderRequest, SubmitOrderResponse,
+    routes::{BATCH_PREVIEW, BATCH_SUBMIT},
+    telemetry_routes,
 };
 use reqwest::{Client, RequestBuilder, StatusCode, Url, header::HeaderValue};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::Failure;
+
+/// The host works through a batch order by order, and Schwab may take its time
+/// over each of the eight.
+const BATCH_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn rejected(message: String) -> Failure {
+    Failure::new(9, "submissionRejected", message)
+}
 
 pub struct Host {
     client: Client,
@@ -84,8 +95,16 @@ impl Host {
         self.send(request, false, None).await
     }
 
-    pub async fn post(&self, route: &str, body: &impl Serialize) -> Result<Value, Failure> {
+    fn posting(&self, route: &str, body: &impl Serialize) -> RequestBuilder {
         let request = self.client.post(format!("{}{route}", self.base)).json(body);
+        match route {
+            BATCH_PREVIEW | BATCH_SUBMIT => request.timeout(BATCH_TIMEOUT),
+            _ => request,
+        }
+    }
+
+    pub async fn post(&self, route: &str, body: &impl Serialize) -> Result<Value, Failure> {
+        let request = self.posting(route, body);
         self.send(
             request,
             route == griddle_api::routes::UNGROUP_STRATEGY,
@@ -95,43 +114,95 @@ impl Host {
     }
 
     pub async fn submit(&self, body: &SubmitOrderRequest) -> Result<Value, Failure> {
-        let request = self
-            .client
-            .post(format!(
-                "{}{}",
-                self.base,
-                griddle_api::routes::ORDER_SUBMIT
-            ))
-            .json(body);
-        let result = self
-            .send(request, false, Some(Failure::unknown))
-            .await
-            .and_then(|value| {
-                let response = serde_json::from_value::<SubmitOrderResponse>(value.clone())
-                    .map_err(|_| Failure::unknown())?;
-                match response.order.submission_state {
-                    SubmissionState::Unknown => return Err(Failure::unknown()),
-                    SubmissionState::Rejected => {
-                        return Err(Failure::new(
-                            9,
-                            "submissionRejected",
-                            response
-                                .order
-                                .status_message
-                                .unwrap_or_else(|| "The order was rejected".into()),
-                        ));
-                    }
-                    _ => {}
+        let route = griddle_api::routes::ORDER_SUBMIT;
+        self.submit_once(route, body, &body.idempotency_key, |value| {
+            let response: SubmitOrderResponse =
+                serde_json::from_value(value).map_err(|_| Failure::unknown())?;
+            match response.order.submission_state {
+                SubmissionState::Unknown => Err(Failure::unknown()),
+                SubmissionState::Rejected => Err(rejected(
+                    response
+                        .order
+                        .status_message
+                        .unwrap_or_else(|| "The order was rejected".into()),
+                )),
+                _ => Ok(()),
+            }
+        })
+        .await
+    }
+
+    /// Fails unless every order of the batch was taken. The failure says how far
+    /// it got, and carries the host's answer.
+    pub async fn submit_batch(&self, body: &SubmitBatchRequest) -> Result<Value, Failure> {
+        self.submit_once(BATCH_SUBMIT, body, &body.idempotency_key, |value| {
+            let response: SubmitBatchResponse =
+                serde_json::from_value(value.clone()).map_err(|_| Failure::unknown())?;
+            // Schwab can accept an order and refuse it right after.
+            let refused = |order: &OrderSummary| {
+                order.submission_state == SubmissionState::Rejected
+                    || order.status == Some(OrderStatus::Rejected)
+            };
+            let stopped = response.orders.iter().position(|each| match each {
+                BatchOrder::Sent { order } => {
+                    refused(order)
+                        || !matches!(
+                            order.submission_state,
+                            SubmissionState::Accepted | SubmissionState::Paper
+                        )
                 }
-                Ok(value)
+                BatchOrder::Unsent { .. } => true,
             });
+            let Some(index) = stopped else {
+                return Ok(());
+            };
+            let place = format!("Order {} of {}", index + 1, response.orders.len());
+            let position = format!(
+                "The result has every order. See position {}.",
+                response.position_id
+            );
+            let failure = match &response.orders[index] {
+                BatchOrder::Unsent { reason } => {
+                    rejected(format!("{place} was not sent: {reason}. {position}"))
+                }
+                BatchOrder::Sent { order } if refused(order) => {
+                    let reason = order.status_message.as_deref().unwrap_or("no reason given");
+                    rejected(format!("{place} was rejected: {reason}. {position}"))
+                }
+                BatchOrder::Sent { .. } => {
+                    let mut failure = Failure::unknown();
+                    failure.message = format!("{place}: {} {position}", failure.message);
+                    failure
+                }
+            };
+            Err(Failure {
+                result: Some(Box::new(value)),
+                ..failure
+            })
+        })
+        .await
+    }
+
+    /// Posts a submission and `check`s its answer. The key stays with either
+    /// result, so that the caller can ask again without sending twice.
+    async fn submit_once(
+        &self,
+        route: &str,
+        body: &impl serde::Serialize,
+        key: &str,
+        check: impl FnOnce(Value) -> Result<(), Failure>,
+    ) -> Result<Value, Failure> {
+        let result = self
+            .send(self.posting(route, body), false, Some(Failure::unknown))
+            .await
+            .and_then(|value| check(value.clone()).map(|()| value));
         match result {
             Ok(mut value) => {
-                value["idempotencyKey"] = Value::String(body.idempotency_key.clone());
+                value["idempotencyKey"] = Value::String(key.to_owned());
                 Ok(value)
             }
             Err(mut error) => {
-                error.idempotency_key = Some(body.idempotency_key.clone());
+                error.idempotency_key = Some(key.to_owned());
                 Err(error)
             }
         }

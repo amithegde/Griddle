@@ -31,7 +31,8 @@ fn held(position: &api::TrackedPosition, order_id: Option<&str>) -> Result<Vec<a
     if legs.len() > 2 {
         return Err(Failure::invalid("One order can roll up to two legs"));
     }
-    legs.into_iter()
+    let legs: Vec<_> = legs
+        .into_iter()
         .map(|order| {
             let contract = contracts
                 .iter()
@@ -40,7 +41,17 @@ fn held(position: &api::TrackedPosition, order_id: Option<&str>) -> Result<Vec<a
                 .ok_or_else(Failure::internal)?;
             Ok(api::ContractLeg { contract, order })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    // Rolled together they would become one contract, bought and sold.
+    if let [first, second] = legs.as_slice()
+        && first.contract.strike == second.contract.strike
+        && first.contract.right == second.contract.right
+    {
+        return Err(Failure::invalid(
+            "These legs would become the same contract. Roll each in an order of its own.",
+        ));
+    }
+    Ok(legs)
 }
 
 /// The listed expiration to roll into: later than every held one and of their

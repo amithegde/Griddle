@@ -256,8 +256,8 @@ describe("the shown analysis", () => {
     desk.addLeg(contract(6005, "call"), "buyToOpen");
     expect(desk.analysis).toBeNull();
     expect(desk.shown).toEqual({ analysis, pending: true });
-    expect(desk.packageMarket).toBeNull();
-    expect(desk.limitText).toBe("");
+    expect(desk.order.packageMarket).toBeNull();
+    expect(desk.order.limitText).toBe("");
   });
 
   it("takes a result that a later change has outdated, for display only", async () => {
@@ -324,14 +324,14 @@ describe("the payoff table", () => {
     expect(analyzed(setup).at(-1)).not.toHaveProperty("table");
 
     await desk.review();
-    const limit = desk.limitText;
+    const limit = desk.order.limitText;
     desk.setPayoffMode("table");
     desk.setTableSize({ rows: 11, columns: 6 });
     expect(desk.analysis).not.toBeNull();
     await analyze(setup);
     expect(analyzed(setup).at(-1)?.table).toEqual({ rows: 11, columns: 6 });
     expect(desk.ticket.kind).toBe("review");
-    expect(desk.limitText).toBe(limit);
+    expect(desk.order.limitText).toBe(limit);
 
     desk.setView("chain");
     await analyze(setup);

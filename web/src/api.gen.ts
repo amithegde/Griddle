@@ -13,6 +13,9 @@ export const routes = {
   ANALYZE: "/v1/analyze",
   ORDER_PREVIEW: "/v1/trades/preview",
   ORDER_SUBMIT: "/v1/trades/submit",
+  ANALYZE_BATCH: "/v1/trades/batch/analyze",
+  BATCH_PREVIEW: "/v1/trades/batch/preview",
+  BATCH_SUBMIT: "/v1/trades/batch/submit",
   OPEN_ORDERS: "/v1/orders/open",
   ORDER_HISTORY: "/v1/orders/history",
   CANCEL_ORDER: "/v1/orders/cancel",
@@ -50,11 +53,15 @@ export type AddAppRequest = { appKey: SecretText, appSecret: SecretText, remembe
 
 export type AnalyzePositionRequest = { positionId: string,
 /**
- * The host chooses one when this is omitted or unavailable: with a draft
+ * The host chooses one when this is omitted or unavailable: with drafts
  * `combined`, or `order` when nothing would be left, and otherwise
  * `current` or `entry`.
  */
-view: PositionView | null, draft: PositionDraft | null, ivMultiplier: number | null,
+view: PositionView | null,
+/**
+ * The new orders under consideration, valued together.
+ */
+drafts: Array<PositionDraft>, ivMultiplier: number | null,
 /**
  * Valuation this far from now (0) to the front expiry (100).
  */
@@ -717,6 +724,54 @@ from: string, to: string | null, };
 
 export type ImportOrdersResponse = { orders: Array<OrderSummary>, skipped: number, truncated: boolean, };
 
+export type AnalyzeBatchRequest = { symbol: string, drafts: Array<PositionDraft>, ivMultiplier: number | null,
+/**
+ * Valuation this far from now (0) to the front expiry (100).
+ */
+datePercent: number | null,
+/**
+ * Chart this many percent either side of spot.
+ */
+rangePercent: number | null, table: TableSize | null, };
+
+export type BatchOrder = { "kind": "sent", order: OrderSummary, } | { "kind": "unsent", reason: string, };
+
+export type BatchPreviewRequest = {
+/**
+ * In the order they are to be sent.
+ */
+tickets: Array<OrderTicket>, mode: TradeMode, strategyId: string | null,
+/**
+ * Submitting creates a position when this is omitted.
+ */
+positionId: string | null, };
+
+export type BatchPreviewResponse = { batchId: string, createdAt: number, expiresAt: number,
+/**
+ * When a review of this batch must be abandoned; at most `expiresAt`.
+ */
+reviewExpiresAt: number,
+/**
+ * Each order on its own, in the order they will be sent.
+ */
+orders: Array<OrderPreviewResponse>,
+/**
+ * All orders together. Positive is a debit, negative is a credit.
+ */
+netDebitCents: number | null, maxProfit: PayoffBound | null, maxLoss: PayoffBound | null, estimated: boolean,
+/**
+ * Cautions about the orders together. Each order also has its own.
+ */
+warnings: Array<string>, };
+
+export type SubmitBatchRequest = { batchId: string, idempotencyKey: string, };
+
+export type SubmitBatchResponse = { positionId: string,
+/**
+ * One for each order of the batch, in the order they were to be sent.
+ */
+orders: Array<BatchOrder>, };
+
 export type OrderRole = "opening" | "adjustment" | "closing";
 
 export type LegPrice = { price: number | null,
@@ -849,6 +904,11 @@ export type TrackedPosition = { positionId: string, strategyId: string | null, n
  * Remaining contracts from recorded executions, if known.
  */
 contracts: Array<PositionContract> | null, orders: Array<PositionOrder>,
+/**
+ * The legs of each order that closes the position, in contracts. One order
+ * when four legs are enough. Each contract is in one of them only.
+ */
+closingOrders: Array<Array<OrderLeg>>,
 /**
  * Marks are read only when positions are listed.
  */

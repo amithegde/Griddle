@@ -40,7 +40,7 @@ export function App({ desk }: { desk: Desk }) {
         if (strategies) setStrategies(false);
         else if (desk.confirmation) desk.dismissConfirmation();
         else if (!building) return;
-        else if (desk.ticket.kind === "review" || desk.ticket.kind === "previewing") {
+        else if (desk.reviewing) {
           desk.invalidateReview("Review closed.");
         } else if (desk.selectedLeg !== null) desk.selectLeg(null);
         return;

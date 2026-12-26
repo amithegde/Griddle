@@ -10,6 +10,7 @@ import {
   type TradeMode,
 } from "../api.gen";
 import type { Desk } from "../desk";
+import { MAX_ORDERS } from "../entry";
 import {
   bound,
   easternTime,
@@ -26,6 +27,7 @@ import {
 } from "../format";
 import {
   canAssign,
+  closingPicks,
   modeTone,
   shapeName,
   stateTones,
@@ -47,8 +49,6 @@ import { PositionPayoff } from "./PositionPayoff";
 import { PriceHistory } from "./PriceHistory";
 import { useLedger, type Ledger } from "./useLedger";
 
-/** An order holds this many legs. */
-const MAX_LEGS = 4;
 const DAY_MS = 86_400_000;
 const DRAGGED = "text/griddle-order";
 
@@ -306,12 +306,10 @@ function PositionRow({ desk, ledger, position, open, toggle }: {
   const strategy = ledger.book?.strategies.find((each) => each.strategyId === position.strategyId);
   const canDrop = (types: readonly string[]) => !ledger.busy && types.includes(DRAGGED);
   const held = contracts?.filter((contract) => contract.closingLeg && contract.contract) ?? [];
-  const picks = held.map((each) => ({
-    contract: each.contract!, instruction: each.closingLeg!.instruction, quantity: each.closingLeg!.quantity,
-  }));
+  const closing = closingPicks(position);
   const close = () => {
     const apply = () => {
-      if (desk.startPositionOrder(position, picks)) {
+      if (desk.startPositionOrders(position, closing)) {
         window.location.hash = builderHref(position.positionId);
       }
     };
@@ -358,8 +356,9 @@ function PositionRow({ desk, ledger, position, open, toggle }: {
       </div>
       <Metrics position={position} />
       <div className="flex justify-end gap-1.5 @3xl:col-span-2 @5xl:col-span-1 @5xl:min-w-48">
-        {held.length > 0 && <Button disabled={!desk.canStartPositionOrder || picks.length > MAX_LEGS}
-          title={picks.length > MAX_LEGS ? `An order holds up to ${MAX_LEGS} legs. Close one order at a time in the builder.` : "Builds a closing order to review"}
+        {held.length > 0 && <Button disabled={!desk.canStartPositionOrder || closing.length > MAX_ORDERS}
+          title={closing.length > MAX_ORDERS ? `This takes more than ${MAX_ORDERS} orders. Close one order at a time.`
+            : closing.length > 1 ? `Builds ${closing.length} closing orders to review together` : "Builds a closing order to review"}
           onClick={close}>Close all</Button>}
         <ButtonLink variant="soft" icon="builder" href={builderHref(position.positionId)}
           title="Show its orders and payoff, and add an order">Add order</ButtonLink>
@@ -425,7 +424,7 @@ function Contents({ desk, ledger, position }: { desk: Desk; ledger: Ledger; posi
         const contract = contracts?.find((held) => held.symbol === leg.symbol)?.contract;
         return contract ? [{ contract, quantity: leg.quantity, instruction: leg.instruction }] : [];
       });
-      if (desk.startPositionOrder(position, picks)) window.location.hash = builderHref(position.positionId);
+      if (desk.startPositionOrders(position, [picks])) window.location.hash = builderHref(position.positionId);
     };
     if (desk.hasDraft(position.positionId)) desk.ask({ kind: "replaceTicket", apply });
     else apply();

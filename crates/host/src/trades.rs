@@ -268,7 +268,7 @@ fn compatible(
     Ok(())
 }
 
-fn close_leg(instruction: api::Instruction) -> bool {
+pub(crate) fn close_leg(instruction: api::Instruction) -> bool {
     matches!(
         instruction,
         api::Instruction::BuyToClose | api::Instruction::SellToClose
@@ -412,18 +412,26 @@ pub(crate) fn holding_warning(
 
 /// Checks the optional assignment and returns the applicable strategy ID.
 /// Closing legs on an assigned order must fit the position's recorded inventory.
+/// `apart` are orders of the position that trade none of the contracts it closes.
 pub(crate) fn validate(
     db: &Connection,
     intent: &api::TradeIntent,
     ticket: &api::OrderTicket,
     account: Option<&str>,
+    apart: &[String],
 ) -> Result<Option<String>> {
     if let Some(role) = intent.role {
         check_role(ticket, role)?;
     }
     check_strategy(db, intent.strategy_id.as_deref())?;
     if let Some(position_id) = &intent.position_id {
-        let position = position(db, position_id)?;
+        let mut position = position(db, position_id)?;
+        if !apart.is_empty() {
+            position
+                .orders
+                .retain(|entry| !apart.contains(&entry.order.order_id));
+            position.contracts = inventory(&position.orders, Utc::now()).1;
+        }
         compatible(db, &position, ticket, intent.mode, account)?;
         if intent.strategy_id.is_some() && position.strategy_id != intent.strategy_id {
             return Err(Failure::conflict(
@@ -458,7 +466,9 @@ pub(crate) fn validate_in_store(
     ticket: &api::OrderTicket,
     account: Option<&str>,
 ) -> Result<Option<String>> {
-    host.0.db.read(|db| validate(db, intent, ticket, account))
+    host.0
+        .db
+        .read(|db| validate(db, intent, ticket, account, &[]))
 }
 
 /// Returns the broker account recorded at position creation.
@@ -491,6 +501,34 @@ fn assign(
     Ok(())
 }
 
+/// Creates a position named after its strategy, or else its symbol.
+pub(crate) fn new_position(
+    db: &Connection,
+    symbol: &str,
+    mode: api::TradeMode,
+    strategy_id: Option<&str>,
+    account: Option<&str>,
+    at: i64,
+) -> Result<String> {
+    let name = match strategy_id {
+        Some(id) => db.query_row("SELECT name FROM strategies WHERE id=?1", [id], |row| {
+            row.get(0)
+        })?,
+        None => symbol.trim_start_matches('$').to_owned(),
+    };
+    add_position(
+        db,
+        &api::CreateTrackedPositionRequest {
+            name,
+            symbol: symbol.to_owned(),
+            mode,
+            strategy_id: strategy_id.map(Into::into),
+        },
+        account,
+        at,
+    )
+}
+
 /// Links the selected position, or creates one for a standalone paper opening.
 /// The caller has validated the ticket in the same transaction.
 pub(crate) fn record(
@@ -501,25 +539,14 @@ pub(crate) fn record(
     let position_id = match (&order.position_id, order.trade_mode) {
         (Some(id), _) => id.clone(),
         (None, api::TradeMode::Live) => return Ok(None),
-        (None, api::TradeMode::Paper) => {
-            let strategy_id = order.strategy_id.as_ref().ok_or_else(Failure::internal)?;
-            let name = db.query_row(
-                "SELECT name FROM strategies WHERE id=?1",
-                [strategy_id],
-                |row| row.get(0),
-            )?;
-            add_position(
-                db,
-                &api::CreateTrackedPositionRequest {
-                    name,
-                    symbol: order.ticket.symbol.clone(),
-                    mode: api::TradeMode::Paper,
-                    strategy_id: Some(strategy_id.clone()),
-                },
-                None,
-                at,
-            )?
-        }
+        (None, api::TradeMode::Paper) => new_position(
+            db,
+            &order.ticket.symbol,
+            api::TradeMode::Paper,
+            order.strategy_id.as_deref(),
+            None,
+            at,
+        )?,
     };
     let role = order
         .order_role
@@ -648,6 +675,7 @@ pub(crate) fn position(db: &Connection, id: &str) -> Result<api::TrackedPosition
                     state: api::PositionState::Pending,
                     contracts: None,
                     orders: Vec::new(),
+                    closing_orders: Vec::new(),
                     summary: api::PositionSummary::default(),
                 })
             },
@@ -661,9 +689,10 @@ pub(crate) fn position(db: &Connection, id: &str) -> Result<api::TrackedPosition
 }
 
 fn position_orders(db: &Connection, id: &str) -> Result<Vec<api::PositionOrder>> {
+    // A Paper batch books its orders at one time, so the row keeps their order.
     let mut query = db.prepare(
         "SELECT p.order_id,p.role FROM position_orders p JOIN order_history h ON h.id=p.order_id
-         WHERE p.position_id=?1 ORDER BY h.entered_at,h.id",
+         WHERE p.position_id=?1 ORDER BY h.entered_at,p.rowid",
     )?;
     query
         .query_map([id], |row| {

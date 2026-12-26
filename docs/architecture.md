@@ -210,6 +210,34 @@ end the schedule, and jobs stop when the host does.
    before any resend. Read-only tracking refreshes status and fills without
    placing orders.
 
+### Batches
+
+A batch sends one to eight orders as one trade in one position, each with its
+own legs, quantity, limit and time in force. Schwab takes four legs an order and
+cannot fill two orders together.
+
+- `POST /v1/trades/batch/preview` previews each order as above and adds the
+  trade's cost, risk and warnings. The host infers each role. Two orders may
+  trade one contract only when both open the same side, so that neither depends
+  on the other's fill. Closing and adjusting need a position.
+- `POST /v1/trades/batch/submit` claims the batch once under its idempotency
+  key and creates the position when the preview names none. Every preview has to
+  be current then, and nothing is booked unless every order can be. Paper books
+  them all in that transaction. Live claims and sends them in turn, checking
+  each again. It stops at the first that Schwab does not accept or whose outcome
+  is unknown. Schwab can accept an order and refuse it right after, so each is
+  read once before the next is sent; a refusal that comes later than that read,
+  or a read that fails or takes over three seconds, does not stop the rest. The answer gives each order as
+  sent, with its state, or unsent, with the reason.
+- A repeat with the same key waits for a running batch, then reads the outcome
+  and sends nothing. Clients allow three minutes for an answer. After a
+  restart, an unfinished batch does not continue: orders not yet claimed stay
+  unsent.
+- `POST /v1/trades/batch/analyze` values drafts together without a position.
+- A position's `closingOrders` are the orders that close it: one while four legs
+  are enough, else one for each order that opened them. A close reserves its
+  contract, so each contract is in one of them.
+
 ## Trade tracking
 
 - Named strategies and tracked positions use stable `strat_` and `pos_` UUIDs.
@@ -232,7 +260,7 @@ end the schedule, and jobs stop when the host does.
   of all orders add up to the position. An amount that rests on an unknown fill
   or a missing mark is null.
 - `POST /v1/tracked-positions/analyze` prices a position's
-  [views](payoff.md#position-views), with or without the legs of a new order.
+  [views](payoff.md#position-views), with or without new orders.
 - `POST /v1/tracked-positions/roll` returns the legs that close what a position,
   or one of its orders, holds and open the same strikes at a later expiration of
   the same option series. The nearest is used unless the request names a date.

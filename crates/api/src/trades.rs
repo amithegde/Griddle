@@ -209,6 +209,10 @@ pub struct TrackedPosition {
     /// Remaining contracts from recorded executions, if known.
     pub contracts: Option<Vec<PositionContract>>,
     pub orders: Vec<PositionOrder>,
+    /// The legs of each order that closes the position, in contracts. One order
+    /// when four legs are enough. Each contract is in one of them only.
+    #[serde(default)]
+    pub closing_orders: Vec<Vec<OrderLeg>>,
     /// Marks are read only when positions are listed.
     #[serde(default)]
     pub summary: PositionSummary,

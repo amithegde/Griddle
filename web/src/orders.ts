@@ -1,6 +1,7 @@
 // What an order's fields read as. The host decides what they mean.
 import type { OrderRole, OrderSummary, StrategyType, TrackedPosition } from "./api.gen";
 import { effectName, limitPrice, tifName, title } from "./format";
+import type { Pick } from "./strategies";
 import type { Tone } from "./ui/tone";
 
 export const ROLES = ["opening", "adjustment", "closing"] as const;
@@ -84,4 +85,14 @@ export function orderPrice(order: OrderSummary): { filled: boolean; text: string
   if (price == null) return null;
   const effect = (filled ? order.fillEffect : null) ?? order.ticket.limit?.effect;
   return { filled, text: `${effect ? `${effectName[effect]} ` : ""}${limitPrice(price)}` };
+}
+
+/** The host's closing orders of a position, with the contract of each leg. */
+export function closingPicks({ contracts, closingOrders }: TrackedPosition): Pick[][] {
+  return closingOrders.map((legs) =>
+    legs.flatMap(({ symbol, instruction, quantity }) => {
+      const contract = contracts?.find((held) => held.symbol === symbol)?.contract;
+      return contract ? [{ contract, instruction, quantity }] : [];
+    }),
+  );
 }
