@@ -25,8 +25,8 @@ import { Button, ButtonLink } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { Facts, type Fact } from "../ui/Figures";
 
-/** The ticket's scrolling part. */
-export const BODY = "flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto";
+/** The ticket's scrolling part, with room for focus outlines at the edges. */
+export const BODY = "-mx-1 flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-1 py-1";
 
 const mostly = (cents: number | null | undefined): string => ((cents ?? 0) < 0 ? "credit" : "debit");
 

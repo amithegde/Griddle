@@ -74,6 +74,27 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_k
 | Web checks, in `web/` | `npm run typecheck`, `npm run lint`, `npm test`, `npm run build` |
 | Regenerate web API types | `$env:GRIDDLE_UPDATE_TYPES = 1; cargo test -p griddle-api; Remove-Item Env:GRIDDLE_UPDATE_TYPES` |
 
+## React development
+
+Keep the local Griddle host running, or start it with `.\run.cmd --no-open`.
+In `web/`, run `npm.cmd ci` once and then `npm.cmd run dev`. Vite serves
+`http://127.0.0.1:5173` and applies React and CSS edits as you save. The
+development tab has its own browser session and drafts.
+
+To sign in, run this from the repository root with the host running:
+
+```powershell
+$griddleLogin = cargo run --quiet -p griddle-cli -- open --print-url
+if ($LASTEXITCODE -eq 0) {
+    $griddleLoginUrl = [uri]($griddleLogin | ConvertFrom-Json).url
+    Start-Process ('http://127.0.0.1:5173/' + $griddleLoginUrl.Fragment)
+}
+```
+
+Vite forwards API requests to loopback port `17345` by default. For a host on
+another loopback port, set `GRIDDLE_DEV_HOST_PORT` before starting Vite and pass
+the matching `--host 127.0.0.1:<port>` before `open` in the CLI command.
+
 ## Check tiers
 
 | Stage | Run |
