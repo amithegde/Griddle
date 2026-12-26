@@ -40,6 +40,7 @@ export const routes = {
   SIGN_IN_REDIRECT: "/v1/schwab/sign-in/redirect",
   SCHWAB_CREDENTIALS: "/v1/schwab/credentials",
   SCHWAB_ACCOUNTS: "/v1/schwab/accounts",
+  SECRETS: "/v1/secrets",
   JOBS: "/v1/jobs",
   JOB_HISTORY: "/v1/jobs/history",
   JOB_SCHEDULE: "/v1/jobs/schedule",
@@ -593,6 +594,14 @@ defaultId: string | null, locked: boolean,
 automatic: boolean, };
 
 export type SelectSchwabAccount = { accountId: string, };
+
+export type SaveSecretRequest = { provider: SecretProvider, value: SecretText, };
+
+export type SecretProvider = "openAi" | "anthropic" | "xai" | "jev" | "alphaVantage";
+
+export type SecretState = "missing" | "saved" | "unreadable";
+
+export type SecretStatus = { provider: SecretProvider, state: SecretState, };
 
 export type SecretText = string;
 

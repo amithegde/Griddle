@@ -14,7 +14,7 @@ export const PAGES = {
 export type Page = keyof typeof PAGES;
 
 export const pageHref = (page: Page): string => `#/${page}`;
-export const SETTINGS_TABS = { general: "General", schwab: "Schwab", strategies: "Strategies" } as const;
+export const SETTINGS_TABS = { general: "General", schwab: "Schwab", secrets: "Secrets", strategies: "Strategies" } as const;
 export type SettingsTab = keyof typeof SETTINGS_TABS;
 export const settingsHref = (tab: SettingsTab): string => `#/settings/${tab}`;
 export const builderHref = (positionId: string): string =>

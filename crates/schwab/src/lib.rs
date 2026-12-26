@@ -11,8 +11,8 @@ mod types;
 pub use auth::{AuthStatus, Authorization, LastRefresh, RefreshOutcome};
 pub use rest::{ClientConfig, SchwabClient};
 pub use store::{
-    AppCredentials, AppSource, DpapiStore, GrantLock, MemoryStore, Secret, TlsIdentity,
-    TokenDictionary, TokenGrant, TokenStore,
+    AppCredentials, AppSource, DpapiSecretFile, DpapiStore, GrantLock, MemoryStore, Secret,
+    TlsIdentity, TokenDictionary, TokenGrant, TokenStore,
 };
 pub use stream::{
     Feed, MarketActivity, StreamEvent, StreamHandle, StreamQuote, StreamService, Subscription,

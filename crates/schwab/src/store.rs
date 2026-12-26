@@ -607,12 +607,7 @@ impl DpapiStore {
     }
 
     fn remove(&self, name: &str) -> Result<(), Error> {
-        match fs::remove_file(self.directory.join(name)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                Err(Error::Store("could not remove encrypted file"))
-            }
-            _ => Ok(()),
-        }
+        remove_file(&self.directory.join(name))
     }
 
     pub fn save_tls_identity(&self, identity: &TlsIdentity) -> Result<(), Error> {
@@ -629,46 +624,11 @@ impl DpapiStore {
     }
 
     fn load<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<Option<T>, Error> {
-        let encrypted = match fs::read(self.directory.join(name)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(Error::Store("could not read encrypted file")),
-        };
-        let plaintext = Zeroizing::new(protect(&encrypted, false)?);
-        let plaintext = plaintext
-            .strip_prefix(b"\xef\xbb\xbf")
-            .unwrap_or(&plaintext);
-        serde_json::from_slice(plaintext)
-            .map(Some)
-            .map_err(|_| Error::Store("invalid encrypted JSON payload"))
+        load_file(&self.directory.join(name))
     }
 
     fn save(&self, name: &str, data: &impl Serialize) -> Result<(), Error> {
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(data).map_err(|_| Error::Store("could not encode JSON"))?,
-        );
-        let encrypted = protect(&plaintext, true)?;
-        fs::create_dir_all(&self.directory)
-            .map_err(|_| Error::Store("could not create store directory"))?;
-        let temporary = self
-            .directory
-            .join(format!(".{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-                .map_err(|_| Error::Store("could not create encrypted temporary file"))?;
-            file.write_all(&encrypted)
-                .and_then(|()| file.sync_all())
-                .map_err(|_| Error::Store("could not write encrypted temporary file"))?;
-            drop(file);
-            replace(&temporary, &self.directory.join(name))
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        save_file(&self.directory.join(name), data)
     }
     fn try_named_lock(&self, name: &str) -> Result<Option<Box<dyn GrantLock>>, Error> {
         fs::create_dir_all(&self.directory)
@@ -686,6 +646,82 @@ impl DpapiStore {
             Err(TryLockError::Error(_)) => Err(Error::Store("could not acquire store lock")),
         }
     }
+}
+
+/// One host-selected file containing a secret protected by current-user Windows DPAPI.
+pub struct DpapiSecretFile(PathBuf);
+
+impl DpapiSecretFile {
+    pub fn at(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    /// A missing file is empty. An unreadable or invalid file is an error.
+    pub fn load(&self) -> Result<Option<Secret>, Error> {
+        load_file(&self.0)
+    }
+
+    /// Replaces the file atomically after encryption and a successful write.
+    pub fn save(&self, value: &Secret) -> Result<(), Error> {
+        save_file(&self.0, value)
+    }
+
+    /// Removes a file, including an unreadable one. A missing file is already removed.
+    pub fn remove(&self) -> Result<(), Error> {
+        remove_file(&self.0)
+    }
+}
+
+fn remove_file(path: &Path) -> Result<(), Error> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(Error::Store("could not remove encrypted file"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn load_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, Error> {
+    let encrypted = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Error::Store("could not read encrypted file")),
+    };
+    let plaintext = Zeroizing::new(protect(&encrypted, false)?);
+    let plaintext = plaintext
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(&plaintext);
+    serde_json::from_slice(plaintext)
+        .map(Some)
+        .map_err(|_| Error::Store("invalid encrypted JSON payload"))
+}
+
+fn save_file(path: &Path, data: &impl Serialize) -> Result<(), Error> {
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(data).map_err(|_| Error::Store("could not encode JSON"))?,
+    );
+    let encrypted = protect(&plaintext, true)?;
+    let directory = path
+        .parent()
+        .ok_or(Error::Store("missing store directory"))?;
+    fs::create_dir_all(directory).map_err(|_| Error::Store("could not create store directory"))?;
+    let temporary = directory.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|_| Error::Store("could not create encrypted temporary file"))?;
+        file.write_all(&encrypted)
+            .and_then(|()| file.sync_all())
+            .map_err(|_| Error::Store("could not write encrypted temporary file"))?;
+        drop(file);
+        replace(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 impl GrantLock for File {}

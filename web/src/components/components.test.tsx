@@ -37,6 +37,7 @@ import { Field, Input } from "../ui/Field";
 import { App } from "./App";
 import { tokenSummary } from "../connection";
 import { openHome } from "../pages";
+import { Settings } from "./Settings";
 import { SchwabSettings } from "./SchwabSettings";
 
 beforeAll(() => {
@@ -116,6 +117,99 @@ function openedTab() {
 }
 
 const SCHWAB = "https://schwab.invalid/authorize?client_id=fake-key";
+
+describe("secret settings", () => {
+  const action = async (host: HTMLElement, name: string) => {
+    const control = host.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`);
+    if (!control) throw new Error(`No button ${name}`);
+    await act(async () => { control.click(); await flush(); });
+  };
+
+  it("sends a masked API key once, clears the field, and removes the key only on confirmation", async () => {
+    window.history.replaceState(null, "", "/#/settings/secrets");
+    const { api, desk, storage } = workspace();
+    const secret = "synthetic-openai-key";
+    api.on("GET", routes.SECRETS, () => [
+      { provider: "openAi", state: "missing" },
+      { provider: "anthropic", state: "unreadable" },
+    ]);
+    api.on("POST", routes.SECRETS, () => ({ provider: "openAi", state: "saved" }));
+    const remove = `${routes.SECRETS}?provider=openAi`;
+    api.on("DELETE", remove, () => ({ provider: "openAi", state: "missing" }));
+    const host = render(<Settings desk={desk} />);
+    await act(flush);
+
+    await action(host, "Add key for OpenAI");
+    const input = field(host, "OpenAI API key");
+    expect(input.type).toBe("password");
+    expect(input.value).toBe("");
+    input.value = secret;
+    await click(host, "Save key");
+    expect(input.value).toBe("");
+    expect(host.innerHTML).not.toContain(secret);
+    expect(storage.dump() + JSON.stringify(window.localStorage)).not.toContain(secret);
+    expect(api.sent("POST", routes.SECRETS)).toEqual([{ provider: "openAi", value: secret }]);
+
+    await action(host, "Replace key for OpenAI");
+    expect(field(host, "OpenAI API key").value).toBe("");
+    field(host, "OpenAI API key").value = "synthetic-discarded-key";
+    await click(host, "Cancel");
+    expect(api.sent("POST", routes.SECRETS)).toHaveLength(1);
+    await action(host, "Remove key for OpenAI");
+    expect(api.sent("DELETE", remove)).toHaveLength(0);
+    await click(host, "Remove key");
+    expect(api.sent("DELETE", remove)).toHaveLength(1);
+    expect(host.querySelector('button[aria-label="Add key for OpenAI"]')).not.toBeNull();
+    expect(host.textContent).toContain("Unreadable");
+  });
+
+  it("clears the key before sending and keeps the field empty after a refusal", async () => {
+    window.history.replaceState(null, "", "/#/settings/secrets");
+    const { api, desk } = workspace();
+    api.on("GET", routes.SECRETS, () => [{ provider: "openAi", state: "saved" }]);
+    const host = render(<Settings desk={desk} />);
+    await act(flush);
+    await action(host, "Replace key for OpenAI");
+    const input = field(host, "OpenAI API key");
+    input.value = "synthetic-refused-key ";
+    let valueAtSend = input.value;
+    api.on("POST", routes.SECRETS, () => {
+      valueAtSend = input.value;
+      throw new HostError("Remove leading or trailing whitespace from the API key", 400, "invalidRequest");
+    });
+    await click(host, "Save key");
+    expect(valueAtSend).toBe("");
+    expect(field(host, "OpenAI API key").value).toBe("");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("whitespace");
+    expect(host.querySelector("[data-badge]")?.textContent).toBe("Saved");
+  });
+
+  it.each([false, true])("refreshes status after a lost removal response, with failed refresh %s", async (failRefresh) => {
+    window.history.replaceState(null, "", "/#/settings/secrets");
+    const { api, desk } = workspace();
+    let removed = false;
+    let failRead = failRefresh;
+    api.on("GET", routes.SECRETS, () => {
+      if (removed && failRead) throw new HostError("Could not read key status.");
+      return [{ provider: "openAi", state: removed ? "missing" : "saved" }];
+    });
+    api.on("DELETE", `${routes.SECRETS}?provider=openAi`, () => {
+      removed = true;
+      throw new HostError("The local host did not respond.");
+    });
+    const host = render(<Settings desk={desk} />);
+    await act(flush);
+    await action(host, "Remove key for OpenAI");
+    await click(host, "Remove key");
+    if (failRefresh) {
+      expect(host.querySelector("[data-badge]")).toBeNull();
+      expect(host.querySelector('[role="alert"]')?.textContent).toBe("Could not read key status.");
+      failRead = false;
+      await click(host, "Retry");
+    }
+    expect(host.querySelector("[data-badge]")?.textContent).toBe("Not saved");
+  });
+});
 
 function expectNoSecrets(storage: { dump(): string }) {
   for (const secret of ["fake-access-value", "fake-key", "fake-secret", "fake-code"]) {

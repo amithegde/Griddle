@@ -95,6 +95,201 @@ fn web_directory() -> TempDir {
     directory
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn integration_keys_can_be_replaced_and_removed_independently_across_restarts() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
+    let route = api::routes::SECRETS;
+    let directory = fixture
+        .directory
+        .path()
+        .join("secrets")
+        .join("integrations");
+    let keys = [
+        ("openAi", "openai.dpapi"),
+        ("anthropic", "anthropic.dpapi"),
+        ("xai", "xai.dpapi"),
+        ("jev", "jev.dpapi"),
+        ("alphaVantage", "alpha-vantage.dpapi"),
+    ];
+    let statuses = |state: &str| {
+        Value::Array(
+            keys.iter()
+                .map(|(provider, _)| json!({ "provider": provider, "state": state }))
+                .collect(),
+        )
+    };
+    assert_eq!(
+        request(&app, fixture.request(route, None)).await,
+        (StatusCode::OK, statuses("missing"))
+    );
+    for (provider, filename) in keys {
+        let value = format!("synthetic-key-for-{provider}");
+        let req = fixture.request(route, Some(json!({ "provider": provider, "value": value })));
+        let (status, headers, reply) = text(&app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({ "provider": provider, "state": "saved" })
+        );
+        let path = directory.join(filename);
+        let ciphertext = fs::read(&path).unwrap();
+        assert!(
+            !ciphertext
+                .windows(value.len())
+                .any(|bytes| bytes == value.as_bytes())
+        );
+        let stored = griddle_schwab::DpapiSecretFile::at(path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert!(stored.expose() == value);
+    }
+
+    let replacement = "synthetic-replacement-key";
+    let req = fixture.request(
+        route,
+        Some(json!({ "provider": "openAi", "value": replacement })),
+    );
+    assert_eq!(
+        request(&app, req).await,
+        (
+            StatusCode::OK,
+            json!({ "provider": "openAi", "state": "saved" })
+        )
+    );
+    drop(app);
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
+    assert_eq!(
+        request(&app, fixture.request(route, None)).await,
+        (StatusCode::OK, statuses("saved"))
+    );
+    let stored = griddle_schwab::DpapiSecretFile::at(directory.join("openai.dpapi"))
+        .load()
+        .unwrap()
+        .unwrap();
+    assert!(stored.expose() == replacement);
+    let stored = griddle_schwab::DpapiSecretFile::at(directory.join("anthropic.dpapi"))
+        .load()
+        .unwrap()
+        .unwrap();
+    assert!(stored.expose() == "synthetic-key-for-anthropic");
+
+    let req = || delete(&format!("{route}?provider=openAi"), &fixture);
+    for _ in 0..2 {
+        assert_eq!(
+            request(&app, req()).await,
+            (
+                StatusCode::OK,
+                json!({ "provider": "openAi", "state": "missing" })
+            )
+        );
+    }
+    let mut expected = statuses("saved");
+    expected[0]["state"] = json!("missing");
+    assert_eq!(
+        request(&app, fixture.request(route, None)).await,
+        (StatusCode::OK, expected)
+    );
+    assert!(!directory.join("openai.dpapi").exists());
+    assert_eq!(fixture.mock.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn integration_key_requests_reject_unauthorized_and_invalid_writes() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
+    let route = api::routes::SECRETS;
+    let mut unauthorized_delete = delete(&format!("{route}?provider=openAi"), &fixture);
+    unauthorized_delete
+        .headers_mut()
+        .remove(header::AUTHORIZATION);
+    for req in [
+        make_request(route, Some(HOST), None, None),
+        make_request(
+            route,
+            Some(HOST),
+            None,
+            Some(json!({ "provider": "openAi", "value": "synthetic-key" })),
+        ),
+        unauthorized_delete,
+    ] {
+        assert_eq!(request(&app, req).await.0, StatusCode::UNAUTHORIZED);
+    }
+    for (provider, value, expected) in [
+        ("openAi", " ".to_owned(), StatusCode::BAD_REQUEST),
+        (
+            "openAi",
+            "synthetic-key ".to_owned(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "openAi",
+            "synthetic\nkey".to_owned(),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("openAi", "a".repeat(4097), StatusCode::BAD_REQUEST),
+        (
+            "../schwab-app",
+            "synthetic-key".to_owned(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let req = fixture.request(route, Some(json!({ "provider": provider, "value": value })));
+        let (status, _, reply) = text(&app, req).await;
+        assert_eq!(status, expected);
+        assert!(!reply.contains("synthetic") && !reply.contains("schwab-app"));
+    }
+    assert_eq!(
+        request(&app, delete(&format!("{route}?provider=schwab"), &fixture))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        !fixture
+            .directory
+            .path()
+            .join("secrets")
+            .join("integrations")
+            .exists()
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn unreadable_integration_key_can_be_removed_without_affecting_schwab() {
+    let fixture = Fixture::new().await;
+    let directory = fixture.directory.path().join("secrets");
+    let path = directory.join("integrations").join("openai.dpapi");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"unreadable").unwrap();
+    fs::write(directory.join("schwab-app.dpapi"), b"schwab-file").unwrap();
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
+    let route = api::routes::SECRETS;
+    let (status, body) = request(&app, fixture.request(route, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body[0],
+        json!({ "provider": "openAi", "state": "unreadable" })
+    );
+    let req = delete(&format!("{route}?provider=openAi"), &fixture);
+    assert_eq!(
+        request(&app, req).await,
+        (
+            StatusCode::OK,
+            json!({ "provider": "openAi", "state": "missing" })
+        )
+    );
+    assert!(!path.exists());
+    assert_eq!(
+        fs::read(directory.join("schwab-app.dpapi")).unwrap(),
+        b"schwab-file"
+    );
+}
+
 fn login(code: &api::SecretText) -> Request<Body> {
     make_request(
         api::routes::SESSION,
@@ -659,6 +854,7 @@ async fn nothing_secret_is_ever_recorded() {
     use super::sign_in::{free_port, parameters};
 
     const CODE: &str = "secret-authorization-code";
+    const INTEGRATION_KEY: &str = "synthetic-integration-api-key";
     const KEYS: [&str; 3] = [
         "secrecy-key-sent",
         "secrecy-key-refused",
@@ -682,6 +878,12 @@ async fn nothing_secret_is_ever_recorded() {
     let send = async |req: Request<Body>| text(&app, req).await.0;
     let get = |path: &str| fixture.request(path, None);
     let post = |path: &str, body: Value| fixture.request(path, Some(body));
+
+    let save_key = post(
+        api::routes::SECRETS,
+        json!({ "provider": "openAi", "value": INTEGRATION_KEY }),
+    );
+    assert_eq!(send(save_key).await, StatusCode::OK);
 
     // Refused pastes, then a token that must be refreshed before it is used.
     let issued = Utc::now();
@@ -788,6 +990,7 @@ async fn nothing_secret_is_ever_recorded() {
         "MockAccount",
         "PRIVATE-BROKER-TEXT",
         CODE,
+        INTEGRATION_KEY,
         &broker,
         &fixture.token,
         &session,

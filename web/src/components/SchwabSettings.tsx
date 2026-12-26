@@ -7,15 +7,11 @@ import { hasApp, renewable, renewalFailed, tokenSummary } from "../connection";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
-import { Checkbox, control, Field, Input } from "../ui/Field";
+import { Checkbox, control, Field, Input, secretInput, supportsSecretMask } from "../ui/Field";
 import { Facts, type Fact } from "../ui/Figures";
 import { Card, CardHeader } from "../ui/Card";
 import { cx } from "../ui/tone";
 import { AccountPicker } from "./AccountPicker";
-
-/** Fields are masked by style; a browser without it gets password inputs. */
-const masks =
-  typeof CSS !== "undefined" && CSS.supports?.("-webkit-text-security", "disc") === true;
 
 /** The chosen callback URL is not a secret, so this browser remembers it. */
 const CALLBACK_KEY = "griddle.callback";
@@ -162,13 +158,6 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
       return null;
     });
 
-  const hidden = {
-    autoComplete: "off",
-    autoCorrect: "off",
-    spellCheck: false,
-    type: masks ? "text" : "password",
-    className: "secret",
-  } as const;
   const status = desk.tokenUnknown ? null : desk.token;
   const now = desk.now();
   const signInLeft = status ? renewable(status, now) : null;
@@ -291,10 +280,10 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
               {showAppFields && (
                 <>
                   <Field label="App key">
-                    <Input ref={appKey} {...hidden} />
+                    <Input ref={appKey} {...secretInput} />
                   </Field>
                   <Field label="App secret">
-                    <Input ref={appSecret} {...hidden} />
+                    <Input ref={appSecret} {...secretInput} />
                   </Field>
                 </>
               )}
@@ -386,7 +375,7 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
                   </p>
                 )}
                 <Field label="If that page cannot connect, paste its address">
-                  <Input ref={redirect} {...hidden} />
+                  <Input ref={redirect} {...secretInput} />
                 </Field>
                 <Button className="self-start" disabled={busy}>
                   Finish sign-in
@@ -407,7 +396,7 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
                   spellCheck={false}
                 />
               </Field>
-              {!masks && (
+              {!supportsSecretMask && (
                 <p className="text-sm text-warn">This browser shows the pasted token as text.</p>
               )}
               <p className="text-xs text-muted">

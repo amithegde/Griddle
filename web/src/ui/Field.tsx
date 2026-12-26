@@ -6,6 +6,18 @@ import { cx } from "./tone";
 export const control =
   "h-8 w-full min-w-0 rounded-md border border-line-strong bg-surface px-2.5 text-ink placeholder:text-muted disabled:opacity-50";
 
+export const supportsSecretMask =
+  typeof CSS !== "undefined" && CSS.supports?.("-webkit-text-security", "disc") === true;
+
+/** Use CSS masking where supported so the browser treats this as an API key field. */
+export const secretInput = {
+  autoComplete: "off",
+  autoCorrect: "off",
+  spellCheck: false,
+  type: supportsSecretMask ? "text" : "password",
+  className: "secret",
+} as const;
+
 export function Input({ className, ...rest }: ComponentProps<"input">) {
   return <input autoComplete="off" {...rest} className={cx(control, className)} />;
 }

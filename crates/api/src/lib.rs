@@ -8,6 +8,7 @@ mod jobs;
 mod market;
 mod orders;
 mod payoff;
+mod secrets;
 mod telemetry;
 mod trades;
 #[cfg(test)]
@@ -19,6 +20,7 @@ pub use jobs::*;
 pub use market::*;
 pub use orders::*;
 pub use payoff::*;
+pub use secrets::*;
 use serde::{Deserialize, Serialize};
 pub use telemetry::*;
 pub use trades::*;
@@ -68,6 +70,7 @@ pub mod routes {
     pub const SIGN_IN_REDIRECT: &str = "/v1/schwab/sign-in/redirect"; // POST
     pub const SCHWAB_CREDENTIALS: &str = "/v1/schwab/credentials"; // DELETE
     pub const SCHWAB_ACCOUNTS: &str = "/v1/schwab/accounts"; // GET, POST
+    pub const SECRETS: &str = "/v1/secrets"; // GET, POST, DELETE
     pub const JOBS: &str = "/v1/jobs"; // GET
     pub const JOB_HISTORY: &str = "/v1/jobs/history"; // GET
     pub const JOB_SCHEDULE: &str = "/v1/jobs/schedule"; // POST

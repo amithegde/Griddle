@@ -11,6 +11,7 @@ mod market;
 mod orders;
 mod positions;
 mod roll;
+mod secrets;
 mod session;
 mod sign_in;
 mod storage;
@@ -23,7 +24,7 @@ mod valuation;
 use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
@@ -194,6 +195,7 @@ struct Inner {
     config: ClientConfig,
     /// Protected Schwab connection details and callback certificate for this user.
     saved: Option<DpapiStore>,
+    integration_secrets: PathBuf,
     session: RwLock<Arc<Session>>,
     sign_ins: sign_in::SignIns,
     tracking: tokio::sync::Mutex<orders::Tracking>,
@@ -230,6 +232,7 @@ impl Host {
             account,
             config,
             saved,
+            integration_secrets: directory.join("secrets").join("integrations"),
             session: RwLock::new(session),
             sign_ins: sign_in::SignIns::new(cleanup_pending),
             tracking: Default::default(),
@@ -303,6 +306,12 @@ impl Host {
                     .delete(session::delete),
             )
             .route(routes::TOKEN_APP, post(session::add_app))
+            .route(
+                routes::SECRETS,
+                get(secrets::list)
+                    .post(secrets::save)
+                    .delete(secrets::remove),
+            )
             .route(routes::TOKEN_AUTO_REFRESH, post(session::set_auto_refresh))
             .route(
                 routes::SCHWAB_ACCOUNTS,

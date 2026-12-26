@@ -224,6 +224,7 @@ Rules:
 ### Settings
 - `General` (`#/settings/general`, also `#/settings`): the default page and the theme, from a small preview of each, apply on selection.
 - `Schwab` (`#/settings/schwab`): linked accounts and Schwab connection controls.
+- `Secrets` (`#/settings/secrets`): add, replace, and remove API keys for OpenAI, Anthropic, xAI, Jev, and Alpha Vantage. The page shows each key's local storage status and masks text while it is entered.
 - `Strategies` (`#/settings/strategies`): create or rename strategy labels, see position usage, and map each strategy to a linked Schwab account or the default. Old `#/strategies` bookmarks open this tab.
 - `Default page`: `Positions`, `Orders`, `Builder`, `Strategies` (in Settings), `Analytics` or `Jobs`. It opens when Griddle starts without a page in its address, and from `Griddle` in the navigation. A reload keeps the current page and tab.
 

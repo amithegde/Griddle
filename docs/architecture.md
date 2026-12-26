@@ -63,6 +63,13 @@ is stale.
   current-user scope with no optional entropy. Keep
   plaintext secrets and authorization headers out of repository files and
   logs.
+- Store API keys for OpenAI, Anthropic, xAI, Jev, and Alpha Vantage in
+  individual files under `%LOCALAPPDATA%\Griddle\secrets\integrations\` using
+  the same current-user DPAPI protection. `GET /v1/secrets` lists each
+  provider and its local storage status. `POST /v1/secrets` saves or
+  replaces a key supplied as `{ provider, value }`, and
+  `DELETE /v1/secrets?provider=…` removes it. The management API returns
+  status only and makes no provider requests.
 - Record verified and unverified dependencies in the
   [trusted base](trusted-base.md).
 

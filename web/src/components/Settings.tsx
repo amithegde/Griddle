@@ -8,6 +8,7 @@ import { Icon } from "../ui/Icon";
 import { Segmented } from "../ui/Segmented";
 import { TabLinks } from "../ui/Tabs";
 import { SchwabSettings } from "./SchwabSettings";
+import { SecretsSettings } from "./SecretsSettings";
 import { StrategySettings } from "./StrategySettings";
 
 export function Settings({ desk }: { desk: Desk }) {
@@ -17,8 +18,10 @@ export function Settings({ desk }: { desk: Desk }) {
       <TabLinks label="Settings tabs" value={tab} href={settingsHref}
         tabs={(Object.keys(SETTINGS_TABS) as SettingsTab[]).map((each) => ({ value: each, name: SETTINGS_TABS[each] }))} />
     </Card>
-    {tab === "schwab" ? <SchwabSettings desk={desk} /> : tab === "strategies"
-      ? <StrategySettings key={desk.token?.connectionId} desk={desk} /> : <General />}
+    {tab === "general" && <General />}
+    {tab === "schwab" && <SchwabSettings desk={desk} />}
+    {tab === "secrets" && <SecretsSettings desk={desk} />}
+    {tab === "strategies" && <StrategySettings key={desk.token?.connectionId} desk={desk} />}
   </>;
 }
 
