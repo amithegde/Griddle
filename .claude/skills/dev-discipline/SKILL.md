@@ -7,6 +7,9 @@ description: Preserves invariants and verifies changes on the intended candidate
 
 ## Before code
 
+- For a business rule, state transition, or function others call, follow
+  [write-contracts](../write-contracts/SKILL.md): state what it promises, then
+  choose the type, proof, check, or test that enforces it.
 - Follow [write-tests](../write-tests/SKILL.md): list the scenarios the change
   can reach and the test for each, then write code. Bug fixes start with a
   failing test. Hand the list to the reviewer with the change.

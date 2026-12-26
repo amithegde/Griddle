@@ -24,6 +24,7 @@ Read the canonical skill before the corresponding work.
 | Implementing a scoped change | [implement](.claude/skills/implement/SKILL.md) |
 | Adding, changing or reviewing anything visible in `web/` | [ux-design](.claude/skills/ux-design/SKILL.md) |
 | Editing code or running its checks | [dev-discipline](.claude/skills/dev-discipline/SKILL.md) |
+| Writing or changing a business rule, state transition, or shared function | [write-contracts](.claude/skills/write-contracts/SKILL.md) |
 | Planning, writing or changing tests | [write-tests](.claude/skills/write-tests/SKILL.md) |
 | Reviewing or accepting implementation | [perform-code-review](.claude/skills/perform-code-review/SKILL.md) |
 | Reviewing a boundary crossing | [code-review-focus-areas](.claude/skills/code-review-focus-areas/SKILL.md) |
