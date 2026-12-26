@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use flate2::{Compression, write::GzEncoder};
 use griddle_api::{API_TOKEN_FILE, routes::*, telemetry_routes};
 use serde_json::{Value, json};
 
@@ -45,6 +46,7 @@ impl Drop for TestConfig {
 struct Request {
     line: String,
     body: Value,
+    accepts_gzip: bool,
     /// The trace ID of its `traceparent`.
     trace: String,
 }
@@ -56,6 +58,7 @@ fn read_request(socket: &mut TcpStream, addr: &str) -> Request {
     let mut length = 0;
     let mut authenticated = false;
     let mut correct_host = false;
+    let mut accepts_gzip = false;
     let mut traces = Vec::new();
     loop {
         let mut header = String::new();
@@ -69,6 +72,7 @@ fn read_request(socket: &mut TcpStream, addr: &str) -> Request {
             "authorization" => authenticated = value == "Bearer mock-secret",
             "host" => correct_host = value == addr,
             "content-length" => length = value.parse().unwrap(),
+            "accept-encoding" => accepts_gzip = value.split(',').any(|part| part.trim() == "gzip"),
             "traceparent" => traces.push(value.to_owned()),
             _ => {}
         }
@@ -97,6 +101,7 @@ fn read_request(socket: &mut TcpStream, addr: &str) -> Request {
     Request {
         line: line.trim_end().into(),
         body,
+        accepts_gzip,
         trace,
     }
 }
@@ -104,8 +109,9 @@ fn read_request(socket: &mut TcpStream, addr: &str) -> Request {
 fn mock_server(
     status: &'static str,
     headers: String,
-    response: String,
+    response: impl Into<Vec<u8>>,
 ) -> (String, JoinHandle<Request>) {
+    let response = response.into();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     listener.set_nonblocking(true).unwrap();
@@ -131,10 +137,11 @@ fn mock_server(
         let request = read_request(&mut socket, &server_addr);
         write!(
             socket,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{response}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
             response.len()
         )
         .unwrap();
+        socket.write_all(&response).unwrap();
         request
     });
     (addr, task)
@@ -154,6 +161,44 @@ fn run(config: &TestConfig, args: &[&str], response: Value) -> (Output, Request)
 fn json_line(output: &[u8]) -> Value {
     assert_eq!(output.split(|byte| *byte == b'\n').count(), 2);
     serde_json::from_slice(output).unwrap()
+}
+
+#[test]
+fn decodes_gzip_json_for_successes_and_api_errors() {
+    let config = TestConfig::new();
+    for (status, body, exit) in [
+        (
+            "200 OK",
+            json!({"auth":{"state":"authorized"},"stream":{"state":"connected"}}),
+            0,
+        ),
+        (
+            "503 Service Unavailable",
+            json!({"code":"brokerUnavailable","message":"No quotes available"}),
+            5,
+        ),
+    ] {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        serde_json::to_writer(&mut encoder, &body).unwrap();
+        let (addr, server) = mock_server(
+            status,
+            "Content-Encoding: gzip\r\n".into(),
+            encoder.finish().unwrap(),
+        );
+        let output = config.cli(&addr, &["health"]).output().unwrap();
+        let request = server.join().unwrap();
+        assert!(request.accepts_gzip);
+        assert_eq!(output.status.code(), Some(exit));
+        if exit == 0 {
+            assert_eq!(json_line(&output.stdout), body);
+        } else {
+            assert!(output.stdout.is_empty());
+            let error = json_line(&output.stderr);
+            assert_eq!(error["status"], 503);
+            assert_eq!(error["code"], body["code"]);
+            assert_eq!(error["message"], body["message"]);
+        }
+    }
 }
 
 fn ticket() -> Value {
@@ -286,7 +331,7 @@ fn preview_and_analyze_forward_padded_and_compact_legs() {
     );
     assert_eq!(request.body, json!({"ticket": disk_ticket, "trade": paper}));
 
-    let (addr, server) = mock_server("200 OK", String::new(), "{}".into());
+    let (addr, server) = mock_server("200 OK", String::new(), "{}");
     let mut child = config
         .cli(
             &addr,

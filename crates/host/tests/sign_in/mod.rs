@@ -165,10 +165,12 @@ async fn signing_in_connects_saves_on_request_and_reuses_the_certificate() {
     let before = sign_in.status().await;
     assert_eq!(before["savedCredentials"], false);
 
-    let (status, started) = sign_in
-        .send(api::routes::SIGN_IN, Some(sign_in.body(true, true)))
-        .await;
+    let req = sign_in
+        .fixture
+        .request(api::routes::SIGN_IN, Some(sign_in.body(true, true)));
+    let (status, _, started) = uncompressed(&sign_in.app, req).await;
     assert_eq!(status, StatusCode::OK, "{started}");
+    let started: Value = serde_json::from_str(&started).unwrap();
     let sent = parameters(&started);
     assert_eq!(sent["client_id"], APP_KEY);
     assert_eq!(sent["redirect_uri"], sign_in.callback());

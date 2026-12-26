@@ -616,6 +616,55 @@ async fn ok(app: &Router, req: Request<Body>) -> Value {
     body
 }
 
+#[tokio::test]
+async fn rest_responses_negotiate_gzip_and_preserve_the_json_contract() {
+    use std::io::Read;
+
+    use flate2::read::GzDecoder;
+
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
+    for (path, body, expected) in [
+        (api::routes::HEALTH, None, StatusCode::OK),
+        (
+            api::routes::ANALYZE,
+            Some(json!({})),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let (status, plain) = request(&app, fixture.request(path, body.clone())).await;
+        assert_eq!(status, expected);
+        for (accept, compressed) in [("gzip", true), ("gzip;q=0, identity", false)] {
+            let mut req = fixture.request(path, body.clone());
+            req.headers_mut()
+                .insert(header::ACCEPT_ENCODING, accept.parse().unwrap());
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected);
+            let headers = response.headers();
+            assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            assert_eq!(headers[header::VARY], "accept-encoding");
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_ENCODING)
+                    .map(|value| value.to_str().unwrap()),
+                compressed.then_some("gzip"),
+            );
+            let bytes = to_bytes(response.into_body(), 4_000_000).await.unwrap();
+            let decoded = if compressed {
+                let mut decoded = Vec::new();
+                GzDecoder::new(bytes.as_ref())
+                    .read_to_end(&mut decoded)
+                    .unwrap();
+                decoded
+            } else {
+                bytes.to_vec()
+            };
+            assert_eq!(serde_json::from_slice::<Value>(&decoded).unwrap(), plain);
+        }
+    }
+}
+
 fn ticket() -> Value {
     json!({"symbol":"SPX","legs":[{"symbol":SYMBOL,"quantity":1,"instruction":"buyToOpen"}],
         "quantity":3,"limit":{"effect":"debit","price":100_000},"timeInForce":"day"})

@@ -43,6 +43,17 @@ async fn text(app: &Router, req: Request<Body>) -> (StatusCode, header::HeaderMa
     )
 }
 
+pub(super) async fn uncompressed(
+    app: &Router,
+    mut req: Request<Body>,
+) -> (StatusCode, header::HeaderMap, String) {
+    req.headers_mut()
+        .insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+    let response = text(app, req).await;
+    assert!(!response.1.contains_key(header::CONTENT_ENCODING));
+    response
+}
+
 pub(super) fn assert_no_secret(text: &str, context: &str) {
     for secret in SECRETS {
         assert!(!text.contains(secret), "{context} holds {secret}: {text}");
@@ -70,8 +81,16 @@ fn web_directory() -> TempDir {
     let directory = tempfile::tempdir().unwrap();
     let web = directory.path().join("web");
     fs::create_dir_all(web.join("assets")).unwrap();
-    fs::write(web.join("index.html"), "<title>Griddle index</title>").unwrap();
-    fs::write(web.join("assets/app.js"), "export {};").unwrap();
+    fs::write(
+        web.join("index.html"),
+        "<!doctype html><title>Griddle index</title>",
+    )
+    .unwrap();
+    fs::write(
+        web.join("assets/app.js"),
+        "export {}; // Griddle script fixture",
+    )
+    .unwrap();
     fs::write(directory.path().join("outside.txt"), "outside-the-web-root").unwrap();
     directory
 }
@@ -156,10 +175,11 @@ async fn sessions_reach_the_api_but_cannot_mint_login_codes() {
         request(&app, mint(&session)).await.0,
         StatusCode::UNAUTHORIZED
     );
-    let (status, minted) = request(&app, mint(&fixture.token)).await;
+    let (status, _, minted) = uncompressed(&app, mint(&fixture.token)).await;
     assert_eq!(status, StatusCode::OK, "{minted}");
+    let minted: Value = serde_json::from_str(&minted).unwrap();
     let code = api::SecretText::from(minted["code"].as_str().unwrap().to_owned());
-    assert_eq!(request(&app, login(&code)).await.0, StatusCode::OK);
+    assert_eq!(uncompressed(&app, login(&code)).await.0, StatusCode::OK);
 
     // Sessions belong to one host run.
     let restarted = fixture.router(&host);
@@ -237,7 +257,7 @@ async fn the_web_app_is_served_with_strict_headers_and_no_escape() {
         ("/some/view", "text/html; charset=utf-8", "Griddle index"),
         ("/assets/app.js", "text/javascript; charset=utf-8", "export"),
     ] {
-        let (status, headers, body) = text(&app, get(path)).await;
+        let (status, headers, body) = uncompressed(&app, get(path)).await;
         assert_eq!(status, StatusCode::OK, "{path}");
         assert_eq!(headers[header::CONTENT_TYPE], content_type);
         assert!(body.contains(expected), "{path}: {body}");
@@ -556,7 +576,7 @@ async fn an_exported_token_connects_another_host() {
             app.clone(),
             fixture.request(api::routes::TOKEN_EXPORT, Some(json!({}))),
         );
-        async move { text(&app, req).await }
+        async move { uncompressed(&app, req).await }
     };
     let (status, _, refused) = export(&app).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");

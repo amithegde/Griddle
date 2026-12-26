@@ -36,6 +36,7 @@ use griddle_api::{ApiError, ErrorCode, HealthResponse, routes, telemetry_routes}
 use griddle_schwab::{ClientConfig, DpapiStore, MemoryStore};
 use serde::de::DeserializeOwned;
 use tokio::net::TcpListener;
+use tower_http::compression::CompressionLayer;
 
 pub use access::Access;
 pub use assets::Assets;
@@ -285,7 +286,6 @@ impl Host {
                     .delete(session::delete),
             )
             .route(routes::TOKEN_APP, post(session::add_app))
-            .route(routes::TOKEN_EXPORT, post(session::export))
             .route(routes::TOKEN_AUTO_REFRESH, post(session::set_auto_refresh))
             .route(
                 routes::SCHWAB_ACCOUNTS,
@@ -302,12 +302,15 @@ impl Host {
             .route(telemetry_routes::TRACE, get(telemetry::trace))
             .route(telemetry_routes::METRICS, get(telemetry::metric_series))
             .route(telemetry_routes::LEVEL, post(telemetry::set_level))
-            .route(routes::SIGN_IN, post(sign_in::start))
             .route(routes::SIGN_IN_REDIRECT, post(sign_in::redirect))
             .route(
                 routes::SCHWAB_CREDENTIALS,
                 delete(sign_in::forget_credentials),
             )
+            .layer(CompressionLayer::new())
+            // Responses carrying credentials or sign-in links stay uncompressed.
+            .route(routes::TOKEN_EXPORT, post(session::export))
+            .route(routes::SIGN_IN, post(sign_in::start))
             .with_state(self.clone())
             .merge(logins)
             .fallback(move |method: Method, uri: Uri| {

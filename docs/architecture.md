@@ -38,6 +38,9 @@ is stale.
   security policy limited to that origin, no inline script, and no framing,
   plus `nosniff`, `no-referrer`, and `no-store`. Static files are read once at
   startup. Unknown API paths never fall back to the app.
+- REST responses negotiate gzip through `Accept-Encoding`. The CLI advertises
+  and decodes gzip through reqwest. Small responses, static assets, and
+  responses carrying credentials or sign-in links stay uncompressed.
 - Require a bearer token on every API route except the session exchange. It is
   the per-install API token from `%LOCALAPPDATA%\Griddle\api-token`, used by
   the CLI, or a browser session token. The API token never reaches a browser.
