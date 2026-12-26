@@ -2,13 +2,14 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 
 import { accessDown, tokenSummary } from "../connection";
 import type { Desk } from "../desk";
-import { openSettings, PAGES, usePage } from "../pages";
+import { openSettings, PAGES, replaceBuilderPosition, useBuilderPosition, usePage } from "../pages";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
-import { Card, Empty } from "../ui/Card";
 import { Page } from "../ui/Page";
 import { Toast } from "../ui/Toast";
 import { Builder } from "./Builder";
+import { Analytics } from "./Analytics";
+import { PositionBuilder } from "./PositionBuilder";
 import { Dialog } from "./Dialog";
 import { Jobs } from "./Jobs";
 import { Settings } from "./Settings";
@@ -20,7 +21,9 @@ import { StrategiesPage, TradeLedger } from "./TradePages";
 export function App({ desk }: { desk: Desk }) {
   useSyncExternalStore(desk.subscribe, desk.getVersion);
   const page = usePage();
+  const positionId = useBuilderPosition();
   const building = page === "builder";
+  const positionTicketId = desk.positionTicketId;
   const [strategies, setStrategies] = useState(false);
   const symbol = useRef<HTMLInputElement>(null);
   // Each symbol's strike scroll, kept while the chain view hides the line.
@@ -29,6 +32,11 @@ export function App({ desk }: { desk: Desk }) {
   const closeStrategies = useCallback(() => setStrategies(false), []);
   // The strategy dialog belongs to the builder and does not wait for its return.
   if (strategies && !building) setStrategies(false);
+
+  // Navigation preserves the visible draft, including a position it was opened from.
+  useEffect(() => {
+    if (building && !positionId && positionTicketId) replaceBuilderPosition(positionTicketId);
+  }, [building, positionId, positionTicketId]);
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
@@ -103,7 +111,9 @@ export function App({ desk }: { desk: Desk }) {
           }
         >
           {building ? (
-            <Builder desk={desk} places={places} />
+            positionId
+              ? <PositionBuilder key={positionId} desk={desk} positionId={positionId} places={places} />
+              : <Builder desk={desk} places={places} />
           ) : page === "jobs" ? (
             <Jobs desk={desk} />
           ) : page === "settings" ? (
@@ -113,11 +123,7 @@ export function App({ desk }: { desk: Desk }) {
           ) : page === "strategies" ? (
             <StrategiesPage desk={desk} />
           ) : (
-            <Card className="flex flex-1">
-              <Empty>
-                Not built yet: this page will analyze held positions.
-              </Empty>
-            </Card>
+            <Analytics desk={desk} />
           )}
         </Page>
       </div>

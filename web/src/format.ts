@@ -65,6 +65,14 @@ export const expiry = (key: ExpirationKey): string =>
 export const contractName = (contract: OptionContract): string =>
   `${strike(contract.strike)}${contract.right === "call" ? "C" : "P"}`;
 
+/** Display an OSI symbol from order history, where full contract metadata may be absent. */
+export function optionLabel(symbol: string): string {
+  const parts = /^(.+?)\s*(\d{2})(\d{2})(\d{2})([CP])(\d{8})$/.exec(symbol);
+  if (!parts) return symbol;
+  const [, root, year, month, day, right, thousandths] = parts;
+  return `${root?.trimEnd()} ${strike(Number(thousandths) * 10)}${right} · ${dayName(`20${year}-${month}-${day}`)} ’${year}`;
+}
+
 /** Capitalizes host enum values for display. */
 export const title = (value: string): string => value.charAt(0).toUpperCase() + value.slice(1);
 

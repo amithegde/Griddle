@@ -2,8 +2,10 @@ import type { ReactNode } from "react";
 
 import type { Desk } from "../desk";
 import { HOME_PAGES, openSettings, PAGES, setHome, useHome, useSettingsTab } from "../pages";
+import { setTheme, THEMES, useTheme, type Theme } from "../theme";
 import { Card, CardHeader } from "../ui/Card";
 import { Segmented } from "../ui/Segmented";
+import { Select } from "../ui/Field";
 import { SchwabSettings } from "./SchwabSettings";
 
 export function Settings({ desk }: { desk: Desk }) {
@@ -21,6 +23,7 @@ export function Settings({ desk }: { desk: Desk }) {
 
 function General() {
   const home = useHome();
+  const theme = useTheme();
   return (
     <Card label="General" className="max-w-[880px]">
       <CardHeader title="General" note="Kept in this browser" />
@@ -34,6 +37,12 @@ function General() {
           value={home}
           onChange={setHome}
         />
+      </Setting>
+      <Setting name="Theme" does="Applies across Griddle in this browser.">
+        <Select className="w-40" aria-label="Theme" value={theme}
+          onChange={(event) => setTheme(event.target.value as Theme)}>
+          {Object.entries(THEMES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </Select>
       </Setting>
     </Card>
   );

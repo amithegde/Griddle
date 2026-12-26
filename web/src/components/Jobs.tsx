@@ -63,8 +63,8 @@ export function Jobs({ desk }: { desk: Desk }) {
     return () => board.close();
   }, [board]);
   return (
-    <div className="grid items-start gap-gutter @5xl:grid-cols-[440px_minmax(0,1fr)]">
-      <div className="flex flex-col gap-gutter @5xl:sticky @5xl:top-0 @5xl:max-h-[100cqh] @5xl:overflow-y-auto">
+    <div className="grid items-start gap-gutter @3xl:grid-cols-[minmax(300px,38%)_minmax(0,1fr)]">
+      <div className="flex flex-col gap-gutter @3xl:sticky @3xl:top-0 @3xl:max-h-[100cqh] @3xl:overflow-y-auto">
         {board.actionError && (
           <Callout tone="neg" role="alert">
             {board.actionError}
@@ -123,9 +123,8 @@ function JobCard({ desk, job }: { desk: Desk; job: Job }) {
                 : "Active"}
         </Badge>
       </CardHeader>
-      <div className="flex flex-col gap-3 px-3 pb-3">
-        <p className="text-secondary">{does}</p>
-        <code className="wrap-anywhere text-xs text-muted">{job.jobId}</code>
+      <div className="flex flex-col gap-2 px-3 pb-3">
+        <p className="text-sm text-secondary">{does}</p>
         {job.waitingFor && <p className="text-warn">{needs[job.waitingFor]}</p>}
         <Facts
           facts={[
@@ -182,6 +181,10 @@ function JobCard({ desk, job }: { desk: Desk; job: Job }) {
           <Field label="Job name"><Input required maxLength={120} value={draft} onChange={(event) => setDraft(event.target.value)} /></Field>
           <Button type="submit" disabled={board.busy || !draft.trim()}>Save name</Button>
         </form>}
+        <details className="text-xs text-muted">
+          <summary className="cursor-pointer">Job identifier</summary>
+          <code className="wrap-anywhere">{job.jobId}</code>
+        </details>
       </div>
     </Card>
   );

@@ -27,7 +27,7 @@ import { Field, Input, Select } from "../ui/Field";
 import { Facts } from "../ui/Figures";
 import { Segmented } from "../ui/Segmented";
 import { cx } from "../ui/tone";
-import { TradeFields } from "./TradePages";
+import { OrderMode, TradeFields } from "./TradePages";
 
 /** The legs and their order, beside the builder and in view while it scrolls. */
 export function SidePanel({ desk, className }: { desk: Desk; className?: string }) {
@@ -197,7 +197,7 @@ function Edit({ desk }: { desk: Desk }) {
   return (
     <>
       <div className={BODY}>
-        <TradeFields desk={desk} />
+        <OrderMode desk={desk} />
         <Field label="Quantity" inline>
           <Input
             className="max-w-24 text-right"
@@ -216,7 +216,7 @@ function Edit({ desk }: { desk: Desk }) {
           />
         </div>
         {atMarket ? (
-          <p className="text-xs text-muted">The fill price can change before execution.</p>
+          <p className="text-xs text-muted">Market orders use Day. The fill can differ from the quote.</p>
         ) : (
           <LimitFields desk={desk} />
         )}
@@ -229,19 +229,16 @@ function Edit({ desk }: { desk: Desk }) {
             onChange={(value) => desk.setTimeInForce(value)}
           />
         </div>
-        <hr className="border-line" />
-        <Facts
-          facts={[
-            [atMarket ? "Estimated cost" : "Cost", known(cost, money)],
-            ["Fees", UNKNOWN],
-            ["Buying power", UNKNOWN],
-          ]}
-        />
+        <TradeFields key={desk.trade.mode} desk={desk} />
         {desk.ticketNote && (
           <Callout tone="warn" role="status">
             {desk.ticketNote}
           </Callout>
         )}
+      </div>
+      <div className="flex justify-between gap-2 border-t border-line pt-2 text-sm">
+        <span className="text-secondary">{atMarket ? "Estimated cost" : "Cost"}</span>
+        <strong>{known(cost, money)}</strong>
       </div>
       <Button
         variant="primary"
@@ -275,10 +272,10 @@ function LimitFields({ desk }: { desk: Desk }) {
         <label htmlFor="limit" className="text-sm text-secondary">
           Limit per spread
         </label>
-        <span className="flex items-center gap-1.5">
+        <span className="grid min-w-0 grid-cols-[minmax(0,1fr)_5.5rem] items-center gap-1.5">
           <Select
             aria-label="Price direction"
-            className="w-auto"
+            className="w-full"
             value={desk.manualEffect ?? "auto"}
             onChange={(event) => {
               const value = event.target.value;

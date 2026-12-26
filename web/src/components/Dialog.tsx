@@ -5,6 +5,7 @@ import { symbolName } from "../format";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Field";
 import { Modal } from "../ui/Modal";
+import { orderTerms } from "./OrderRow";
 
 function heading(confirmation: Confirmation): string {
   switch (confirmation.kind) {
@@ -15,7 +16,7 @@ function heading(confirmation: Confirmation): string {
     case "legQuantity":
       return "Leg quantity";
     case "leaveOrder":
-      return `Order ${confirmation.orderId} is still open. After this, only Schwab or the griddle CLI can cancel it. Start a new order?`;
+      return `Order ${confirmation.orderId} is still open. You can manage it on the Orders page. Start a new order?`;
     case "reconciled":
       return "Have you verified the order status at Schwab?";
     case "pauseTracking":
@@ -28,6 +29,10 @@ function heading(confirmation: Confirmation): string {
 export function Dialog({ desk }: { desk: Desk }) {
   const confirmation = desk.confirmation!;
   const prompt = confirmation.kind === "legQuantity";
+  const cancelOrder = confirmation.kind === "cancel"
+    ? (desk.ticket.kind === "result" && desk.ticket.order.orderId === confirmation.orderId
+      ? desk.ticket.order : confirmation.order)
+    : null;
   const [input, setInput] = useState(() => {
     if (confirmation.kind === "legQuantity") {
       return String(desk.legs[confirmation.index]?.order.quantity ?? "");
@@ -44,7 +49,14 @@ export function Dialog({ desk }: { desk: Desk }) {
           desk.confirm(input);
         }}
       >
-        <p>{text}</p>
+        <div className="space-y-1">
+          <p>{cancelOrder ? `Cancel ${cancelOrder.ticket.symbol} · ${orderTerms(cancelOrder)}?` : text}</p>
+          {cancelOrder && <p className="text-sm text-secondary">
+            {cancelOrder.filledQuantity === null ? "Filled quantity is unknown. "
+              : `${cancelOrder.filledQuantity} of ${cancelOrder.ticket.quantity} filled. `}
+            Schwab can fill the remaining quantity before it confirms cancellation.
+          </p>}
+        </div>
         {prompt && (
           <Input
             aria-label={text}

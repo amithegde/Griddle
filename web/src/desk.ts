@@ -115,7 +115,7 @@ export type TicketState =
 
 export type Confirmation =
   | { kind: "symbol"; symbol: string }
-  | { kind: "cancel"; orderId: string }
+  | { kind: "cancel"; orderId: string; order?: OrderSummary; refresh?: () => void }
   | { kind: "legQuantity"; index: number }
   | { kind: "reconciled" }
   | { kind: "leaveOrder"; orderId: string }
@@ -224,6 +224,7 @@ export class Desk {
 
   confirmation: Confirmation | null = null;
   private canceling = false;
+  private positionTicket = false;
   notice: Notice | null = null;
 
   private healthBusy = false;
@@ -717,6 +718,7 @@ export class Desk {
   }
 
   private changeSymbol(symbol: string): void {
+    this.positionTicket = false;
     this.trade = newTrade();
     this.enteredSymbol = this.symbol = symbol;
     this.symbolInput = symbolName(symbol);
@@ -1008,7 +1010,7 @@ export class Desk {
     if (this.builderLocked || !this.legs[index]) return;
     this.legs = this.legs.filter((_, at) => at !== index);
     this.selectedLeg = null;
-    if (this.legs.length === 0) this.trade = newTrade();
+    if (this.legs.length === 0) this.resetTicketTrade();
     this.legsChanged("The legs changed.");
   }
 
@@ -1016,8 +1018,18 @@ export class Desk {
     if (this.builderLocked) return;
     this.legs = [];
     this.selectedLeg = null;
-    this.trade = newTrade();
+    this.resetTicketTrade();
     this.legsChanged("The legs were cleared.");
+  }
+
+  /** A fresh ticket for an attached position retains its routing and infers a new order role. */
+  private resetTicketTrade(): void {
+    this.trade = this.positionTicketId ? { ...this.trade, role: null } : newTrade();
+  }
+
+  /** The position that opened this ticket, including subsequent explicit changes. */
+  get positionTicketId(): string | null {
+    return this.positionTicket ? this.trade.positionId : null;
   }
 
   // Analysis
@@ -1220,6 +1232,7 @@ export class Desk {
 
   setTrade(trade: TradeIntent): void {
     if (this.builderLocked) return;
+    if (!trade.positionId) this.positionTicket = false;
     this.trade = trade;
     this.invalidateReview("The trade assignment changed.");
     this.changed();
@@ -1231,6 +1244,8 @@ export class Desk {
     this.ticket = { kind: "editing" };
     this.ticketNote = null;
     this.changeSymbol(position.symbol);
+    this.positionTicket = true;
+    this.timeInForce = "day";
     this.view = "builder";
     this.setTrade({ mode: position.mode, role, positionId: position.positionId, strategyId: position.strategyId });
     this.quantityText = "1";
@@ -1419,7 +1434,8 @@ export class Desk {
   }
 
   private startNewTicket(): void {
-    this.trade = newTrade();
+    this.resetTicketTrade();
+    if (this.positionTicket) this.timeInForce = "day";
     this.ticket = { kind: "editing" };
     this.ticketNote = null;
     if (this.orderExecution === "market") {
@@ -1436,8 +1452,10 @@ export class Desk {
     return this.health !== null && !this.canceling && order.cancelable;
   }
 
-  private async cancel(orderId: string): Promise<void> {
-    const order = this.ticket.kind === "result" ? this.ticket.order : null;
+  /** Uses the latest Builder result when present. The host rechecks cancelability. */
+  private async cancel({ orderId, order: displayed, refresh }: Extract<Confirmation, { kind: "cancel" }>): Promise<void> {
+    const order = this.ticket.kind === "result" && this.ticket.order.orderId === orderId
+      ? this.ticket.order : displayed;
     if (order?.orderId !== orderId || !this.canCancel(order)) return;
     this.canceling = true;
     this.changed();
@@ -1456,6 +1474,7 @@ export class Desk {
     }
     this.canceling = false;
     this.changed();
+    refresh?.();
     void this.pollResult();
   }
 
@@ -1484,7 +1503,7 @@ export class Desk {
         this.changeSymbol(confirmation.symbol);
         break;
       case "cancel":
-        void this.cancel(confirmation.orderId);
+        void this.cancel(confirmation);
         break;
       case "legQuantity":
         this.editLeg(confirmation.index, { quantity: quantity! }, "The leg quantity changed.");

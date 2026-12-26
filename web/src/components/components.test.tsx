@@ -1100,9 +1100,8 @@ describe("pages", () => {
       ["Settings", "#/settings"],
     ]);
     expect(current(host)).toBe("Analytics");
-    expect(host.querySelector("main")?.textContent).toBe(
-      "Not built yet: this page will analyze held positions.",
-    );
+    await act(() => flush());
+    expect(host.querySelector("main")?.textContent).toContain("Position price history");
     await visit("#/unknown");
     expect(current(host)).toBe("Positions");
     await visit("#/builder");
@@ -1204,6 +1203,7 @@ describe("pages", () => {
     await act(() => flush());
     await navigate(() => button(host, "Add order").click());
     expect(current(host)).toBe("Builder");
+    expect(window.location.hash).toBe("#/builder?positionId=pos_fixture");
     expect(desk.view).toBe("builder");
     expect(desk.trade).toEqual({
       mode: "paper", role: null, positionId: position.positionId, strategyId: position.strategyId,
@@ -1228,6 +1228,7 @@ describe("pages", () => {
     const host = render(<App desk={desk} />);
     await act(() => flush());
     expect(button(host, "Import orders")).toBeDefined();
+    await click(host, "Assign…");
     const target = Array.from(host.querySelectorAll("select")).find((select) =>
       select.labels?.[0]?.textContent?.startsWith("Assign to"),
     )!;
@@ -1240,6 +1241,73 @@ describe("pages", () => {
       { orderId: liveOrder.orderId, positionId, role: null },
     ]);
     expect(host.textContent).toContain("Order assigned.");
+  });
+
+  it("loads a bookmarked Builder position and refuses to fall through for a missing position", async () => {
+    const { api, desk } = await ready();
+    desk.clearLegs();
+    desk.setTimeInForce("gtc");
+    const position = {
+      positionId: "pos_saved", name: "Saved live position", symbol: desk.symbol, mode: "live",
+      strategyId: "strat_fixture", createdAt: NOW, state: "pending", contracts: [], orders: [],
+    };
+    api.on("GET", routes.TRACKED_POSITIONS, () => [position]);
+    window.history.replaceState(null, "", "/#/builder?positionId=pos_saved");
+    const host = render(<App desk={desk} />);
+    await act(() => flush());
+    expect(desk.trade).toEqual({ positionId: "pos_saved", mode: "live", role: null, strategyId: "strat_fixture" });
+    expect(desk.timeInForce).toBe("day");
+    act(() => desk.addStrategy([{ contract: contract(6000, "call"), instruction: "buyToOpen", quantity: 1 }], false));
+    act(() => desk.removeLeg(0));
+    expect(desk.trade.positionId).toBe("pos_saved");
+    act(() => desk.addStrategy([{ contract: contract(6000, "call"), instruction: "buyToOpen", quantity: 1 }], false));
+    act(() => desk.clearLegs());
+    expect(desk.trade.positionId).toBe("pos_saved");
+    expect(window.location.hash).toBe("#/builder?positionId=pos_saved");
+    await visit("#/orders");
+    await navigate(() => host.querySelector<HTMLAnchorElement>('nav [aria-label="Builder"]')!.click());
+    expect(window.location.hash).toBe("#/builder?positionId=pos_saved");
+    await click(host, "Live");
+    expect(desk.trade.positionId).toBe("pos_saved");
+    await click(host, "Paper");
+    expect(desk.trade.positionId).toBeNull();
+    expect(window.location.hash).toBe("#/builder");
+    await visit("#/builder?positionId=pos_missing");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("could not be found");
+    expect(() => button(host, "Review order")).toThrow();
+  });
+
+  it("shows the working order's terms and requests cancellation from Orders", async () => {
+    const { api, desk } = await ready();
+    let working = order({
+      tradeMode: "live", cancelable: true, submissionState: "accepted", status: "partiallyFilled",
+      ticket: { ...order().ticket, quantity: 2, timeInForce: "gtc", limit: { effect: "debit", price: 48000 } },
+      filledQuantity: 1, remainingQuantity: 1,
+    });
+    const imported = order({
+      orderId: "imported-stop", tradeMode: "live", imported: true, status: "unknown",
+      brokerOrderType: "STOP", brokerDuration: "DAY", brokerPrice: null, cancelable: false,
+      ticket: { ...order().ticket, limit: { effect: "debit", price: 0 } },
+    });
+    api.on("GET", routes.ORDER_HISTORY, () => ({ orders: [working, imported] }));
+    api.on("POST", routes.CANCEL_ORDER, () => {
+      working = { ...working, status: "pendingCancel", cancelable: false };
+      return { cancellationState: "pending", order: working };
+    });
+    window.history.replaceState(null, "", "/#/orders");
+    const host = render(<App desk={desk} />);
+    await act(() => flush());
+    expect(host.textContent).toContain("Limit 4.80 debit · GTC");
+    expect(host.textContent).toContain("1 of 2 filled");
+    expect(host.textContent).toContain("Stop · Day");
+    expect(host.textContent).not.toContain("Stop 0.00");
+    expect(host.textContent).toContain("Manage this order at Schwab.");
+    await click(host, "Cancel order");
+    expect(api.sent("POST", routes.CANCEL_ORDER)).toHaveLength(0);
+    await click(host, "Confirm");
+    expect(api.sent("POST", routes.CANCEL_ORDER)).toEqual([{ orderId: working.orderId }]);
+    expect(host.textContent).toContain("Cancel requested");
+    expect(() => button(host, "Cancel order")).toThrow();
   });
 
   it("leaves the builder's keys alone on another page", async () => {

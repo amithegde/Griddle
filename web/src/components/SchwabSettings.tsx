@@ -203,7 +203,10 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
           className="grid gap-4 *:flex *:min-w-0 *:flex-col *:gap-3 md:grid-cols-[1.25fr_1.05fr_0.8fr] md:divide-x md:divide-line md:*:not-last:pr-4"
         >
           <section aria-label="Status">
-            <Status token={status} now={now} />
+            <details className="border-b border-line pb-2">
+              <summary className="cursor-pointer py-1 font-medium">{tokenSummary(status, now)[0]} · Connection details</summary>
+              <Status token={status} now={now} />
+            </details>
             {desk.token?.connected &&
               (confirming ? (
                 <Callout tone="warn">
@@ -325,7 +328,7 @@ export function SchwabSettings({ desk }: { desk: Desk }) {
                   defaultValue={window.localStorage.getItem(CALLBACK_KEY) ?? DEFAULT_CALLBACK_URL}
                 />
               </Field>
-              <Button variant="primary" size="lg" disabled={busy}>
+              <Button variant={status?.connected && signInLeft === null ? "secondary" : "primary"} size="lg" disabled={busy}>
                 Connect with Schwab
               </Button>
             </form>
