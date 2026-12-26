@@ -47,7 +47,8 @@ for market and account commands. Never handle the token or app credentials.
    Repeat `--leg 'INSTRUCTION,QUANTITY,OSI'` for each leg. Instructions are
    `buyToOpen`, `sellToOpen`, `buyToClose`, and `sellToClose`. Quote padded
    OSI symbols to preserve spaces, or pass compact symbols. Flag input
-   defaults to `--quantity 1 --time-in-force day`. Price inputs and outputs
+   defaults to `--quantity 1 --time-in-force day`. Use `--time-in-force gtc`
+   for a limit or `--market` for a Day order without a limit. Price inputs and outputs
    use 1/10,000 of a point. Specify the limit per GCD-reduced unit. Fields
    ending in `Cents` use cents.
 2. Preview defaults to paper. Set `--mode live` for a real order, and inspect

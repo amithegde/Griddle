@@ -97,6 +97,7 @@ fn preview_warnings(limit: &api::OrderLimit, market: Option<&api::PackageMarket>
 #[derive(Clone, Copy, Serialize, Deserialize)]
 enum OrderType {
     Limit,
+    Market,
     NetDebit,
     NetCredit,
     NetZero,
@@ -260,9 +261,24 @@ pub(crate) async fn preview(
     if front <= created_at {
         return Err(Failure::invalid("The ticket includes an expired option"));
     }
-    let order_type = ticket.order_type.into();
+    let order_type = if ticket.api.is_market() {
+        OrderType::Market
+    } else {
+        ticket.order_type.into()
+    };
     let wire = broker_ticket(&ticket.api, ticket.strategy, order_type)?;
-    let mut warnings = preview_warnings(&ticket.api.limit, result.market.as_ref());
+    let market_estimate = result
+        .market
+        .as_ref()
+        .filter(|_| ticket.api.is_market())
+        .map(|market| market.natural.clone());
+    let mut warnings = match &ticket.api.limit {
+        Some(limit) => preview_warnings(limit, result.market.as_ref()),
+        None if trade.mode == api::TradeMode::Live => vec![
+            "This market order has no price limit. Its fill may differ from the estimate.".into(),
+        ],
+        None => Vec::new(),
+    };
     if trade.mode == api::TradeMode::Live
         && trade.position_id.is_none()
         && crate::trades::infer_role(&ticket.api) != api::OrderRole::Opening
@@ -282,6 +298,7 @@ pub(crate) async fn preview(
             trade,
             schwab_strategy_type: Some(word(wire.complex_order_strategy_type)),
             ticket: ticket.api,
+            market_estimate,
             strategy_type: ticket.strategy,
             net_debit_cents: result.net_debit_cents,
             fees_cents: None,
@@ -345,16 +362,24 @@ fn broker_ticket(
 ) -> Result<broker::OrderRequest> {
     use api::StrategyType;
     use broker::ComplexStrategy;
-    let price = ticket.limit.price as f64 / api::PRICE_SCALE as f64;
-    if market::price(price) != Some(ticket.limit.price) {
-        return Err(Failure::invalid(
-            "Price cannot be represented by the broker",
-        ));
-    }
+    let price = ticket
+        .limit
+        .as_ref()
+        .map(|limit| {
+            let price = limit.price as f64 / api::PRICE_SCALE as f64;
+            if market::price(price) != Some(limit.price) {
+                return Err(Failure::invalid(
+                    "Price cannot be represented by the broker",
+                ));
+            }
+            Ok(price)
+        })
+        .transpose()?;
     Ok(broker::OrderRequest {
         duration: broker_duration(ticket.time_in_force),
         order_type: match order_type {
             OrderType::Limit => broker::OrderType::Limit,
+            OrderType::Market => broker::OrderType::Market,
             OrderType::NetDebit => broker::OrderType::NetDebit,
             OrderType::NetCredit => broker::OrderType::NetCredit,
             OrderType::NetZero => broker::OrderType::NetZero,
@@ -502,10 +527,11 @@ mod spread_wire_tests {
                 symbol: "$SPX".into(),
                 legs,
                 quantity: 1,
-                limit: api::OrderLimit {
+                execution: None,
+                limit: Some(api::OrderLimit {
                     effect: api::PriceEffect::Debit,
                     price: 10_000,
-                },
+                }),
                 time_in_force: api::TimeInForce::Day,
             };
             let wire =
@@ -592,7 +618,7 @@ pub(crate) async fn submit(
             schwab_strategy_type: preview.response.schwab_strategy_type,
             broker_order_type: send.as_ref().map(|(_, wire)| word(wire.order_type)),
             broker_duration: send.as_ref().map(|(_, wire)| wire.duration.as_str().to_owned()),
-            broker_price: send.as_ref().and_then(|(_, wire)| market::price(wire.price)),
+            broker_price: send.as_ref().and_then(|(_, wire)| wire.price.and_then(market::price)),
             submission_state: api::SubmissionState::Pending, status: None,
             raw_status: None, status_message: None, filled_quantity: None, remaining_quantity: None,
             midpoint: None, average_fill_price: None, fills: Vec::new(), cancelable: false,
@@ -602,7 +628,9 @@ pub(crate) async fn submit(
             summary.status = Some(api::OrderStatus::Filled);
             summary.filled_quantity = Some(summary.ticket.quantity);
             summary.remaining_quantity = Some(0);
-            summary.average_fill_price = Some(summary.ticket.limit.price);
+            let fill = summary.ticket.limit.as_ref()
+                .or(preview.response.market_estimate.as_ref()).ok_or_else(Failure::internal)?;
+            summary.average_fill_price = Some(fill.price);
         }
         tx.execute("INSERT INTO order_intents(id, preview_id, idempotency_key, phase, state, account) VALUES(?1,?2,?3,?4,?5,?6)",
             params![id, input.preview_id, input.idempotency_key, state.phase(), json(&state)?, preview.account])?;
@@ -665,6 +693,10 @@ pub(crate) fn read_summary(db: &Connection, id: &str) -> Result<api::OrderSummar
     let mut summary: api::OrderSummary = decode(&body)?;
     if summary.submission_state == api::SubmissionState::Paper {
         summary.trade_mode = api::TradeMode::Paper;
+    }
+    if summary.imported && summary.broker_order_type.as_deref() == Some("MARKET") {
+        summary.ticket.execution = Some(api::OrderExecution::Market);
+        summary.ticket.limit = None;
     }
     if let Some((position_id, strategy_id, role)) = crate::trades::assignment(db, id)? {
         summary.position_id = Some(position_id);
@@ -1177,6 +1209,7 @@ fn match_order(intent: &Unknown, order: &broker::Order) -> Match {
     let expected = &intent.preview.response.ticket;
     let expected_type = match intent.preview.order_type {
         OrderType::Limit => "LIMIT",
+        OrderType::Market => "MARKET",
         OrderType::NetDebit => "NET_DEBIT",
         OrderType::NetCredit => "NET_CREDIT",
         OrderType::NetZero => "NET_ZERO",
@@ -1188,7 +1221,10 @@ fn match_order(intent: &Unknown, order: &broker::Order) -> Match {
         .order_type
         .as_deref()
         .is_some_and(|kind| kind != expected_type)
-        || price.is_some_and(|price| price != expected.limit.price)
+        || expected
+            .limit
+            .as_ref()
+            .is_some_and(|limit| price.is_some_and(|price| price != limit.price))
         || duration.is_some_and(|duration| duration != expected_duration)
     {
         return Match::No;
@@ -1250,7 +1286,7 @@ fn match_order(intent: &Unknown, order: &broker::Order) -> Match {
     if possible == Match::AbsenceOnly
         || entered.is_none()
         || order.order_type.is_none()
-        || price.is_none()
+        || (expected.limit.is_some() && price.is_none())
         || duration.is_none()
     {
         possible
@@ -1760,10 +1796,12 @@ fn imported_order(order: &broker::Order) -> Option<api::OrderSummary> {
             instruction: api_instruction(leg.instruction.as_deref()?)?,
         });
     }
+    let inferred = analysis::classification_limit(&legs);
     let mut ratios = api::OrderTicket {
         symbol: underlying?,
         quantity: 1,
-        limit: analysis::classification_limit(&legs),
+        execution: None,
+        limit: Some(inferred.clone()),
         time_in_force: if order.duration.as_deref() == Some("GOOD_TILL_CANCEL") {
             api::TimeInForce::Gtc
         } else {
@@ -1797,12 +1835,17 @@ fn imported_order(order: &broker::Order) -> Option<api::OrderSummary> {
         Some("NET_CREDIT") => api::PriceEffect::Credit,
         Some("NET_ZERO") => api::PriceEffect::Even,
         Some("NET_DEBIT") => api::PriceEffect::Debit,
-        _ => ratios.limit.effect,
+        _ => inferred.effect,
     };
-    ratios.limit = api::OrderLimit {
-        effect,
-        price: broker_price.unwrap_or(0),
-    };
+    if order.order_type.as_deref() == Some("MARKET") {
+        ratios.execution = Some(api::OrderExecution::Market);
+        ratios.limit = None;
+    } else {
+        ratios.limit = Some(api::OrderLimit {
+            effect,
+            price: broker_price.unwrap_or(0),
+        });
+    }
     Some(api::OrderSummary {
         order_id: crate::trades::id("ord"),
         broker_order_id: Some(order.order_id.to_string()),

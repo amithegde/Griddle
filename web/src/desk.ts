@@ -16,9 +16,11 @@ import {
   type FeedStatus,
   type HealthResponse,
   type Instruction,
+  type LimitPricing,
   type OptionChainResponse,
   type OptionContract,
   type OrderHistoryResponse,
+  type OrderExecution,
   type OrderLeg,
   type OrderLimit,
   type OrderPreviewResponse,
@@ -67,6 +69,8 @@ export interface Leg {
   /** Left out of the analysis and the order, but kept in the builder. */
   excluded?: boolean;
 }
+
+export type LimitUnit = "cash" | "points";
 
 /** A result or refusal to show until it is dismissed. */
 export interface Notice {
@@ -208,9 +212,13 @@ export class Desk {
 
   quantityText = "1";
   limitText = "";
+  limitEdited = false;
+  private preferredLimitUnit: LimitUnit = "cash";
+  limitPricing: LimitPricing | null = null;
   /** null while the limit follows the host midpoint. */
   manualEffect: PriceEffect | null = null;
   timeInForce: TimeInForce = "day";
+  orderExecution: OrderExecution = "limit";
   ticket: TicketState = { kind: "editing" };
   ticketNote: string | null = null;
 
@@ -719,8 +727,7 @@ export class Desk {
     this.legs = [];
     this.selectedLeg = null;
     this.scenario = { date: null, range: null, iv: null };
-    this.manualEffect = null;
-    this.limitText = "";
+    this.orderExecution = "limit";
     this.legsChanged("The symbol changed.");
     void this.pollMarket();
     void this.pollQuotes();
@@ -859,8 +866,8 @@ export class Desk {
     if (replace) {
       // The scenario and ticket inputs were for the earlier legs.
       this.scenario = { date: null, range: null, iv: null };
-      this.manualEffect = null;
       this.quantityText = "1";
+      this.orderExecution = "limit";
       this.clearShown();
     }
     this.legs = picks.reduce((legs, pick) => this.withLeg(legs, pick), replace ? [] : this.legs);
@@ -1089,7 +1096,7 @@ export class Desk {
       symbol: this.symbol,
       legs: legs.map((leg) => leg.order),
       quantity,
-      limit: this.manualEffect === null ? null : this.orderLimit,
+      limit: this.limitEdited && this.orderExecution === "limit" ? this.orderLimit : null,
       valuationAt: null,
       ivMultiplier: iv,
       range: null,
@@ -1119,7 +1126,12 @@ export class Desk {
     this.analysisError = failure;
     if (this.ticket.kind === "editing") {
       this.packageMarket = data?.market ?? null;
+      if (data) this.limitPricing = data.limitPricing ?? null;
       this.followMidpoint();
+      // Analysis may establish or change the automatic direction of a typed limit.
+      if (data && this.orderExecution === "limit" && this.limitEdited && JSON.stringify(request.limit) !== JSON.stringify(this.orderLimit)) {
+        this.invalidateAnalysis();
+      }
     }
     this.checkReview();
     this.changed();
@@ -1128,30 +1140,59 @@ export class Desk {
   // Ticket
 
   private followMidpoint(): void {
-    if (this.manualEffect === null) {
-      this.limitText = this.packageMarket ? limitPrice(this.packageMarket.mid.price) : "";
+    if (!this.limitEdited) {
+      this.limitText = this.packageMarket ? this.formatLimit(this.packageMarket.mid.price) : "";
     }
   }
 
+  get limitUnit(): LimitUnit {
+    return this.limitPricing?.cashMultiplier ? this.preferredLimitUnit : "points";
+  }
+
+  private get limitFactor(): number {
+    return this.limitUnit === "cash" ? (this.limitPricing?.cashMultiplier ?? 1) : 1;
+  }
+
+  formatLimit(points: number): string {
+    return limitPrice(points * this.limitFactor);
+  }
+
+  private get enteredLimitPrice(): number | null {
+    const value = parsePrice(this.limitText);
+    if (value === null || value % this.limitFactor !== 0) return null;
+    return value / this.limitFactor;
+  }
+
   get priceEffect(): PriceEffect | null {
-    return this.manualEffect ?? this.packageMarket?.mid.effect ?? null;
+    if (this.manualEffect !== null) return this.manualEffect;
+    const market = this.packageMarket?.mid.effect ?? this.limitPricing?.directionWithoutQuotes ?? null;
+    const effects = this.limitPricing?.effects ?? [];
+    if (effects.length === 1) return effects[0] ?? null;
+    if (!this.limitEdited) return market;
+    if (this.enteredLimitPrice === 0 && effects.includes("even")) return "even";
+    return market === "even" ? null : market;
   }
 
   get orderLimit(): OrderLimit | null {
-    if (this.manualEffect === null) return this.packageMarket?.mid ?? null;
-    const price = parsePrice(this.limitText);
-    return price === null ? null : { effect: this.manualEffect, price };
+    if (!this.limitEdited) return this.packageMarket?.mid ?? null;
+    const price = this.enteredLimitPrice;
+    const effect = this.priceEffect;
+    if (effect === null || price === null || (effect === "even") !== (price === 0)) return null;
+    if (!this.limitPricing?.effects.includes(effect)) return null;
+    return { effect, price };
   }
 
   private get orderTicket(): OrderTicket | null {
     const quantity = parseQuantity(this.quantityText);
-    const limit = this.orderLimit;
-    if (quantity === null || limit === null) return null;
+    const market = this.orderExecution === "market";
+    const limit = market ? null : this.orderLimit;
+    if (quantity === null || (!market && limit === null)) return null;
     return {
       symbol: this.symbol,
       legs: this.includedLegs.map((leg) => leg.order),
       quantity,
       limit,
+      ...(market && { execution: "market" as const }),
       timeInForce: this.timeInForce,
     };
   }
@@ -1162,7 +1203,10 @@ export class Desk {
     if (this.includedLegs.length === 0) return "Include at least one leg.";
     if (!this.tradingFeed) return "Wait for current quotes.";
     if (this.moving) return "Wait for the leg expiration to load.";
-    if (!this.orderTicket) return "Enter a positive quantity and a limit price.";
+    if (parseQuantity(this.quantityText) === null) return "Enter a positive quantity.";
+    if (this.orderExecution === "market" && !this.packageMarket) return "Wait for bid and ask prices on every leg.";
+    if (this.orderExecution === "limit" && this.limitEdited && this.priceEffect === null) return "Choose a price direction or wait for the spread midpoint.";
+    if (!this.orderTicket) return "Enter a valid limit for the selected direction and unit.";
     if (this.trade.mode === "paper" && !this.trade.positionId && !this.trade.strategyId) {
       return "Select a strategy for the new paper position.";
     }
@@ -1200,26 +1244,56 @@ export class Desk {
   }
 
   setLimit(text: string): void {
-    this.manualEffect = this.priceEffect ?? "debit";
+    this.limitEdited = true;
     this.limitText = text;
     this.ticketChanged("The limit changed.");
   }
 
   applyPreset(limit: OrderLimit): void {
+    this.limitEdited = true;
     this.manualEffect = limit.effect;
-    this.limitText = limitPrice(limit.price);
+    this.limitText = this.formatLimit(limit.price);
     this.ticketChanged("The limit changed.");
   }
 
-  cycleEffect(): void {
-    const current = this.priceEffect;
-    this.manualEffect = current === "debit" ? "credit" : current === "credit" ? "even" : "debit";
+  setPriceEffect(effect: PriceEffect | null): void {
+    this.manualEffect = effect;
+    if (effect !== null) this.limitEdited = true;
+    if (effect === "even") this.limitText = this.formatLimit(0);
     this.ticketChanged("The price effect changed.");
   }
 
-  toggleTimeInForce(): void {
-    this.timeInForce = this.timeInForce === "day" ? "gtc" : "day";
+  setLimitUnit(unit: LimitUnit): void {
+    if (unit === this.limitUnit) return;
+    const amount = this.enteredLimitPrice;
+    if (this.limitText.trim() !== "" && amount === null) {
+      this.ticketNote = "Enter a valid amount before changing units.";
+      this.changed();
+      return;
+    }
+    const displayed = amount === null ? 0 : amount * (unit === "cash" ? (this.limitPricing?.cashMultiplier ?? 1) : 1);
+    if (!Number.isSafeInteger(displayed)) {
+      this.ticketNote = "This limit is too large to display in that unit.";
+      this.changed();
+      return;
+    }
+    this.preferredLimitUnit = unit;
+    this.limitText = amount === null ? "" : limitPrice(displayed);
+    this.ticketNote = null;
+    this.changed();
+  }
+
+  setTimeInForce(value: TimeInForce): void {
+    if (this.timeInForce === value || (value === "gtc" && this.orderExecution === "market")) return;
+    this.timeInForce = value;
     this.ticketChanged("Time in force changed.");
+  }
+
+  setOrderExecution(execution: OrderExecution): void {
+    if (this.orderExecution === execution) return;
+    this.orderExecution = execution;
+    if (execution === "market") this.timeInForce = "day";
+    this.ticketChanged("The order type changed.");
   }
 
   private ticketChanged(reason: string): void {
@@ -1229,7 +1303,11 @@ export class Desk {
   }
 
   private legsChanged(reason: string): void {
+    if (this.legs.length === 0) this.orderExecution = "limit";
     this.packageMarket = null;
+    this.limitPricing = null;
+    this.limitEdited = false;
+    this.manualEffect = null;
     this.followMidpoint();
     this.ticketChanged(reason);
   }
@@ -1344,6 +1422,12 @@ export class Desk {
     this.trade = newTrade();
     this.ticket = { kind: "editing" };
     this.ticketNote = null;
+    if (this.orderExecution === "market") {
+      this.orderExecution = "limit";
+      this.limitEdited = false;
+      this.manualEffect = null;
+      this.followMidpoint();
+    }
   }
 
   // Sent order

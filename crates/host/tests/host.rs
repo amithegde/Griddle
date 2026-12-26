@@ -27,6 +27,7 @@ use tower::ServiceExt;
 
 const HOST: &str = "127.0.0.1:17345";
 const SYMBOL: &str = "SPXW  300118C05000000";
+const CALENDAR_BACK: &str = "SPXW  300125C05000000";
 const ORDER_PATH: &str = "/trader/v1/accounts/MockAccount/orders";
 
 const ACCESS: &str = "loopback-only-access";
@@ -60,6 +61,7 @@ enum QuoteMode {
     Available,
     Missing,
     Stale,
+    Live,
     Unavailable,
 }
 
@@ -382,6 +384,13 @@ async fn quotes(State(mock): State<Arc<Mock>>) -> Response {
             data[SYMBOL]["quote"]["bidPrice"] = json!(19.0);
             data[SYMBOL]["quote"]["askPrice"] = json!(21.0);
         }
+        QuoteMode::Live => {
+            let at = Utc::now().timestamp_millis();
+            for symbol in [SYMBOL, CALENDAR_BACK] {
+                data[symbol]["realtime"] = json!(true);
+                data[symbol]["quote"]["quoteTime"] = json!(at);
+            }
+        }
         QuoteMode::Unavailable => return StatusCode::NOT_FOUND.into_response(),
         QuoteMode::Available => {}
     }
@@ -636,6 +645,199 @@ fn submit(fixture: &Fixture, preview: &str, key: &str) -> Request<Body> {
         api::routes::ORDER_SUBMIT,
         Some(json!({"previewId":preview,"idempotencyKey":key})),
     )
+}
+
+#[tokio::test]
+async fn a_market_calendar_requires_live_quotes_and_sends_a_day_order_without_a_price() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host().await);
+    let mut market = ticket();
+    market["execution"] = json!("market");
+    market["limit"] = Value::Null;
+    market["legs"] = json!([
+        {"symbol":SYMBOL,"quantity":1,"instruction":"sellToOpen"},
+        {"symbol":CALENDAR_BACK,"quantity":1,"instruction":"buyToOpen"}
+    ]);
+    let review = |order: &Value| {
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({"ticket":order,"trade":{"mode":"live"}})),
+        )
+    };
+    for (field, value) in [
+        ("timeInForce", json!("gtc")),
+        ("limit", ticket()["limit"].clone()),
+        ("execution", Value::Null),
+    ] {
+        let mut refused = market.clone();
+        refused[field] = value;
+        assert_eq!(
+            request(&app, review(&refused)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (status, refused) = request(&app, review(&market)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        refused["message"],
+        "Reviewing a market order requires live bid and ask quotes for every leg"
+    );
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
+
+    // A new session has its own quote cache and can see the live book.
+    drop(app);
+    *fixture.mock.quote_mode.lock().unwrap() = QuoteMode::Live;
+    let app = fixture.router(&fixture.host().await);
+    let analysis = ok(
+        &app,
+        fixture.request(
+            api::routes::ANALYZE,
+            Some(json!({
+                "symbol":"SPX","legs":market["legs"],"quantity":3
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(analysis["naturalDebitCents"], 120_000);
+    let preview = ok(&app, review(&market)).await;
+    assert_eq!(
+        preview["marketEstimate"],
+        json!({"effect":"debit","price":40_000})
+    );
+    assert_eq!(preview["netDebitCents"], analysis["naturalDebitCents"]);
+    assert_eq!(preview["ticket"]["limit"], Value::Null);
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
+    let id = preview["previewId"].as_str().unwrap();
+    fixture.mock.missing_location.store(true, Ordering::SeqCst);
+    let placed = ok(&app, submit(&fixture, id, "day-market")).await;
+    assert_eq!(placed["order"]["submissionState"], "unknown");
+    assert_eq!(placed["order"]["brokerOrderType"], "MARKET");
+    assert_eq!(placed["order"]["brokerDuration"], "DAY");
+    {
+        let wire = fixture.mock.submitted.lock().unwrap();
+        let wire = wire.as_ref().unwrap();
+        assert_eq!(wire["orderType"], "MARKET");
+        assert_eq!(wire["complexOrderStrategyType"], "CALENDAR");
+        assert_eq!(wire["orderLegCollection"].as_array().unwrap().len(), 2);
+        assert!(wire.get("price").is_none());
+    }
+    fixture.mock.show_order.store(true, Ordering::SeqCst);
+    let orders = ok(&app, fixture.request(api::routes::OPEN_ORDERS, None)).await;
+    assert_eq!(orders["orders"][0]["submissionState"], "accepted");
+    assert_eq!(orders["orders"][0]["brokerOrderId"], "71");
+    let replay = ok(&app, submit(&fixture, id, "day-market")).await;
+    assert_eq!(replay["order"]["brokerOrderId"], "71");
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_paper_market_fill_uses_the_executable_price_frozen_by_review() {
+    let fixture = Fixture::new().await;
+    *fixture.mock.quote_mode.lock().unwrap() = QuoteMode::Live;
+    let app = fixture.router(&fixture.host().await);
+    let strategy = ok(
+        &app,
+        fixture.request(api::routes::STRATEGIES, Some(json!({"name":"Day markets"}))),
+    )
+    .await;
+    let mut market = ticket();
+    market["execution"] = json!("market");
+    market["limit"] = Value::Null;
+    let preview = ok(
+        &app,
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({
+                "ticket": market, "trade": {"mode":"paper","strategyId":strategy["strategyId"]}
+            })),
+        ),
+    )
+    .await;
+    let id = preview["previewId"].as_str().unwrap();
+    *fixture.mock.quote_mode.lock().unwrap() = QuoteMode::Stale;
+    let placed = ok(&app, submit(&fixture, id, "paper-day-market")).await;
+    assert_eq!(placed["order"]["averageFillPrice"], 110_000);
+    assert_eq!(placed["order"]["filledQuantity"], 3);
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_955_dollar_limit_keeps_its_9_55_point_price_in_a_gtc_order() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host().await);
+    let mut limit = ticket();
+    limit["limit"]["price"] = json!(95_500);
+    limit["quantity"] = json!(1);
+    limit["timeInForce"] = json!("gtc");
+    let preview = ok(
+        &app,
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({
+                "ticket":limit,"trade":{"mode":"live"}
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(preview["netDebitCents"], 95_500);
+    let id = preview["previewId"].as_str().unwrap();
+    let placed = ok(&app, submit(&fixture, id, "gtc-955-limit")).await;
+    assert_eq!(placed["order"]["brokerPrice"], 95_500);
+    let wire = fixture.mock.submitted.lock().unwrap();
+    let wire = wire.as_ref().unwrap();
+    assert_eq!(wire["duration"], "GOOD_TILL_CANCEL");
+    assert_eq!(wire["price"], 9.55);
+}
+
+#[tokio::test]
+async fn imported_market_orders_keep_no_limit_even_when_read_from_old_storage() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host().await);
+    fixture.mock.show_order.store(true, Ordering::SeqCst);
+    let entered = Utc::now() - chrono::Duration::minutes(1);
+    *fixture.mock.extra_history_order.lock().unwrap() = Some(json!({
+        "orderId":191,"status":"FILLED","enteredTime":entered,
+        "orderType":"MARKET","duration":"DAY","quantity":1,"filledQuantity":1,
+        "orderLegCollection":[{"quantity":1,"instruction":"BUY_TO_OPEN",
+            "instrument":{"assetType":"OPTION","symbol":SYMBOL}}]
+    }));
+    let from = entered
+        .with_timezone(&chrono_tz::America::New_York)
+        .format("%Y-%m-%d")
+        .to_string();
+    let imported = ok(
+        &app,
+        fixture.request(api::routes::IMPORT_ORDERS, Some(json!({"from":from}))),
+    )
+    .await;
+    let imported = &imported["orders"][0];
+    assert_eq!(imported["ticket"]["execution"], "market");
+    assert_eq!(imported["ticket"]["limit"], Value::Null);
+
+    let db = database(fixture.directory.path());
+    let id = imported["orderId"].as_str().unwrap();
+    let body: String = db
+        .query_row("SELECT body FROM order_history WHERE id=?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let mut legacy: Value = serde_json::from_str(&body).unwrap();
+    legacy["ticket"]
+        .as_object_mut()
+        .unwrap()
+        .remove("execution");
+    legacy["ticket"]["limit"] = json!({"effect":"debit","price":0});
+    db.execute(
+        "UPDATE order_history SET body=?1 WHERE id=?2",
+        [legacy.to_string().as_str(), id],
+    )
+    .unwrap();
+    let history = ok(&app, fixture.request(api::routes::ORDER_HISTORY, None)).await;
+    let order = &history["orders"][0];
+    assert_eq!(order["orderId"], id);
+    assert_eq!(order["ticket"]["execution"], "market");
+    assert_eq!(order["ticket"]["limit"], Value::Null);
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

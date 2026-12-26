@@ -461,15 +461,17 @@ impl SchwabClient {
     ) -> Result<PlaceOutcome, Error> {
         validate_order(order)?;
         let url = self.account_endpoint(account_hash, "/orders")?;
-        let body = json!({
+        let mut body = json!({
             "orderStrategyType": "SINGLE",
             "session": "NORMAL",
             "duration": order.duration,
             "orderType": order.order_type,
             "complexOrderStrategyType": order.complex_order_strategy_type,
-            "price": order.price,
             "orderLegCollection": order.order_leg_collection,
         });
+        if let Some(price) = order.price {
+            body["price"] = json!(price);
+        }
         let reply = self
             .mutation(Method::POST, url.clone(), account_hash, Some(&body))
             .await?;
@@ -1104,16 +1106,20 @@ fn transient(error: &Error) -> bool {
 
 fn validate_order(order: &OrderRequest) -> Result<(), Error> {
     let count = order.order_leg_collection.len();
+    let price_valid = match (order.order_type, order.price) {
+        (OrderType::Market, None) => order.duration == OrderDuration::Day,
+        (OrderType::Market, Some(_)) | (_, None) => false,
+        (OrderType::NetZero, Some(price)) => price == 0.0,
+        (_, Some(price)) => price.is_finite() && price > 0.0,
+    };
     if !(1..=4).contains(&count)
         || (count == 1
-            && (order.order_type != OrderType::Limit
+            && (!matches!(order.order_type, OrderType::Limit | OrderType::Market)
                 || order.complex_order_strategy_type != ComplexStrategy::None))
         || (count > 1
             && (order.order_type == OrderType::Limit
                 || order.complex_order_strategy_type == ComplexStrategy::None))
-        || !order.price.is_finite()
-        || (order.order_type == OrderType::NetZero && order.price != 0.0)
-        || (order.order_type != OrderType::NetZero && order.price <= 0.0)
+        || !price_valid
     {
         return Err(Error::InvalidInput("invalid order package"));
     }

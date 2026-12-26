@@ -1,4 +1,4 @@
-use crate::{MoneyCents, OrderLeg, OrderLimit, Price, UnixMillis};
+use crate::{MoneyCents, OrderLeg, OrderLimit, Price, PriceEffect, UnixMillis};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,6 +66,14 @@ pub struct AnalyzeResponse {
     /// Current package prices per reduced strategy unit; None if any leg quote is unusable.
     #[serde(default)]
     pub market: Option<PackageMarket>,
+    /// Cash for the whole order at the live executable side. Positive is a debit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub natural_debit_cents: Option<MoneyCents>,
+    /// Cash and direction constraints for a limit on these legs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub limit_pricing: Option<LimitPricing>,
     /// Request limit minus package mid, signed with debit positive.
     #[serde(default)]
     pub limit_vs_mid: Option<Price>,
@@ -80,6 +88,19 @@ pub struct AnalyzeResponse {
     pub range_percent: Option<f64>,
     #[serde(default)]
     pub table: Option<PayoffTable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct LimitPricing {
+    /// Dollars per premium point per reduced spread, if the same for every leg.
+    pub cash_multiplier: Option<u32>,
+    /// Effects compatible with the actual buy and sell instructions.
+    pub effects: Vec<PriceEffect>,
+    /// A direction determined from the legs alone, if there is one.
+    #[serde(default)]
+    pub direction_without_quotes: Option<PriceEffect>,
 }
 
 /// Dollars for the whole position, modeled at the current spot and time.

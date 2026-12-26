@@ -178,6 +178,8 @@ end the schedule, and jobs stop when the host does.
    the reduced ticket and price its cost and fills per reduced unit. Warn when
    the limit direction opposes the market midpoint or its signed distance
    exceeds both one point and half the midpoint magnitude.
+   A Day Market order carries no limit. Its estimate uses the natural price
+   from live quotes and is frozen in the preview for a simulated fill.
 2. **Submit.** Accept the preview ID and an idempotency key. Bind replay to
    the original preview and order intent, return its persisted result or
    current state, and reject a conflicting key reuse. An atomic SQLite write

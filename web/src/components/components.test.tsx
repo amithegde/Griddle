@@ -556,6 +556,21 @@ describe("header token", () => {
 });
 
 describe("workspace", () => {
+  it("exposes cash and points and keeps Market on Day", async () => {
+    const setup = await ready();
+    const host = render(<App desk={setup.desk} />);
+    expect(button(host, "Dollars").getAttribute("aria-pressed")).toBe("true");
+    expect(field(host, "Limit per spread").value).toBe("1050.00");
+    await click(host, "Points");
+    expect(field(host, "Limit per spread").value).toBe("10.50");
+    await click(host, "GTC");
+    expect(button(host, "GTC").getAttribute("aria-pressed")).toBe("true");
+    await click(host, "Market");
+    expect(button(host, "Day").getAttribute("aria-pressed")).toBe("true");
+    expect(button(host, "GTC").disabled).toBe(true);
+    expect(() => field(host, "Limit per spread")).toThrow("No field Limit per spread");
+  });
+
   it("shows the token as unknown, not expired, after one failed poll", async () => {
     const setup = await ready();
     const host = render(<App desk={setup.desk} />);

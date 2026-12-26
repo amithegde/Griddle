@@ -89,14 +89,32 @@ pub(crate) fn normalize(mut ticket: api::OrderTicket) -> Result<Ticket> {
             instruction: instruction(leg.instruction),
         });
     }
-    let effect = price_effect(ticket.limit.effect);
-    let normalized = core::normalize_order(&legs, effect, ticket.limit.price, tick)
+    let limit = match (&ticket.limit, ticket.is_market()) {
+        (Some(limit), false) => limit.clone(),
+        (None, true) if ticket.time_in_force == api::TimeInForce::Day => {
+            classification_limit(&ticket.legs)
+        }
+        (None, true) => {
+            return Err(Failure::invalid(
+                "A market order must use Day time in force",
+            ));
+        }
+        (Some(_), true) => {
+            return Err(Failure::invalid(
+                "A market order cannot specify a limit price",
+            ));
+        }
+        (None, false) => return Err(Failure::invalid("A limit order requires a limit price")),
+    };
+    let normalized = core::normalize_order(&legs, price_effect(limit.effect), limit.price, tick)
         .map_err(|_| Failure::invalid("Invalid order legs, price or direction"))?;
     ticket.quantity = normalized.units;
     for (leg, unit_leg) in ticket.legs.iter_mut().zip(&normalized.unit_legs) {
         leg.quantity = unit_leg.quantity;
     }
-    ticket.limit.price = normalized.limit;
+    if let Some(limit) = &mut ticket.limit {
+        limit.price = normalized.limit;
+    }
     let strategy = {
         use api::StrategyType;
         use core::Strategy;
@@ -122,6 +140,51 @@ pub(crate) fn classification_limit(legs: &[api::OrderLeg]) -> api::OrderLimit {
         effect,
         price: 10_000,
     }
+}
+
+/// The possible limit directions follow the instructions, independent of the
+/// strategy name. Only a package with both sides can trade even.
+fn limit_effects(legs: &[api::OrderLeg]) -> Vec<api::PriceEffect> {
+    use api::PriceEffect::{Credit, Debit, Even};
+    let buys = legs
+        .iter()
+        .filter(|leg| core::is_buy(instruction(leg.instruction)))
+        .count();
+    match buys {
+        0 => vec![Credit],
+        buys if buys == legs.len() => vec![Debit],
+        _ => vec![Debit, Credit, Even],
+    }
+}
+
+/// A one-sided order or an equal-ratio vertical has a direction even without
+/// quotes. A calendar, diagonal, or other mixed package needs its net market.
+fn direction_without_quotes(
+    ticket: &Ticket,
+    effects: &[api::PriceEffect],
+) -> Option<api::PriceEffect> {
+    use api::PriceEffect::{Credit, Debit};
+    if let [effect] = effects {
+        return Some(*effect);
+    }
+    let [first, second] = ticket.api.legs.as_slice() else {
+        return None;
+    };
+    if ticket.strategy != api::StrategyType::Vertical {
+        return None;
+    }
+    let (buy, sell) = if core::is_buy(instruction(first.instruction)) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let buy = market::osi(&buy.symbol).ok()?.1;
+    let sell = market::osi(&sell.symbol).ok()?.1;
+    let debit = match buy.right {
+        core::Right::Call => buy.strike < sell.strike,
+        core::Right::Put => buy.strike > sell.strike,
+    };
+    Some(if debit { Debit } else { Credit })
 }
 
 pub(crate) async fn analyze(
@@ -159,13 +222,20 @@ pub(crate) async fn analyze(
         symbol: request.symbol,
         quantity: request.quantity,
         time_in_force: api::TimeInForce::Day,
-        limit: request
-            .limit
-            .clone()
-            .unwrap_or_else(|| classification_limit(&request.legs)),
+        execution: None,
+        limit: Some(
+            request
+                .limit
+                .clone()
+                .unwrap_or_else(|| classification_limit(&request.legs)),
+        ),
         legs: request.legs,
     })?;
-    let requested = request.limit.is_some().then(|| ticket.api.limit.clone());
+    let requested = ticket
+        .api
+        .limit
+        .as_ref()
+        .filter(|_| request.limit.is_some());
     let mut response = evaluate(
         &host.session(),
         &ticket,
@@ -181,7 +251,7 @@ pub(crate) async fn analyze(
     .await?;
     response.limit_vs_mid = requested
         .zip(response.market.as_ref())
-        .and_then(|(limit, market)| signed(&limit).checked_sub(signed(&market.mid)));
+        .and_then(|(limit, market)| signed(limit).checked_sub(signed(&market.mid)));
     Ok(Json(response))
 }
 
@@ -367,19 +437,48 @@ pub(crate) async fn evaluate(
     );
     let mixed = legs.iter().any(|leg| leg.core.settlement_at != front);
     let domain: Vec<_> = legs.iter().map(|leg| leg.core).collect();
-    let entry = if priced {
-        let multiplier = legs[0].core.multiplier;
-        legs.iter()
-            .all(|leg| leg.core.multiplier == multiplier)
-            .then(|| {
+    let cash_multiplier = legs[0].core.multiplier;
+    let cash_multiplier = legs
+        .iter()
+        .all(|leg| leg.core.multiplier == cash_multiplier)
+        .then_some(cash_multiplier);
+    let market = package_market(&ticket.api, &quotes);
+    let cash_at = |limit: &api::OrderLimit| {
+        cash_multiplier
+            .map(|multiplier| {
                 core::entry_cash(
-                    ticket.api.limit.price,
+                    limit.price,
                     ticket.api.quantity,
                     multiplier,
-                    price_effect(ticket.api.limit.effect),
+                    price_effect(limit.effect),
                 )
             })
             .transpose()
+    };
+    let live_market = market.as_ref().filter(|_| {
+        ticket.api.legs.iter().all(|leg| {
+            quotes
+                .get(&leg.symbol)
+                .is_some_and(|quote| quote.feed == api::FeedStatus::Live)
+        })
+    });
+    let entry_price = if priced && ticket.api.is_market() {
+        if cash_multiplier.is_none() {
+            return Err(Failure::invalid(
+                "A market spread requires the same contract multiplier on every leg",
+            ));
+        }
+        let market = live_market.ok_or_else(|| {
+            Failure::invalid(
+                "Reviewing a market order requires live bid and ask quotes for every leg",
+            )
+        })?;
+        Some(&market.natural)
+    } else {
+        ticket.api.limit.as_ref().filter(|_| priced)
+    };
+    let entry = if let Some(limit) = entry_price {
+        cash_at(limit)
     } else {
         legs.iter()
             .map(|leg| leg.market_price)
@@ -672,6 +771,12 @@ pub(crate) async fn evaluate(
             pricing::profit_probability(&bands, points(spot), front_years, rates, &smile)
         });
     }
+    let effects = limit_effects(&ticket.api.legs);
+    let limit_pricing = api::LimitPricing {
+        cash_multiplier,
+        direction_without_quotes: direction_without_quotes(ticket, &effects),
+        effects,
+    };
     Ok(api::AnalyzeResponse {
         as_of: Some(as_of),
         front_expiry_at: Some(front),
@@ -689,7 +794,11 @@ pub(crate) async fn evaluate(
         curves,
         estimated: mixed,
         average_iv_bps,
-        market: package_market(&ticket.api, &quotes),
+        natural_debit_cents: live_market
+            .and_then(|market| cash_at(&market.natural).ok().flatten())
+            .map(core::cash_to_cents),
+        market,
+        limit_pricing: Some(limit_pricing),
         limit_vs_mid: None,
         chance_of_profit,
         greeks,
@@ -937,6 +1046,90 @@ mod tests {
 
     const MINUTE: i64 = 60_000;
     const HOUR: i64 = 60 * MINUTE;
+
+    #[test]
+    fn a_double_calendar_can_pay_receive_or_trade_even_with_the_same_legs() {
+        use api::PriceEffect::{Credit, Debit, Even};
+        let legs = [
+            ("SPXW  300118C05000000", api::Instruction::SellToOpen),
+            ("SPXW  300118P04900000", api::Instruction::SellToOpen),
+            ("SPXW  300125C05000000", api::Instruction::BuyToOpen),
+            ("SPXW  300125P04900000", api::Instruction::BuyToOpen),
+        ]
+        .map(|(symbol, instruction)| api::OrderLeg {
+            symbol: symbol.into(),
+            instruction,
+            quantity: 1,
+        });
+        let ticket = api::OrderTicket {
+            symbol: "$SPX".into(),
+            quantity: 3,
+            limit: None,
+            execution: None,
+            time_in_force: api::TimeInForce::Day,
+            legs: legs.into(),
+        };
+        assert_eq!(limit_effects(&ticket.legs), [Debit, Credit, Even]);
+        for (mids, effect, price) in [
+            ([5, 7, 8, 6], Debit, 20_000),
+            ([5, 7, 4, 6], Credit, 20_000),
+            ([5, 7, 6, 6], Even, 0),
+        ] {
+            let quotes = ticket
+                .legs
+                .iter()
+                .zip(mids)
+                .map(|(leg, mid)| {
+                    let quote = serde_json::from_value(serde_json::json!({
+                        "symbol":leg.symbol,"feed":"live","bid":(mid-1)*10_000,"ask":(mid+1)*10_000
+                    }))
+                    .unwrap();
+                    (leg.symbol.clone(), quote)
+                })
+                .collect();
+            let market = package_market(&ticket, &quotes).unwrap();
+            assert_eq!(market.mid, api::OrderLimit { effect, price });
+            assert_eq!(market.natural.effect, Debit);
+        }
+    }
+
+    #[test]
+    fn equal_vertical_direction_is_known_without_quotes_for_calls_and_puts() {
+        use api::Instruction::{BuyToOpen, SellToOpen};
+        use api::PriceEffect::{Credit, Debit};
+        for (buy, sell, effect) in [
+            ("SPXW  300118C05000000", "SPXW  300118C05025000", Debit),
+            ("SPXW  300118C05025000", "SPXW  300118C05000000", Credit),
+            ("SPXW  300118P05025000", "SPXW  300118P05000000", Debit),
+            ("SPXW  300118P05000000", "SPXW  300118P05025000", Credit),
+        ] {
+            let legs = vec![
+                api::OrderLeg {
+                    symbol: sell.into(),
+                    instruction: SellToOpen,
+                    quantity: 1,
+                },
+                api::OrderLeg {
+                    symbol: buy.into(),
+                    instruction: BuyToOpen,
+                    quantity: 1,
+                },
+            ];
+            let ticket = normalize(api::OrderTicket {
+                symbol: "$SPX".into(),
+                quantity: 1,
+                limit: Some(classification_limit(&legs)),
+                execution: None,
+                time_in_force: api::TimeInForce::Day,
+                legs,
+            })
+            .unwrap();
+            assert_eq!(
+                direction_without_quotes(&ticket, &limit_effects(&ticket.api.legs)),
+                Some(effect)
+            );
+        }
+    }
 
     #[test]
     fn prices_from_a_closed_market_are_valued_when_they_were_quoted() {

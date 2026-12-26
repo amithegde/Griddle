@@ -157,16 +157,18 @@ Both menus open below their anchor, or above it, inside the window. Arrows, `Hom
 
 | State | UI | Next |
 |---|---|---|
-| Editing | Qty (spread multiplier), limit price, debit/credit indicator, clickable Bid/Mid/Ask from the host's package market, distance from mid, TIF `Day`/`GTC`, cost, fees, buying-power effect. Button `Review order`, disabled with the reason shown under it | Review |
-| Review | Read-only host ticket with reduced leg quantities, quantity, limit per reduced strategy unit, TIF, total debit/credit, max loss/profit, fees, env badge, and warnings above the action buttons. Buttons `Back`, `Submit order` | Submitting / Editing |
+| Editing | Quantity, `Limit` or `Market`, price direction, clickable Bid/Mid/Ask for limits, `Day` or `GTC` for limits, and estimated cost. `Review order` shows why it is disabled. | Review |
+| Review | Read-only host ticket with reduced leg quantities, order type, limit or market estimate per reduced spread, time in force, net cost, risk, and warnings. Buttons `Back` and `Submit order`. | Submitting / Editing |
 | Submitting | "Submitting order…"; builder locked; closing the tab warns | Result |
 | Accepted | Order id and status, followed while shown, `Cancel order` (confirm) while the host allows it, and `New order`, which asks first while the order is open. A reload also leaves the order; then cancel it at Schwab or with the CLI | Editing |
 | Rejected | Broker message verbatim, `New order` | Editing |
 | Unknown (timeout/disconnect) | "Status unknown. Check your orders at Schwab before resubmitting." Never auto-retry | Editing after reconciliation |
 
 Rules:
-- Limit orders only. The host validates the limit.
-- The limit and its debit/credit effect follow the host midpoint until the user edits either field or selects a preset. Quote updates preserve manual entries.
+- The limit defaults to dollars per reduced spread when all legs have a common multiplier. `Points` switches to the broker premium without changing the price. For a 100 multiplier, $955 is 9.55 points. Quantity scales the total cost separately.
+- The host prices the actual buy and sell legs. An untouched limit follows the midpoint. Typing a price keeps its amount while `Auto` follows the host's direction. Selecting a direction or a Bid/Mid/Ask preset sets an explicit direction. A mixed-side spread with an unknown midpoint needs an explicit direction before review.
+- Market orders use `Day` and require live bid and ask prices on every leg for review. The host shows a natural-price estimate. Paper fills use the reviewed estimate. Schwab determines the live fill price.
+- `New order` and removing all legs return the ticket to `Limit`.
 - Leaving Review: any leg/qty/price change, symbol switch, the host's review deadline, an order-mode or token change, or feed `Stale`/`Offline`. Say why.
 - One idempotency key per reviewed preview. A submission is marked in `localStorage` before it is sent; after a reload an unresolved one opens in Unknown.
 - Each reviewed leg starts with a pill: `BTO` or `BTC` in `pos`, `STO` or `STC` in `neg`, with the full wording as its tooltip.

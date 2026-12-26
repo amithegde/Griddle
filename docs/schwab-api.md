@@ -154,6 +154,7 @@ reverse the side and use the closing instruction.
 | Shape | Encoding |
 | --- | --- |
 | One leg | `orderType=LIMIT`, `complexOrderStrategyType=NONE` |
+| Market | `orderType=MARKET`, `duration=DAY`, omit `price`. Use `NONE` for one leg and the package strategy for multiple legs. |
 | Multi-leg | `NET_DEBIT`, `NET_CREDIT`, or `NET_ZERO` as appropriate. Use positive per-unit price for debit or credit, on the permitted tick. Direction is in the type. Reject all-sell debit and all-buy credit. |
 | Equal opposite sides, same right | `VERTICAL` for same expiry and different strikes, `CALENDAR` for same strike and different expiries, `DIAGONAL` when both differ |
 | Same-side put and call, same expiry | `STRADDLE` for same strike, `STRANGLE` for different strikes |
@@ -169,8 +170,8 @@ Reduce quantities by their GCD for strategy ratios and per-unit price.
 Preserve the original execution quantities on the wire. Check classification
 against the full shape, sides, and ratios before selecting a named strategy.
 Schwab's spread schema also includes `COVERED`, `COLLAR_WITH_STOCK` and
-`MUTUAL_FUND_SWAP`. Griddle's builder currently handles option legs and limit
-orders. The import preserves Schwab's order and spread type for option orders,
+`MUTUAL_FUND_SWAP`. Griddle's builder handles option legs with Limit and Day
+Market orders. The import preserves Schwab's order and spread type for option orders,
 including order types placed outside Griddle.
 
 ### Leg instructions and order types

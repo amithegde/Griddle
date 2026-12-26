@@ -318,7 +318,8 @@ pub struct OrderRequest {
     pub duration: OrderDuration,
     pub order_type: OrderType,
     pub complex_order_strategy_type: ComplexStrategy,
-    pub price: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<f64>,
     pub order_leg_collection: Vec<OrderLeg>,
 }
 
@@ -342,6 +343,7 @@ impl OrderDuration {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OrderType {
     Limit,
+    Market,
     NetDebit,
     NetCredit,
     NetZero,

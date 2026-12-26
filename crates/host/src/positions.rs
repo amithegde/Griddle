@@ -225,7 +225,8 @@ fn materialize(group: Group, positions: &[api::Position]) -> api::StrategyGroup 
             symbol: group.symbol.clone(),
             quantity: 1,
             time_in_force: api::TimeInForce::Day,
-            limit: analysis::classification_limit(&orders),
+            execution: None,
+            limit: Some(analysis::classification_limit(&orders)),
             legs: orders,
         })
         .ok()

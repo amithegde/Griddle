@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { HostError } from "./api";
 import { routes, type ErrorCode } from "./api.gen";
 import {
+  analysis,
   analyze,
   contract,
   flush,
@@ -173,8 +174,8 @@ describe("review and submit", () => {
   const edits: [string, (setup: Workspace) => void][] = [
     ["quantity", ({ desk }) => desk.setQuantity("2")],
     ["limit", ({ desk }) => desk.setLimit("9.00")],
-    ["price effect", ({ desk }) => desk.cycleEffect()],
-    ["time in force", ({ desk }) => desk.toggleTimeInForce()],
+    ["price effect", ({ desk }) => desk.setPriceEffect("credit")],
+    ["time in force", ({ desk }) => desk.setTimeInForce("gtc")],
     ["leg side", ({ desk }) => desk.flipSide(0)],
     ["strike", ({ desk }) => desk.moveStrike(0, contract(6005, "call"))],
     ["new leg", ({ desk }) => desk.addLeg(contract(6005, "call"), "sellToOpen")],
@@ -252,12 +253,100 @@ describe("review and submit", () => {
 
   it("follows the host midpoint until the limit is typed", async () => {
     const setup = await ready();
-    expect(setup.desk.limitText).toBe("10.50");
+    expect(setup.desk.limitText).toBe("1050.00");
     setup.desk.setLimit("10.12345");
     await analyze(setup);
     expect(setup.desk.limitText).toBe("10.12345");
-    expect(setup.desk.reviewReason).toBe("Enter a positive quantity and a limit price.");
+    expect(setup.desk.reviewReason).toBe("Enter a valid limit for the selected direction and unit.");
   });
+
+  it("submits a 955 dollar spread limit to review as 9.55 premium points", async () => {
+    const { desk, api } = await ready();
+    desk.setLimit("955");
+    desk.setLimitUnit("points");
+    expect(desk.limitText).toBe("9.55");
+    desk.setLimitUnit("cash");
+    expect(desk.limitText).toBe("955.00");
+    await desk.review();
+    expect(api.sent("POST", routes.ORDER_PREVIEW)).toMatchObject([
+      { ticket: { quantity: 1, limit: { effect: "debit", price: 95_500 } } },
+    ]);
+  });
+
+  it("uses the host's spread direction for a typed cash amount until explicitly overridden", async () => {
+    const setup = await ready();
+    const { desk, api } = setup;
+    desk.addLeg(contract(6005, "call"), "sellToOpen");
+    const credit = { effect: "credit", price: 95_500 } as const;
+    const debit = { effect: "debit", price: 95_500 } as const;
+    const price = (mid: typeof credit | typeof debit) => ({
+      ...analysis, market: { natural: mid, mid, passive: mid, bid: mid, ask: mid },
+    });
+    api.on("POST", routes.ANALYZE, () => price(credit));
+    await analyze(setup);
+    desk.setLimit("955");
+    expect(desk.orderLimit).toEqual(credit);
+    api.on("POST", routes.ANALYZE, () => price(debit));
+    await analyze(setup);
+    expect(desk.limitText).toBe("955");
+    expect(desk.orderLimit).toEqual(debit);
+    desk.setPriceEffect("credit");
+    expect(desk.orderLimit).toEqual(credit);
+  });
+
+  it("does not guess a direction for a priced spread when the package quotes are unavailable", async () => {
+    const setup = await ready();
+    const { desk, api } = setup;
+    desk.addLeg(contract(6005, "call"), "sellToOpen");
+    api.on("POST", routes.ANALYZE, () => ({ ...analysis, market: null }));
+    await analyze(setup);
+    desk.setLimit("955");
+    await desk.review();
+    expect(api.sent("POST", routes.ORDER_PREVIEW)).toEqual([]);
+    desk.setPriceEffect("credit");
+    await desk.review();
+    expect(api.sent("POST", routes.ORDER_PREVIEW)).toMatchObject([
+      { ticket: { limit: { effect: "credit", price: 95_500 } } },
+    ]);
+  });
+
+  it("reviews a Day market order without sending the limit draft", async () => {
+    const { desk, api } = await ready();
+    desk.setLimit("955");
+    desk.setTimeInForce("gtc");
+    desk.setOrderExecution("market");
+    desk.setTimeInForce("gtc");
+    await desk.review();
+    expect(api.sent("POST", routes.ORDER_PREVIEW)).toMatchObject([
+      { ticket: { execution: "market", limit: null, timeInForce: "day" } },
+    ]);
+  });
+
+  it("returns to a limit ticket after submitting a market order and choosing New order", async () => {
+    const { desk, api } = await ready();
+    desk.setOrderExecution("market");
+    api.on("POST", routes.ORDER_SUBMIT, () => ({ order: order({ status: "filled" }) }));
+    await desk.review();
+    await desk.submit();
+    desk.editAfterResult();
+    desk.setTrade({ ...desk.trade, strategyId: "strat_fixture" });
+    await desk.review();
+    expect(api.sent("POST", routes.ORDER_PREVIEW)[1]).toMatchObject({
+      ticket: { limit: { effect: "debit", price: 105_000 }, timeInForce: "day" },
+    });
+  });
+
+  for (const [name, remove] of [
+    ["clearing the ticket", ({ desk }: Workspace) => desk.clearLegs()],
+    ["removing the last leg", ({ desk }: Workspace) => desk.removeLeg(0)],
+  ] as const) {
+    it(`returns to Limit after ${name}`, async () => {
+      const setup = await ready();
+      setup.desk.setOrderExecution("market");
+      remove(setup);
+      expect(setup.desk.orderExecution).toBe("limit");
+    });
+  }
 });
 
 describe("cancel", () => {

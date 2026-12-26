@@ -51,6 +51,14 @@ pub enum TimeInForce {
     Gtc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum OrderExecution {
+    Limit,
+    Market,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -60,8 +68,19 @@ pub struct OrderTicket {
     /// Positive number of strategy units. The host divides leg quantities by their GCD
     /// and multiplies this by it; `limit` is per reduced unit.
     pub quantity: u32,
-    pub limit: OrderLimit,
+    /// Required for a limit order and absent for a market order.
+    pub limit: Option<OrderLimit>,
+    /// Omission means limit, including for old stored tickets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub execution: Option<OrderExecution>,
     pub time_in_force: TimeInForce,
+}
+
+impl OrderTicket {
+    pub fn is_market(&self) -> bool {
+        self.execution == Some(OrderExecution::Market)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +108,10 @@ pub struct OrderPreviewResponse {
     #[serde(default)]
     pub schwab_strategy_type: Option<String>,
     pub ticket: OrderTicket,
+    /// The executable-side quote used to estimate a market order and price a Paper fill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub market_estimate: Option<OrderLimit>,
     pub strategy_type: StrategyType,
     /// Positive is a debit, negative is a credit.
     pub net_debit_cents: Option<MoneyCents>,

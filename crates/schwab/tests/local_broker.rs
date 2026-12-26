@@ -209,7 +209,7 @@ fn order() -> OrderRequest {
         duration: OrderDuration::Day,
         order_type: OrderType::Limit,
         complex_order_strategy_type: ComplexStrategy::None,
-        price: 1.25,
+        price: Some(1.25),
         order_leg_collection: vec![OrderLeg {
             quantity: 2,
             instruction: Instruction::BuyToOpen,

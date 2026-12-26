@@ -2,8 +2,8 @@ use std::{io, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use griddle_api::{
-    DEFAULT_HOST_ADDR, Instruction, OrderLeg, OrderLimit, OrderTicket, Price, PriceEffect,
-    Settlement, TelemetryLevel, TimeInForce, UnixMillis,
+    DEFAULT_HOST_ADDR, Instruction, OrderExecution, OrderLeg, OrderLimit, OrderTicket, Price,
+    PriceEffect, Settlement, TelemetryLevel, TimeInForce, UnixMillis,
 };
 
 use crate::Failure;
@@ -242,6 +242,9 @@ pub enum OrderCommand {
     Preview {
         #[command(flatten)]
         input: TicketInput,
+        /// Request a Day market order with no limit price.
+        #[arg(long, conflicts_with_all = ["ticket", "limit_effect", "limit_price"])]
+        market: bool,
         /// Defaults to day with flags.
         #[arg(long, value_parser = ["day", "gtc"], conflicts_with = "ticket")]
         time_in_force: Option<String>,
@@ -458,7 +461,8 @@ impl TicketInput {
                 symbol: ticket.symbol,
                 legs: ticket.legs,
                 quantity: ticket.quantity,
-                limit: Some(ticket.limit),
+                limit: ticket.limit,
+                execution: ticket.execution,
                 time_in_force: Some(ticket.time_in_force),
             });
         }
@@ -481,6 +485,7 @@ impl TicketInput {
             legs: self.legs,
             quantity: self.quantity.unwrap_or(1),
             limit,
+            execution: None,
             time_in_force: None,
         })
     }
@@ -491,6 +496,7 @@ pub struct TicketParts {
     pub legs: Vec<OrderLeg>,
     pub quantity: u32,
     pub limit: Option<OrderLimit>,
+    pub execution: Option<OrderExecution>,
     pub time_in_force: Option<TimeInForce>,
 }
 

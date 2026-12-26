@@ -145,6 +145,7 @@ export const tokenStatus = (over: Partial<TokenStatus> = {}): TokenStatus => ({
 const mid = { effect: "debit" as const, price: 105_000 };
 
 export const analysis: AnalyzeResponse = {
+  limitPricing: { cashMultiplier: 100, effects: ["debit", "credit", "even"], directionWithoutQuotes: null },
   asOf: NOW,
   frontExpiryAt: null,
   netDebitCents: 105_000,

@@ -1,5 +1,5 @@
-import type { OrderPreviewResponse, OrderSummary } from "../api.gen";
-import { isBuy, isOpen, isUncertain, type Desk, type Leg } from "../desk";
+import type { OrderPreviewResponse, OrderSummary, PriceEffect } from "../api.gen";
+import { isBuy, isOpen, isUncertain, type Desk, type Leg, type LimitUnit } from "../desk";
 import {
   bound,
   contractName,
@@ -23,8 +23,9 @@ import { Badge } from "../ui/Badge";
 import { Button, IconButton } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { Card, CardHeader } from "../ui/Card";
-import { Field, Input } from "../ui/Field";
+import { Field, Input, Select } from "../ui/Field";
 import { Facts } from "../ui/Figures";
+import { Segmented } from "../ui/Segmented";
 import { cx } from "../ui/tone";
 import { TradeFields } from "./TradePages";
 
@@ -188,16 +189,11 @@ function Ticket({ desk }: { desk: Desk }) {
 
 function Edit({ desk }: { desk: Desk }) {
   const reason = desk.reviewReason;
-  const market = desk.packageMarket;
   const limit = desk.orderLimit;
-  const presets = market
-    ? ([
-        ["Bid", market.bid],
-        ["Mid", market.mid],
-        ["Ask", market.ask],
-      ] as const)
-    : [];
-  const distance = desk.manualEffect === null ? 0 : (desk.analysis?.limitVsMid ?? null);
+  const atMarket = desk.orderExecution === "market";
+  const cost = atMarket
+    ? desk.analysis?.naturalDebitCents
+    : desk.limitEdited && !limit ? null : desk.analysis?.netDebitCents;
   return (
     <>
       <div className={BODY}>
@@ -211,54 +207,32 @@ function Edit({ desk }: { desk: Desk }) {
           />
         </Field>
         <div className="flex items-center justify-between gap-2">
-          <label htmlFor="limit" className="text-sm text-secondary">
-            Limit
-          </label>
-          <span className="flex items-center gap-1.5">
-            <Button aria-label="Price effect" onClick={() => desk.cycleEffect()}>
-              {desk.priceEffect ? effectName[desk.priceEffect] : "Auto"}
-            </Button>
-            <Input
-              id="limit"
-              className="max-w-24 text-right"
-              inputMode="decimal"
-              placeholder="0.00"
-              value={desk.limitText}
-              onChange={(event) => desk.setLimit(event.target.value)}
-            />
-          </span>
+          <span className="text-sm text-secondary">Order type</span>
+          <Segmented
+            label="Order type"
+            value={desk.orderExecution}
+            options={[{ value: "limit", name: "Limit" }, { value: "market", name: "Market" }]}
+            onChange={(execution) => desk.setOrderExecution(execution)}
+          />
         </div>
-        {market && (
-          <>
-            <div className="flex gap-1.5">
-              {presets.map(([name, preset]) => (
-                <Button
-                  key={name}
-                  variant="soft"
-                  className="min-w-0 flex-1 px-1.5!"
-                  onClick={() => desk.applyPreset(preset)}
-                >
-                  <span className="text-muted">{name}</span> {limitPrice(preset.price)}
-                </Button>
-              ))}
-            </div>
-            {limit && distance !== null && (
-              <p className="text-right text-xs text-muted">
-                {distance === 0
-                  ? "At mid"
-                  : `${limitPrice(distance)} ${distance > 0 ? "more" : "less"} than mid`}
-              </p>
-            )}
-          </>
+        {atMarket ? (
+          <p className="text-xs text-muted">The fill price can change before execution.</p>
+        ) : (
+          <LimitFields desk={desk} />
         )}
         <div className="flex items-center justify-between gap-2">
           <span className="text-sm text-secondary">Time in force</span>
-          <Button onClick={() => desk.toggleTimeInForce()}>{tifName[desk.timeInForce]}</Button>
+          <Segmented
+            label="Time in force"
+            value={desk.timeInForce}
+            options={[{ value: "day", name: tifName.day }, { value: "gtc", name: tifName.gtc, disabled: atMarket ? "Market orders use Day" : undefined }]}
+            onChange={(value) => desk.setTimeInForce(value)}
+          />
         </div>
         <hr className="border-line" />
         <Facts
           facts={[
-            ["Cost", known(desk.analysis?.netDebitCents, money)],
+            [atMarket ? "Estimated cost" : "Cost", known(cost, money)],
             ["Fees", UNKNOWN],
             ["Buying power", UNKNOWN],
           ]}
@@ -282,6 +256,93 @@ function Edit({ desk }: { desk: Desk }) {
   );
 }
 
+function LimitFields({ desk }: { desk: Desk }) {
+  const market = desk.packageMarket;
+  const limit = desk.orderLimit;
+  const presets = market
+    ? ([
+        ["Bid", market.bid],
+        ["Mid", market.mid],
+        ["Ask", market.ask],
+      ] as const)
+    : [];
+  const distance = desk.limitEdited ? (desk.analysis?.limitVsMid ?? null) : 0;
+  const inDollars = desk.limitUnit === "cash";
+  const direction = desk.priceEffect;
+  return (
+    <>
+      <div className="flex items-center justify-between gap-2">
+        <label htmlFor="limit" className="text-sm text-secondary">
+          Limit per spread
+        </label>
+        <span className="flex items-center gap-1.5">
+          <Select
+            aria-label="Price direction"
+            className="w-auto"
+            value={desk.manualEffect ?? "auto"}
+            onChange={(event) => {
+              const value = event.target.value;
+              desk.setPriceEffect(value === "auto" ? null : value as PriceEffect);
+            }}
+          >
+            <option value="auto">
+              {desk.manualEffect === null && direction ? `Auto (${effectName[direction]})` : "Auto"}
+            </option>
+            {desk.limitPricing?.effects.map((effect) => (
+              <option key={effect} value={effect}>{effectName[effect]}</option>
+            ))}
+          </Select>
+          <Input
+            id="limit"
+            className="max-w-24 text-right"
+            inputMode="decimal"
+            placeholder="0.00"
+            disabled={desk.limitPricing === null}
+            value={desk.limitText}
+            onChange={(event) => desk.setLimit(event.target.value)}
+          />
+        </span>
+      </div>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {limit && inDollars && <span className="text-xs text-muted">{limitPrice(limit.price)} points</span>}
+        <Segmented<LimitUnit>
+          label="Limit units"
+          value={desk.limitUnit}
+          options={[
+            { value: "cash", name: "Dollars", disabled: desk.limitPricing?.cashMultiplier ? undefined : "A shared contract multiplier is required" },
+            { value: "points", name: "Points" },
+          ]}
+          onChange={(unit) => desk.setLimitUnit(unit)}
+        />
+      </div>
+      {market && (
+        <>
+          <div className="flex gap-1.5">
+            {presets.map(([name, preset]) => (
+              <Button
+                key={name}
+                variant="soft"
+                className="h-auto! min-w-0 flex-1 flex-col gap-0! px-1.5! py-1"
+                onClick={() => desk.applyPreset(preset)}
+              >
+                <span className="text-xs text-muted">{name} · {effectName[preset.effect]}</span>
+                <span>{inDollars ? "$" : ""}{desk.formatLimit(preset.price)}</span>
+              </Button>
+            ))}
+          </div>
+          {limit && distance !== null && (
+            <p className="text-right text-xs text-muted">
+              {distance === 0
+                ? "At mid"
+                : `${inDollars ? "$" : ""}${desk.formatLimit(distance)} ${distance > 0 ? "more expensive" : "less expensive"} than mid`}
+            </p>
+          )}
+        </>
+      )}
+    </>
+  );
+}
+
 /** A review only shows contracts that are in the builder. */
 function legName(desk: Desk, symbol: string): string {
   const leg = desk.legs.find((each) => each.order.symbol === symbol);
@@ -290,12 +351,16 @@ function legName(desk: Desk, symbol: string): string {
 
 function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewResponse }) {
   const ticket = preview.ticket;
+  const atMarket = ticket.execution === "market";
+  const reference = atMarket ? preview.marketEstimate : ticket.limit;
   return (
     <div className={BODY}>
       <Callout tone={preview.trade.mode === "live" ? "warn" : "info"}>
         {preview.trade.mode === "live"
           ? "Submitting this order sends it to Schwab."
-          : "Submitting books a simulated fill at the reviewed limit."}
+          : atMarket
+            ? "Submitting books a simulated fill at the reviewed market estimate."
+            : "Submitting books a simulated fill at the reviewed limit."}
       </Callout>
       {preview.warnings.length > 0 && (
         <Callout tone="warn" role="alert">
@@ -348,12 +413,13 @@ function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewResponse }
           ["Schwab spread", preview.schwabStrategyType ?? UNKNOWN],
           ["Symbol", symbolName(ticket.symbol)],
           ["Strategy units", String(ticket.quantity)],
+          ["Order type", atMarket ? "Market" : "Limit"],
           [
-            "Limit per unit",
-            `${limitPrice(ticket.limit.price)} ${effectName[ticket.limit.effect]}`,
+            atMarket ? "Estimated price per spread" : "Limit per spread",
+            reference ? `${limitPrice(reference.price)} points ${effectName[reference.effect]}` : UNKNOWN,
           ],
           ["Time in force", tifName[ticket.timeInForce]],
-          ["Net cost", known(preview.netDebitCents, money)],
+          [atMarket ? "Estimated net cost" : "Net cost", known(preview.netDebitCents, money)],
           ["Fees", known(preview.feesCents, money)],
           ["Buying power", known(preview.buyingPowerChangeCents, money)],
           ["Max loss", known(preview.maxLoss, bound)],

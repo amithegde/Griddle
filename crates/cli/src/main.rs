@@ -224,6 +224,7 @@ async fn execute(
             let value = match command {
                 OrderCommand::Preview {
                     input,
+                    market,
                     time_in_force,
                     mode,
                     role,
@@ -231,6 +232,16 @@ async fn execute(
                     position_id,
                 } => {
                     let input = input.read()?;
+                    let execution = if market {
+                        Some(OrderExecution::Market)
+                    } else {
+                        input.execution
+                    };
+                    if execution != Some(OrderExecution::Market) && input.limit.is_none() {
+                        return Err(Failure::input(
+                            "preview requires --limit-effect and --limit-price, --market, or an explicit JSON ticket",
+                        ));
+                    }
                     let time_in_force =
                         input
                             .time_in_force
@@ -242,7 +253,8 @@ async fn execute(
                         symbol: input.symbol,
                         legs: input.legs,
                         quantity: input.quantity,
-                        limit: input.limit.ok_or_else(|| Failure::input("preview requires --limit-effect and --limit-price or a JSON ticket"))?,
+                        limit: input.limit,
+                        execution,
                         time_in_force,
                     };
                     let trade = TradeIntent {

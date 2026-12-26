@@ -81,6 +81,14 @@ averageIvBps: number | null,
  */
 market: PackageMarket | null,
 /**
+ * Cash for the whole order at the live executable side. Positive is a debit.
+ */
+naturalDebitCents?: number | null,
+/**
+ * Cash and direction constraints for a limit on these legs.
+ */
+limitPricing?: LimitPricing | null,
+/**
  * Request limit minus package mid, signed with debit positive.
  */
 limitVsMid: number | null,
@@ -211,6 +219,20 @@ export type JobTrigger = "scheduled" | "manual" | "onDemand";
 
 export type JobsResponse = { jobs: Array<Job>, };
 
+export type LimitPricing = {
+/**
+ * Dollars per premium point per reduced spread, if the same for every leg.
+ */
+cashMultiplier: number | null,
+/**
+ * Effects compatible with the actual buy and sell instructions.
+ */
+effects: Array<PriceEffect>,
+/**
+ * A direction determined from the legs alone, if there is one.
+ */
+directionWithoutQuotes: PriceEffect | null, };
+
 export type LoginCodeResponse = { code: SecretText, expiresAt: number, };
 
 export type OpenOrdersResponse = { orders: Array<OrderSummary>, };
@@ -230,6 +252,8 @@ export type OptionContract = {
 symbol: string, expiration: Expiration, strike: number, right: OptionRight, multiplier: number | null, priceTick: number | null, };
 
 export type OptionRight = "call" | "put";
+
+export type OrderExecution = "limit" | "market";
 
 export type OrderFill = { fillId: string | null, symbol: string | null, instruction: Instruction | null,
 /**
@@ -264,7 +288,11 @@ export type OrderPreviewResponse = { previewId: string, createdAt: number, expir
  * When a review of this preview must be abandoned; at most `expires_at`.
  * Previews saved before this field read as already expired.
  */
-reviewExpiresAt: number, trade: TradeIntent, schwabStrategyType: string | null, ticket: OrderTicket, strategyType: StrategyType,
+reviewExpiresAt: number, trade: TradeIntent, schwabStrategyType: string | null, ticket: OrderTicket,
+/**
+ * The executable-side quote used to estimate a market order and price a Paper fill.
+ */
+marketEstimate?: OrderLimit | null, strategyType: StrategyType,
 /**
  * Positive is a debit, negative is a credit.
  */
@@ -299,7 +327,15 @@ export type OrderTicket = { symbol: string, legs: Array<OrderLeg>,
  * Positive number of strategy units. The host divides leg quantities by their GCD
  * and multiplies this by it; `limit` is per reduced unit.
  */
-quantity: number, limit: OrderLimit, timeInForce: TimeInForce, };
+quantity: number,
+/**
+ * Required for a limit order and absent for a market order.
+ */
+limit: OrderLimit | null,
+/**
+ * Omission means limit, including for old stored tickets.
+ */
+execution?: OrderExecution | null, timeInForce: TimeInForce, };
 
 export type PackageMarket = {
 /**
