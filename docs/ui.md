@@ -43,7 +43,7 @@ On the Builder page the legs and ticket column is 320 wide and stays in view whi
 - `Analytics` is reserved for position analytics.
 - Switching pages keeps the builder's state, strike scroll and ticket. The strategy dialog closes on leaving `Builder`. The not-connected banner, notices and confirmations show on every page.
 - Theme switch: a swatch per [theme](#3-themes), applied on click; collapsed, a menu.
-- Schwab button: opens the Schwab connection dialog. A light says the state, pulsing green while access works, amber, red, or gray when unknown, with the text below beside it, or as its tooltip when collapsed.
+- Schwab button: opens the Schwab tab in Settings. A light says the state, pulsing green while access works, amber, red, or gray when unknown, with the text below beside it, or as its tooltip when collapsed.
 
 | State | Text |
 |---|---|
@@ -58,7 +58,7 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 
 ### Page header
 - The title and controls scope the page. The builder ticket and review show their chosen trade mode.
-- Before that badge, on every page while the connected token gives no access: a solid red button with an icon, `Access token expired`, `Access token rejected`, `Renewal refused` or `Sign-in expired`. It opens the connection dialog. An expired access token the host can still renew does not show it.
+- While the connected token gives no access, a solid red button opens the Schwab tab. It reads `Access token expired`, `Access token rejected`, `Renewal refused` or `Sign-in expired`. An expired access token the host can still renew does not show it.
 - Builder: symbol input. Enter or `Load` loads the chain. If unsent legs exist, confirm before switching symbol; legs never carry across symbols.
 - An index has one name everywhere, e.g. `SPX` for `$SPX` and `SPXW`; requests and orders keep the exact symbols. The review shows a leg's exact symbol as its tooltip. AM settlement is marked `AM`.
 - Spot, change abs + %, colored by its sign, feed badge: `Live quotes` / `Delayed` / `Stale` / `Offline`. Its tooltip has the last quote time (ET), or why the host is offline.
@@ -66,13 +66,14 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 - `Builder | Chain` switches between the payoff with the strikes and the [chain](#chain-view-builder--chain).
 
 ### Schwab connection
-- 980 wide, never wider than the window, in three columns: status with `Invalidate token` │ sign-in │ import and export. Warnings and errors span them above.
+- The Schwab tab puts the default account first, then connection status, sign-in, and token transfer. Account labels show only the last four digits. With several linked accounts, the user chooses the default. The host saves the choice and shows the destination account in each Live order review.
+- The default applies to new Live orders and positions, brokerage holdings, and Schwab order imports. Existing Live positions and orders keep their account. A default change requires a new review for an unsubmitted Live order that used the previous default.
 - When app credentials are saved, the dialog shows their saved status and `Connect with Schwab` uses the host's credentials. `Change app credentials` opens App key and App secret with `Remember on this computer (encrypted)` off by default. `Forget saved credentials` removes the saved pair. The fields open directly if the host has no saved pair or cannot read it.
 - `Refresh the access token automatically` (off by default) is the host's setting and applies on change. When on and the connected token cannot be refreshed, it says what is missing.
 - Callback URL, default `https://127.0.0.1:8182`, with a note to register it exactly and to expect a certificate warning. The browser remembers an edited one.
-- `Connect with Schwab` opens Schwab's page in a small popup window centred on the monitor, which the callback page closes once connected. While pending: a waiting note, a link to Schwab's page in case no window opened, and a field for the redirected address with `Finish sign-in`. The dialog and navigation update by themselves.
+- `Connect with Schwab` opens Schwab's page in a small popup window centred on the monitor, which the callback page closes once connected. While pending: a waiting note, a link to Schwab's page in case no window opened, and a field for the redirected address with `Finish sign-in`. The tab and navigation update by themselves.
 - `Import token`: a paste box for the token JSON. `Export token`, while connected: `Copy token` puts the same JSON on the clipboard, says `Copied`, and warns what it gives access to. The token is requested on that click and never shown.
-- When the access token is down and the sign-in is still valid, the dialog shows what happened and how long the sign-in remains. Use `Renew` with the entered app key and secret. If the app credentials are saved, open `Change app credentials` to reach `Renew`. `Renew` is also available while access works if the host lacks app credentials.
+- When the access token is down and the sign-in is still valid, the tab shows what happened and how long the sign-in remains. Use `Renew` with the entered app key and secret. If the app credentials are saved, open `Change app credentials` to reach `Renew`. `Renew` is also available while access works if the host lacks app credentials.
 - Secret fields are masked, have no autocomplete, and are cleared on submit. No secret is kept in the page or browser storage.
 - Status: access token issued and expiry, refresh grant issued and expiry (7 days), automatic refresh (the interval set on [Jobs](#jobs), e.g. `Every 25 minutes`, when the setting is on, `Only when a request needs it` when off; without app credentials, "Validity ends at access expiry"), last refresh result. Expiries, automatic refresh and the last result are `pos` when they work and `neg` when they do not. App credentials held only for this run are noted as reusable.
 - `Invalidate token` asks first and says Schwab accepts the token until it expires.
@@ -177,7 +178,7 @@ Rules:
 - Primary button: accent. Do not color it by buy/sell for multi-leg orders.
 
 ### Jobs
-- Left, 440 wide and in view while the page scrolls: a card per job with what it does, `Active`, `Paused`, `Waiting` or `Running`, its schedule, last result, next run (ET), and `Run now`, `Pause`/`Resume`, `Edit schedule`, `History`. `Token refresh` is paused and resumed by the same setting as the connection dialog's checkbox. Without a token, the app key and secret, or a sign-in that lasts, it is `Waiting`: the card says what is missing, shows no next run and disables `Run now`.
+- Left, 440 wide and in view while the page scrolls: a card per job with what it does, `Active`, `Paused`, `Waiting` or `Running`, its schedule, last result, next run (ET), and `Run now`, `Pause`/`Resume`, `Edit schedule`, `History`. The automatic refresh setting on the Schwab tab also pauses and resumes `Token refresh`. Without a token, the app key and secret, or a sign-in that lasts, it is `Waiting`: the card says what is missing, shows no next run and disables `Run now`.
 - `Edit schedule` opens in the card: the interval, in seconds for `Order tracking`, minutes for `Token refresh` and hours for `Telemetry cleanup`, with the host's range. A refusal shows the host's message and keeps what was typed.
 - `Position price capture` has a fixed three-minute interval. It waits for a Schwab connection and regular option market hours. Use History to see each capture's outcome and steps.
 - Pausing `Order tracking` asks first: order status and fills, and reconciliation of sends with unknown outcome, then update only when something lists orders.
@@ -185,7 +186,8 @@ Rules:
 - Read again every 3 s while the page is open. A failed read says that what is shown may be old.
 
 ### Settings
-- `General`: a row per setting with its name, what it does and its control. Each applies on the click and is kept in the browser.
+- `General`: browser preferences that apply on the click.
+- `Schwab` (`#/settings/schwab`): linked accounts and Schwab connection controls.
 - `Default page`: `Positions`, `Builder`, `Analytics` or `Jobs`. It opens when Griddle starts without a page in its address, and from `Griddle` in the navigation. A reload keeps the current page.
 
 ### Feedback
@@ -194,7 +196,7 @@ Rules:
 - Loading: a short text per panel.
 
 ### Keyboard
-`Ctrl+B` collapse or expand the navigation · `/` symbol search · `[` `]` previous/next expiry · `C` builder/chain · `←` `→` pan the focused strike line · `Delete` remove the selected leg · `↑` `↓` choose a strategy in its dialog, also from the search · `Esc` close a menu or dialog, cancel picking a date, leave Review, or deselect the leg. Off `Builder` only the navigation, and closing a menu or dialog, work. The page behind a dialog takes no input but `Ctrl+B`. A press outside a dialog closes it like `Esc`: a confirmation goes `Back`, and what was typed in the Schwab connection dialog is dropped.
+`Ctrl+B` collapse or expand the navigation · `/` symbol search · `[` `]` previous/next expiry · `C` builder/chain · `←` `→` pan the focused strike line · `Delete` remove the selected leg · `↑` `↓` choose a strategy in its dialog, also from the search · `Esc` close a menu or dialog, cancel picking a date, leave Review, or deselect the leg. Off `Builder` only the navigation, and closing a menu or dialog, work. The page behind a dialog takes no input but `Ctrl+B`. A press outside a dialog closes it like `Esc`.
 
 ## 3. Themes
 
@@ -258,6 +260,6 @@ Prices 2 dp; strikes without trailing zeros; money `$2,850` (cents only under $1
 - Fill and reject toasts; loading skeletons.
 
 ## 6. Not in v1
-Position analytics · brokerage holdings and legacy strategy groups, available through the CLI · custom themes · candlestick/price chart, indicators, order book, trades tape · expected move, greeks over price · optimizer, historical charts, flow · saved/shared trades · market, stop, bracket, conditional order entry · modify-in-place (cancel and re-enter) · more than four legs and stock legs in the builder · multi-window, detachable or rearrangeable panels · multiple accounts · watchlists, alerts, social, deposits/transfers · mobile/compact layout · tips and promo popups.
+Position analytics · brokerage holdings and legacy strategy groups, available through the CLI · custom themes · candlestick/price chart, indicators, order book, trades tape · expected move, greeks over price · optimizer, historical charts, flow · saved/shared trades · market, stop, bracket, conditional order entry · modify-in-place (cancel and re-enter) · more than four legs and stock legs in the builder · multi-window, detachable or rearrangeable panels · per-strategy account overrides · watchlists, alerts, social, deposits/transfers · mobile/compact layout · tips and promo popups.
 
 The ticket selects Paper or Live and can carry a strategy, a position, and an order role. Paper books a simulated fill at the reviewed limit. A standalone paper opening requires a strategy and creates its position when submitted. A standalone Live order can be assigned from Orders. Pricing inputs are in [payoff.md](payoff.md).

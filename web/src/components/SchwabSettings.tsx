@@ -8,8 +8,9 @@ import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { Checkbox, control, Field, Input } from "../ui/Field";
 import { Facts, type Fact } from "../ui/Figures";
-import { Modal } from "../ui/Modal";
+import { Card, CardHeader } from "../ui/Card";
 import { cx } from "../ui/tone";
+import { AccountPicker } from "./AccountPicker";
 
 /** Fields are masked by style; a browser without it gets password inputs. */
 const masks =
@@ -43,7 +44,7 @@ const sources: Record<AppCredentialsSource, string> = {
   unreadable: "no app credentials",
 };
 
-export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
+export function SchwabSettings({ desk }: { desk: Desk }) {
   const token = useRef<HTMLTextAreaElement>(null);
   const appKey = useRef<HTMLInputElement>(null);
   const appSecret = useRef<HTMLInputElement>(null);
@@ -170,8 +171,12 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
   const showAppFields = !hasSavedApp || editingApp;
   const pending = desk.token?.signInExpiresAt != null;
   return (
-    <Modal title="Schwab connection" width="lg" onClose={close}>
-      <div className="flex min-h-0 flex-col gap-3 overflow-y-auto p-4">
+    <>
+      <AccountPicker key={`${status?.connectionId}:${status?.accessIssuedAt}`} desk={desk}
+        connected={status?.connected === true} />
+      <Card label="Schwab connection" className="max-w-6xl">
+        <CardHeader title="Schwab connection" />
+        <div className="flex flex-col gap-3 p-4">
         {status && signInLeft !== null && (
           <Callout tone="warn">
             <p>
@@ -320,7 +325,7 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
                   defaultValue={window.localStorage.getItem(CALLBACK_KEY) ?? DEFAULT_CALLBACK_URL}
                 />
               </Field>
-              <Button variant="primary" size="lg" disabled={busy} autoFocus>
+              <Button variant="primary" size="lg" disabled={busy}>
                 Connect with Schwab
               </Button>
             </form>
@@ -393,7 +398,8 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
           </section>
         </div>
       </div>
-    </Modal>
+      </Card>
+    </>
   );
 }
 

@@ -76,7 +76,7 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(2))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))?;
-        if !(0..=7).contains(&version) {
+        if !(0..=8).contains(&version) {
             return Err("Unsupported Griddle database version".into());
         }
         if version == 0 {
@@ -144,6 +144,16 @@ impl Store {
                     crate::trades::id("job"),
                     crate::capture::NAME
                 ],
+            )?;
+        }
+        if version < 8 {
+            tx.execute_batch(
+                "CREATE TABLE schwab_default (
+                     id INTEGER PRIMARY KEY CHECK(id = 1),
+                     account TEXT NOT NULL,
+                     revision INTEGER NOT NULL
+                 );
+                 PRAGMA user_version = 8;",
             )?;
         }
         tx.commit()?;

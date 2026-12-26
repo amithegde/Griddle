@@ -71,6 +71,7 @@ struct Mock {
     requests: AtomicUsize,
     sends: AtomicUsize,
     reads: AtomicUsize,
+    multiple_accounts: AtomicBool,
     position_reads: AtomicUsize,
     quote_reads: AtomicUsize,
     hours_reads: AtomicUsize,
@@ -251,7 +252,11 @@ async fn refresh(State(mock): State<Arc<Mock>>, form: String) -> Response {
 
 async fn accounts(State(mock): State<Arc<Mock>>) -> Json<Value> {
     mock.reads.fetch_add(1, Ordering::SeqCst);
-    Json(json!([{"accountNumber":"mock", "hashValue":"MockAccount"}]))
+    let mut accounts = vec![json!({"accountNumber":"12345678","hashValue":"MockAccount"})];
+    if mock.multiple_accounts.load(Ordering::SeqCst) {
+        accounts.push(json!({"accountNumber":"87654321","hashValue":"OtherAccount"}));
+    }
+    Json(json!(accounts))
 }
 
 async fn send(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Response {
@@ -645,6 +650,93 @@ fn submit(fixture: &Fixture, preview: &str, key: &str) -> Request<Body> {
         api::routes::ORDER_SUBMIT,
         Some(json!({"previewId":preview,"idempotencyKey":key})),
     )
+}
+
+#[tokio::test]
+async fn changing_the_default_account_invalidates_unbound_live_reviews_but_keeps_position_routing()
+{
+    let fixture = Fixture::new().await;
+    fixture.mock.multiple_accounts.store(true, Ordering::SeqCst);
+    let app = fixture.router(&fixture.host().await);
+    let path = api::routes::SCHWAB_ACCOUNTS;
+    let (status, list) = request(&app, fixture.request(path, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        list,
+        json!({"accounts":[{"id":"MockAccount","lastFour":"5678"},{"id":"OtherAccount","lastFour":"4321"}],"defaultId":null,"locked":false})
+    );
+    let choose = |id| fixture.request(path, Some(json!({"accountId":id})));
+    assert_eq!(
+        request(&app, choose("Unlinked")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let review = || {
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({"ticket":ticket(),"trade":{"mode":"live"}})),
+        )
+    };
+    assert_eq!(
+        request(&app, review()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(request(&app, choose("MockAccount")).await.0, StatusCode::OK);
+    let original_review = preview(&app, &fixture).await;
+    let (status, position) = request(
+        &app,
+        fixture.request(
+            api::routes::TRACKED_POSITIONS,
+            Some(json!({"name":"Original account position","symbol":"SPX","mode":"live"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{position}");
+    let (_, holdings) = request(&app, fixture.request(api::routes::POSITIONS, None)).await;
+    let (status, group) = request(&app, fixture.request(api::routes::STRATEGY_GROUPS,
+        Some(json!({"name":"Original account group","positionIds":[holdings["positions"][0]["positionId"]]})))).await;
+    assert_eq!(status, StatusCode::OK, "{group}");
+    assert_eq!(
+        request(&app, choose("OtherAccount")).await.0,
+        StatusCode::OK
+    );
+    let (_, groups) = request(&app, fixture.request(api::routes::STRATEGY_GROUPS, None)).await;
+    assert_eq!(groups["groups"][0]["legs"], group["group"]["legs"]);
+    assert_eq!(groups["groups"][0]["legs"].as_array().unwrap().len(), 1);
+    let (_, new_review) = request(&app, review()).await;
+    assert_eq!(new_review["accountLastFour"], "4321");
+    let (_, error) = request(&app, submit(&fixture, &original_review, "stale-default")).await;
+    assert_eq!(
+        error["message"],
+        "The default Schwab account changed. Create a new preview."
+    );
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
+    let (status, pinned) = request(
+        &app,
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({
+                "ticket":ticket(),"trade":{"mode":"live","positionId":position["positionId"]}
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pinned}");
+    assert_eq!(pinned["accountLastFour"], "5678");
+    let (status, sent) = request(
+        &app,
+        submit(
+            &fixture,
+            pinned["previewId"].as_str().unwrap(),
+            "original-account",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 1);
+    drop(app);
+    let app = fixture.router(&fixture.host().await);
+    let (_, after_restart) = request(&app, fixture.request(path, None)).await;
+    assert_eq!(after_restart["defaultId"], "OtherAccount");
 }
 
 #[tokio::test]

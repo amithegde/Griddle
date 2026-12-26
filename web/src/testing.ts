@@ -207,6 +207,7 @@ export function workspace(storage = new MemoryStorage()) {
   const state = { health: health(), token: tokenStatus(), feed: "live" as Quote["feed"] };
   api.on("GET", routes.HEALTH, () => state.health);
   api.on("GET", routes.TOKEN, () => state.token);
+  api.on("GET", routes.SCHWAB_ACCOUNTS, () => ({ accounts: [], defaultId: null, locked: false }));
   api.on("GET", routes.EXPIRATIONS, () => ({ symbol: "SPX", expirations: [expiration] }));
   api.on("GET", routes.OPTION_CHAIN, () => ({
     symbol: "SPX",
@@ -236,6 +237,7 @@ export function workspace(storage = new MemoryStorage()) {
       expiresAt: time.wall + 60_000,
       reviewExpiresAt: time.wall + 30_000,
       trade,
+      ...(trade.mode === "live" ? { accountLastFour: "1234" } : {}),
       schwabStrategyType: "NONE",
       ticket,
       strategyType: "single",

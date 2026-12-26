@@ -33,7 +33,7 @@ import { Field, Input } from "../ui/Field";
 import { App } from "./App";
 import { tokenSummary } from "../connection";
 import { openHome } from "../pages";
-import { TokenModal } from "./TokenModal";
+import { SchwabSettings } from "./SchwabSettings";
 
 beforeAll(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -131,7 +131,7 @@ describe("sign in with Schwab", () => {
       openedBeforeReply = open.mock.calls.length === 1 && tab.opener === null;
       return { authorizeUrl: SCHWAB, expiresAt: NOW + 300_000 };
     });
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     const fields = fillApp(host);
     field(host, "Remember").checked = true;
     await click(host, "Connect with Schwab");
@@ -163,7 +163,7 @@ describe("sign in with Schwab", () => {
     state.token = tokenStatus({ connected: false, savedCredentials: true, appCredentials: "saved" });
     await desk.poll();
     api.on("POST", routes.SIGN_IN, () => ({ authorizeUrl: SCHWAB, expiresAt: NOW + 300_000 }));
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     expect(host.textContent).toContain("App key and secret are saved on this computer.");
     for (const name of ["App key", "App secret", "Remember"]) {
       expect(() => field(host, name)).toThrow(`No field ${name}`);
@@ -196,7 +196,7 @@ describe("sign in with Schwab", () => {
     await desk.poll();
     const host = render(<App desk={desk} />);
     const show = () => act(() => account(host).click());
-    const link = () => host.querySelector<HTMLAnchorElement>('[role="dialog"] a');
+    const link = () => host.querySelector<HTMLAnchorElement>('[aria-label="Schwab connection"] a');
     const poll = async (signInExpiresAt: number | null) => {
       state.token = pending(signInExpiresAt);
       await act(async () => {
@@ -211,8 +211,8 @@ describe("sign in with Schwab", () => {
     // Saved credentials are the host's: the page sends none.
     expect(api.sent("POST", routes.SIGN_IN)).toMatchObject([{ appKey: null, appSecret: null }]);
 
-    // Closing the dialog does not lose it.
-    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Close"]')!.click());
+    // Leaving Settings does not end the sign-in attempt.
+    await click(host, "General");
     show();
     expect(link()!.href).toBe(SCHWAB);
 
@@ -230,7 +230,7 @@ describe("sign in with Schwab", () => {
     api.on("POST", routes.SIGN_IN, () => {
       throw new HostError("The callback port is in use.", 409, "conflict");
     });
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     await click(host, "Connect with Schwab");
     expect(tab.close).toHaveBeenCalledOnce();
     expect(tab.location.replace).not.toHaveBeenCalled();
@@ -268,7 +268,7 @@ describe("sign in with Schwab", () => {
   it("colours what works and says the entered app key is still held", () => {
     const { desk } = workspace();
     desk.applyToken(tokenStatus({ refreshAvailable: true, appCredentials: "entered" }));
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     const tones = () => toneOf(host);
     expect(tones()).toEqual(["pos", null, "pos", null, "pos", "pos", null]);
     expect(host.textContent).toContain("held in the host's memory.");
@@ -282,7 +282,7 @@ describe("sign in with Schwab", () => {
       lastRefresh: { at: NOW, outcome: "failed" },
     });
     desk.applyToken(unanswered);
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     const tones = toneOf(host);
     expect(tones).toEqual(["warn", null, "warn", null, "pos", "warn", "neg"]);
     expect(tokenSummary(unanswered, NOW)[1]).toBe("warn");
@@ -299,7 +299,7 @@ describe("sign in with Schwab", () => {
       lastRefresh: { at: NOW, outcome: "rejected" },
     });
     desk.applyToken(refused);
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     const tones = toneOf(host);
     expect(tones).toEqual(["warn", null, "warn", null, "pos", "warn", "neg"]);
     expect(tokenSummary(refused, NOW)).toEqual(["Sign-in 7d 0h", "warn"]);
@@ -309,7 +309,7 @@ describe("sign in with Schwab", () => {
     const { api, desk } = workspace();
     desk.applyToken(tokenStatus({ savedCredentials: true, appCredentials: "saved" }));
     api.on("DELETE", routes.SCHWAB_CREDENTIALS, () => tokenStatus());
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     expect(host.textContent).toContain("App key and secret are saved on this computer.");
     await click(host, "Forget saved credentials");
     expect(api.sent("DELETE", routes.SCHWAB_CREDENTIALS)).toHaveLength(1);
@@ -321,7 +321,7 @@ describe("sign in with Schwab", () => {
   it("asks for credentials when the saved pair is unreadable", () => {
     const { desk } = workspace();
     desk.applyToken(tokenStatus({ savedCredentials: true, appCredentials: "unreadable" }));
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     expect(host.textContent).toContain("The saved app credentials cannot be read.");
     expect(field(host, "App key").value).toBe("");
     expect(field(host, "App secret").value).toBe("");
@@ -330,7 +330,7 @@ describe("sign in with Schwab", () => {
   it("identifies the credentials held in memory when a pair is also saved", () => {
     const { desk } = workspace();
     desk.applyToken(tokenStatus({ savedCredentials: true, appCredentials: "entered" }));
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     expect(host.textContent).toContain("The last entered app key and secret are held in the host's memory.");
     expect(host.textContent).toContain("Connect with Schwab reuses them.");
     expect(host.textContent).toContain("App key and secret are saved on this computer.");
@@ -355,7 +355,7 @@ describe("an expired access token", () => {
       savedCredentials: true,
       lastRefresh: { at: NOW, outcome: "rejected" },
     });
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     const tones = () => toneOf(host);
     expect(tones()).toEqual(["neg", null, "neg", null, "pos", "neg", "neg"]);
     expect(host.textContent).not.toContain("held in the host's memory. Connect");
@@ -363,7 +363,7 @@ describe("an expired access token", () => {
 
     const gone = workspace().desk;
     gone.applyToken(tokenStatus({ connected: false, validUntil: null }));
-    const other = render(<TokenModal desk={gone} close={() => {}} />);
+    const other = render(<SchwabSettings desk={gone} />);
     const rows = toneOf(other);
     expect(rows).toEqual(["neg", null, null, null, null, null, null]);
   });
@@ -374,7 +374,7 @@ describe("an expired access token", () => {
     api.on("POST", routes.TOKEN_APP, () =>
       tokenStatus({ refreshAvailable: true, appCredentials: "entered" }),
     );
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     expect(host.textContent).toContain("The access token expired. The sign-in lasts 3d 0h more");
     expect(host.textContent).toContain("Add the app key and secret below and Renew.");
 
@@ -446,11 +446,11 @@ describe("header token", () => {
 });
 
 
-describe("token modal", () => {
+describe("Schwab token settings", () => {
   it("sends what was pasted once and keeps none of it", async () => {
     const { api, desk, storage, state } = workspace();
     api.on("POST", routes.TOKEN, () => (state.token = tokenStatus({ connectionId: "pasted" })));
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     const fields = paste(host);
     expect(fields.map((input) => input.getAttribute("autocomplete"))).toEqual([
       "off",
@@ -476,7 +476,7 @@ describe("token modal", () => {
     api.on("POST", routes.TOKEN, () => {
       throw new HostError("The token JSON was not recognized.", 422, "invalidRequest");
     });
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     const fields = paste(host);
     await click(host, "Import token");
     expect(fields.map((input) => input.value)).toEqual(["", "", ""]);
@@ -491,7 +491,7 @@ describe("token modal", () => {
     const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue();
     vi.stubGlobal("navigator", { clipboard: { writeText } });
     api.on("POST", routes.TOKEN_EXPORT, () => ({ token: TOKEN }));
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     expect(api.sent("POST", routes.TOKEN_EXPORT)).toEqual([]);
 
     await click(host, "Copy token");
@@ -509,7 +509,7 @@ describe("token modal", () => {
   it("offers no export without a token", () => {
     const { desk } = workspace();
     desk.applyToken(tokenStatus({ connected: false, validUntil: null }));
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     expect(host.textContent).not.toContain("Copy token");
   });
 
@@ -522,7 +522,7 @@ describe("token modal", () => {
       () =>
         (state.token = tokenStatus({ connectionId: "gone", connected: false, validUntil: null })),
     );
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     await click(host, "Invalidate token…");
     expect(api.sent("DELETE", routes.TOKEN)).toEqual([]);
     expect(host.textContent).toContain("accepts it until it expires");
@@ -534,7 +534,7 @@ describe("token modal", () => {
   it("says validity ends at access expiry without app credentials", () => {
     const { desk } = workspace();
     desk.applyToken(tokenStatus());
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     expect(host.textContent).toContain("Validity ends at access expiry.");
   });
 });
@@ -1261,9 +1261,6 @@ describe("pages", () => {
     expect(desk.ticket.kind).toBe("review");
 
     // Dialogs still close.
-    act(() => account(host).click());
-    key("Escape");
-    expect(host.querySelector('[role="dialog"]')).toBeNull();
     act(() => desk.ask({ kind: "reconciled" }));
     expect(host.querySelector('[role="dialog"]')).not.toBeNull();
     key("Escape");
@@ -1283,7 +1280,6 @@ describe("pages", () => {
       act(() => void target.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true })));
     const openers = [
       () => button(host, "Add strategy").click(),
-      () => account(host).click(),
       () => desk.ask({ kind: "reconciled" }),
     ];
     for (const open of openers) {
@@ -1363,17 +1359,67 @@ describe("the navigation", () => {
     expect(document.documentElement.dataset.theme).toBe("seafoam");
   });
 
-  it("makes the page behind a dialog inert", async () => {
+  it("opens the Schwab Settings tab from the connection shortcut", async () => {
     const { desk } = await ready();
     const host = render(<App desk={desk} />);
     const behind = () => main(host).parentElement!.hasAttribute("inert");
     expect(behind()).toBe(false);
-    account(host).focus();
     act(() => account(host).click());
-    expect(behind()).toBe(true);
-    key("Escape");
     expect(behind()).toBe(false);
-    expect(document.activeElement).toBe(account(host));
+    expect(window.location.hash).toBe("#/settings/schwab");
+    expect(host.querySelector('[aria-label="Schwab connection"]')).not.toBeNull();
+    await click(host, "General");
+    expect(window.location.hash).toBe("#/settings");
+    expect(host.querySelector('[aria-label="Schwab connection"]')).toBeNull();
+  });
+
+  it("shows masked accounts and keeps the previous default if Schwab refuses the change", async () => {
+    const { api, desk } = await ready();
+    const accounts = [{ id: "first", lastFour: "1234" }, { id: "second", lastFour: "9876" }];
+    api.on("GET", routes.SCHWAB_ACCOUNTS, () => ({ accounts, defaultId: "first", locked: false }));
+    api.on("POST", routes.SCHWAB_ACCOUNTS, () => {
+      throw new HostError("Account is no longer linked.", 400, "invalidRequest");
+    });
+    const host = render(<App desk={desk} />);
+    await visit("#/settings/schwab");
+    const choice = field(host, "Default account");
+    expect(choice.value).toBe("first");
+    expect(choice.textContent).toContain("Account ending in 9876");
+    const choose = async () => {
+      await act(async () => {
+        choice.value = "second";
+        choice.dispatchEvent(new Event("change", { bubbles: true }));
+        await flush();
+      });
+    };
+    await choose();
+    expect(choice.value).toBe("first");
+    expect(host.textContent).toContain("Account is no longer linked.");
+    api.on("POST", routes.SCHWAB_ACCOUNTS, () => ({ accounts, defaultId: "second", locked: false }));
+    await choose();
+    expect(choice.value).toBe("second");
+    expect(api.sent("POST", routes.SCHWAB_ACCOUNTS)).toEqual([{ accountId: "second" }, { accountId: "second" }]);
+  });
+
+  it.each([null, "pos_fixture"])("handles a default change during a Live review for %s", async (positionId) => {
+    const { api, desk } = await ready();
+    const accounts = [{ id: "first", lastFour: "1234" }, { id: "second", lastFour: "9876" }];
+    api.on("GET", routes.SCHWAB_ACCOUNTS, () => ({ accounts, defaultId: "first", locked: false }));
+    api.on("POST", routes.SCHWAB_ACCOUNTS, () => ({ accounts, defaultId: "second", locked: false }));
+    act(() => desk.setTrade({ ...desk.trade, mode: "live", positionId }));
+    const host = render(<App desk={desk} />);
+    await click(host, "Review order");
+    expect(host.textContent).toContain("Schwab account ending in 1234");
+    await visit("#/settings/schwab");
+    await act(async () => {
+      const choice = field(host, "Default account");
+      choice.value = "second";
+      choice.dispatchEvent(new Event("change", { bubbles: true }));
+      await flush();
+    });
+    await visit("#/builder");
+    const submit = [...host.querySelectorAll("button")].some((each) => each.textContent === "Submit live order");
+    expect(submit).toBe(positionId !== null);
   });
 });
 
@@ -1462,7 +1508,7 @@ describe("automatic refresh", () => {
     api.on<{ enabled: boolean }>("POST", routes.TOKEN_AUTO_REFRESH, ({ enabled }) => {
       return (state.token = tokenStatus({ ...refreshable, autoRefresh: enabled }));
     });
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     expect(box(host).checked).toBe(false);
     expect(row(host)).toBe("Only when a request needs it, with saved app credentials");
     const change = () =>
@@ -1488,7 +1534,7 @@ describe("automatic refresh", () => {
     desk.applyToken(
       tokenStatus({ ...refreshable, autoRefresh: true, autoRefreshSeconds: 720 }),
     );
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     expect(row(host)).toBe("Every 12 minutes, with saved app credentials");
   });
 
@@ -1498,7 +1544,7 @@ describe("automatic refresh", () => {
     api.on("POST", routes.TOKEN_AUTO_REFRESH, () => {
       throw new HostError("Host storage or processing failed", 500, "internal");
     });
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     await act(async () => {
       box(host).click();
       await flush();
@@ -1513,7 +1559,7 @@ describe("automatic refresh", () => {
     const shown = (over: Parameters<typeof tokenStatus>[0]) => {
       const { desk } = workspace();
       desk.applyToken(tokenStatus(over));
-      return render(<TokenModal desk={desk} close={() => {}} />);
+      return render(<SchwabSettings desk={desk} />);
     };
     const unkeyed = shown({ autoRefresh: true, refreshExpiresAt: null });
     expect(unkeyed.textContent).toContain("Automatic refresh needs the app key and secret");
@@ -1538,10 +1584,10 @@ describe("automatic refresh", () => {
     }
   });
 
-  it("lays the dialog out in three columns under the warnings", () => {
+  it("keeps connection information, sign-in, and token transfer on the Schwab tab", () => {
     const { desk } = workspace();
     desk.applyToken({ ...EXPIRED, signInError: "It expired." });
-    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    const host = render(<SchwabSettings desk={desk} />);
     const columns = [...host.querySelectorAll("[data-columns] > section")];
     expect(columns).toHaveLength(3);
     expect(columns[0]!.querySelector('[aria-label="Token status"]')).not.toBeNull();
@@ -1549,7 +1595,7 @@ describe("automatic refresh", () => {
     expect(columns[1]!.textContent).toContain("Refresh the access token automatically");
     expect(columns[1]!.textContent).toContain("Connect with Schwab");
     expect(columns[2]!.textContent).toContain("Import token");
-    const above = [...host.querySelectorAll("[data-callout]")];
+    const above = [...host.querySelectorAll('[aria-label="Schwab connection"] [data-callout]')];
     expect(above).toHaveLength(2);
     expect(above.every((each) => each.closest("[data-columns]") === null)).toBe(true);
   });

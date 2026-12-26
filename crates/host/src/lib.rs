@@ -1,4 +1,5 @@
 mod access;
+mod accounts;
 mod analysis;
 mod assets;
 mod capture;
@@ -211,11 +212,7 @@ impl Host {
         }
         let db = storage::Store::open(directory)?;
         orders::recover_sends(&db).map_err(|_| "Could not recover order intents")?;
-        let session = Session::new(
-            config.clone(),
-            MemoryStore::new(None, None, saved.clone()),
-            account.clone(),
-        )?;
+        let session = Session::new(config.clone(), MemoryStore::new(None, None, saved.clone()))?;
         let host = Self(Arc::new(Inner {
             db,
             account,
@@ -286,6 +283,10 @@ impl Host {
             .route(routes::TOKEN_APP, post(session::add_app))
             .route(routes::TOKEN_EXPORT, post(session::export))
             .route(routes::TOKEN_AUTO_REFRESH, post(session::set_auto_refresh))
+            .route(
+                routes::SCHWAB_ACCOUNTS,
+                get(accounts::list).post(accounts::select),
+            )
             .route(routes::JOBS, get(job_control::list))
             .route(routes::JOB_HISTORY, get(job_control::runs))
             .route(routes::JOB_SCHEDULE, post(job_control::change_schedule))

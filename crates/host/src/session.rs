@@ -9,15 +9,15 @@ use std::{
 use axum::{Json, extract::State, http::StatusCode};
 use griddle_api as api;
 use griddle_schwab::{
-    AppCredentials, AppSource, ClientConfig, DpapiStore, Error, MemoryStore, Position,
-    RefreshOutcome, SchwabClient, TokenGrant, TokenStore,
+    AccountNumber, AppCredentials, AppSource, ClientConfig, DpapiStore, Error, MemoryStore,
+    Position, RefreshOutcome, SchwabClient, TokenGrant, TokenStore,
 };
 use uuid::Uuid;
 
 use crate::{
     Body, Failure, Host, Result,
     jobs::{self, Log, Report, eastern},
-    market, sign_in, strip, valid_account,
+    market, sign_in, strip,
 };
 
 const ACCESS_WARNING_MS: i64 = 5 * 60 * 1_000;
@@ -33,27 +33,20 @@ pub(crate) struct Session {
     pub id: String,
     pub broker: SchwabClient,
     pub store: Arc<MemoryStore>,
-    /// Account hash chosen on the command line.
-    selected_account: Option<String>,
     pub market: Mutex<market::StreamCache>,
     pub rest_quotes: tokio::sync::Mutex<market::RestQuotes>,
-    account_cache: PollingCache<String>,
+    account_cache: PollingCache<Vec<AccountNumber>>,
     pub positions_cache: PollingCache<(String, Vec<Position>)>,
     pub chains: strip::Chains,
 }
 
 impl Session {
-    pub fn new(
-        config: ClientConfig,
-        store: MemoryStore,
-        selected_account: Option<String>,
-    ) -> std::result::Result<Arc<Self>, Error> {
+    pub fn new(config: ClientConfig, store: MemoryStore) -> std::result::Result<Arc<Self>, Error> {
         let store = Arc::new(store);
         Ok(Arc::new(Self {
             id: Uuid::new_v4().to_string(),
             broker: SchwabClient::with_config(store.clone(), config)?,
             store,
-            selected_account,
             market: Default::default(),
             rest_quotes: Default::default(),
             account_cache: Default::default(),
@@ -62,29 +55,18 @@ impl Session {
         }))
     }
 
-    pub async fn account(&self) -> Result<String> {
+    /// Lists the accounts authorized by this token without carrying them across sign-ins.
+    pub(crate) async fn accounts(&self, fresh: bool) -> Result<Vec<AccountNumber>> {
         let mut cache = self.account_cache.lock().await;
-        if let Some((read, account)) = &*cache
+        if !fresh
+            && let Some((read, accounts)) = &*cache
             && read.elapsed() < Duration::from_secs(60)
         {
-            return Ok(account.clone());
+            return Ok(accounts.clone());
         }
         let accounts = self.broker.account_numbers().await?;
-        let selected = match &self.selected_account {
-            Some(id) => accounts.iter().find(|account| &account.hash_value == id),
-            None if accounts.len() == 1 => accounts.first(),
-            None => None,
-        };
-        let account = selected
-            .filter(|entry| valid_account(&entry.hash_value))
-            .map(|entry| entry.hash_value.clone())
-            .ok_or(Failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                api::ErrorCode::BrokerUnavailable,
-                "Select an available Schwab account",
-            ))?;
-        *cache = Some((tokio::time::Instant::now(), account.clone()));
-        Ok(account)
+        *cache = Some((tokio::time::Instant::now(), accounts.clone()));
+        Ok(accounts)
     }
 
     /// What the access token cannot be renewed without, if anything.
@@ -206,7 +188,6 @@ impl Host {
         let next = Session::new(
             self.0.config.clone(),
             MemoryStore::new(grant, app, self.0.saved.clone()),
-            self.0.account.clone(),
         )?;
         let id = next.id.clone();
         let previous = {

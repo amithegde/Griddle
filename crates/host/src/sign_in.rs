@@ -253,7 +253,6 @@ impl Host {
         let next = Session::new(
             self.0.config.clone(),
             MemoryStore::new(Some(grant), attempt.app.clone(), self.0.saved.clone()),
-            self.0.account.clone(),
         )?;
         let id = next.id.clone();
         let previous = {

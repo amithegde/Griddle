@@ -107,6 +107,9 @@ pub struct OrderPreviewResponse {
     pub trade: TradeIntent,
     #[serde(default)]
     pub schwab_strategy_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub account_last_four: Option<String>,
     pub ticket: OrderTicket,
     /// The executable-side quote used to estimate a market order and price a Paper fill.
     #[serde(default, skip_serializing_if = "Option::is_none")]

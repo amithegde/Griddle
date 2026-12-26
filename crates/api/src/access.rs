@@ -198,3 +198,28 @@ pub enum RefreshOutcome {
     AuthorizationRequired,
     Failed,
 }
+/// A linked Schwab account. The ID is the broker's routing hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SchwabAccount {
+    pub id: String,
+    pub last_four: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SchwabAccounts {
+    pub accounts: Vec<SchwabAccount>,
+    /// Effective account, including automatic selection for a sole account.
+    pub default_id: Option<String>,
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SelectSchwabAccount {
+    pub account_id: String,
+}

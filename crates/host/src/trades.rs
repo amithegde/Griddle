@@ -142,7 +142,7 @@ pub(crate) async fn create_position(
 ) -> Result<Json<api::TrackedPosition>> {
     input.symbol = market::underlying(&input.symbol)?;
     let account = if input.mode == api::TradeMode::Live {
-        Some(host.session().account().await?)
+        Some(host.default_account(&host.session()).await?)
     } else {
         None
     };
@@ -361,6 +361,22 @@ pub(crate) fn validate_in_store(
     account: Option<&str>,
 ) -> Result<Option<String>> {
     host.0.db.read(|db| validate(db, intent, ticket, account))
+}
+
+/// Returns the broker account recorded at position creation.
+pub(crate) fn live_position_account(host: &Host, id: &str) -> Result<String> {
+    host.0.db.read(|db| {
+        let account: Option<Option<String>> = db
+            .query_row(
+                "SELECT account FROM tracked_positions WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        account
+            .ok_or_else(|| Failure::missing("Position not found"))?
+            .ok_or_else(|| Failure::conflict("The position uses a different trade mode"))
+    })
 }
 
 fn assign(

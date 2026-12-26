@@ -71,6 +71,8 @@ struct Preview {
     #[serde(default)]
     session: String,
     account: Option<String>,
+    #[serde(default)]
+    default_revision: Option<i64>,
     order_type: OrderType,
 }
 
@@ -232,11 +234,25 @@ pub(crate) async fn preview(
     let ticket = analysis::normalize(request.ticket)?;
     let mut trade = request.trade;
     let session = host.session();
-    let account = if trade.mode == api::TradeMode::Live {
-        Some(session.account().await?)
+    let (linked, default_revision) = if trade.mode == api::TradeMode::Live {
+        if let Some(id) = &trade.position_id {
+            let account = crate::trades::live_position_account(&host, id)?;
+            (
+                Some(crate::accounts::linked(&session, &account).await?),
+                None,
+            )
+        } else {
+            let (account, revision) = host.resolve_default(&session).await?;
+            (Some(account), Some(revision))
+        }
     } else {
-        None
+        (None, None)
     };
+    let account_last_four = linked
+        .as_ref()
+        .map(crate::accounts::last_four)
+        .filter(|tail| !tail.is_empty());
+    let account = linked.map(|account| account.hash_value);
     if (trade.position_id.is_some() || trade.mode == api::TradeMode::Paper) && trade.role.is_none()
     {
         trade.role = Some(crate::trades::infer_role(&ticket.api));
@@ -296,6 +312,7 @@ pub(crate) async fn preview(
             expires_at: (created_at + PREVIEW_MS).min(front),
             review_expires_at: (created_at + REVIEW_MS).min(front),
             trade,
+            account_last_four,
             schwab_strategy_type: Some(word(wire.complex_order_strategy_type)),
             ticket: ticket.api,
             market_estimate,
@@ -310,6 +327,7 @@ pub(crate) async fn preview(
         },
         session: session.id.clone(),
         account,
+        default_revision,
     };
     host.0.db.write(|tx| {
         tx.execute(
@@ -587,6 +605,11 @@ pub(crate) async fn submit(
         let preview: Preview = decode(&body)?;
         if preview.session != session.id {
             return Err(Failure::stale("The Schwab token changed. Create a new preview."));
+        }
+        if let Some(revision) = preview.default_revision
+            && crate::accounts::saved(tx)?.1 != revision
+        {
+            return Err(Failure::stale("The default Schwab account changed. Create a new preview."));
         }
         let already_claimed: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM order_intents WHERE preview_id = ?1)", [&input.preview_id], |row| row.get(0),
@@ -1687,7 +1710,7 @@ pub(crate) async fn import(
         midnight(to.succ_opt().ok_or_else(Failure::internal)?)? - chrono::Duration::milliseconds(1)
     };
     let session = host.session();
-    let account = session.account().await?;
+    let account = host.default_account(&session).await?;
     let orders = session
         .broker
         .list_orders(

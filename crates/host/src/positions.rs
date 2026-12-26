@@ -10,7 +10,7 @@ use crate::{Body, Failure, Host, Result, analysis, market, session::Session};
 
 pub(crate) async fn positions(State(host): State<Host>) -> Result<Json<api::PositionsResponse>> {
     let session = host.session();
-    let account = session.account().await?;
+    let account = host.default_account(&session).await?;
     Ok(Json(api::PositionsResponse {
         positions: fetch_positions(&host, &session, &account).await?,
     }))
@@ -267,21 +267,24 @@ pub(crate) async fn groups(State(host): State<Host>) -> Result<Json<api::Strateg
         return Ok(Json(api::StrategyGroupsResponse { groups: Vec::new() }));
     }
     let session = host.session();
-    let account = session.account().await.ok();
-    let live = match account.as_deref() {
-        Some(account) => fetch_positions(&host, &session, account)
-            .await
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
+    let linked = session.accounts(false).await.unwrap_or_default();
+    let mut live = BTreeMap::new();
+    for group in &saved {
+        if !live.contains_key(&group.account)
+            && linked
+                .iter()
+                .any(|account| account.hash_value == group.account)
+        {
+            let positions = fetch_positions(&host, &session, &group.account)
+                .await
+                .unwrap_or_default();
+            live.insert(group.account.clone(), positions);
+        }
+    }
     let groups = saved
         .into_iter()
         .map(|group| {
-            let positions = if account.as_deref() == Some(&group.account) {
-                live.as_slice()
-            } else {
-                &[]
-            };
+            let positions = live.get(&group.account).map_or(&[][..], Vec::as_slice);
             materialize(group, positions)
         })
         .collect();
@@ -299,7 +302,7 @@ pub(crate) async fn create(
         return Err(Failure::invalid("Select one to four distinct positions"));
     }
     let session = host.session();
-    let account = session.account().await?;
+    let account = host.default_account(&session).await?;
     let positions = fetch_positions(&host, &session, &account).await?;
     let chosen: Vec<_> = members
         .iter()

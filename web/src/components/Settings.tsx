@@ -1,11 +1,25 @@
 import type { ReactNode } from "react";
 
-import { HOME_PAGES, PAGES, setHome, useHome } from "../pages";
+import type { Desk } from "../desk";
+import { HOME_PAGES, openSettings, PAGES, setHome, useHome, useSettingsTab } from "../pages";
 import { Card, CardHeader } from "../ui/Card";
 import { Segmented } from "../ui/Segmented";
+import { SchwabSettings } from "./SchwabSettings";
 
-/** The user's choices for this browser. Each applies on the click. */
-export function Settings() {
+export function Settings({ desk }: { desk: Desk }) {
+  const tab = useSettingsTab();
+  return <>
+    <div className="self-start px-2 py-1">
+      <Segmented label="Settings tabs" value={tab} onChange={openSettings} options={[
+        { value: "general", name: "General" },
+        { value: "schwab", name: "Schwab" },
+      ]} />
+    </div>
+    {tab === "schwab" ? <SchwabSettings desk={desk} /> : <General />}
+  </>;
+}
+
+function General() {
   const home = useHome();
   return (
     <Card label="General" className="max-w-[880px]">

@@ -357,7 +357,9 @@ function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewResponse }
     <div className={BODY}>
       <Callout tone={preview.trade.mode === "live" ? "warn" : "info"}>
         {preview.trade.mode === "live"
-          ? "Submitting this order sends it to Schwab."
+          ? preview.accountLastFour
+            ? `Submitting this order sends it to the Schwab account ending in ${preview.accountLastFour}.`
+            : "Submitting this order sends it to Schwab."
           : atMarket
             ? "Submitting books a simulated fill at the reviewed market estimate."
             : "Submitting books a simulated fill at the reviewed limit."}

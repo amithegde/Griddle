@@ -186,7 +186,6 @@ function Connection({ desk, wide, open }: { desk: Desk; wide: boolean; open: () 
   return (
     <button
       aria-label={`Schwab connection: ${summary}`}
-      aria-haspopup="dialog"
       title={wide ? undefined : `Schwab: ${summary}`}
       onClick={open}
       className={cx(

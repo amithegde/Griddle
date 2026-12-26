@@ -15,6 +15,7 @@ export const PAGES = {
 export type Page = keyof typeof PAGES;
 
 export const pageHref = (page: Page): string => `#/${page}`;
+export const SCHWAB_SETTINGS = "#/settings/schwab";
 
 /** The pages that can be the default one. */
 export const HOME_PAGES = ["positions", "orders", "builder", "strategies", "analytics", "jobs"] as const;
@@ -32,7 +33,16 @@ export function setHome(page: HomePage): void {
 }
 
 const named = (): Page | undefined =>
-  (Object.keys(PAGES) as Page[]).find((page) => pageHref(page) === window.location.hash);
+  window.location.hash === SCHWAB_SETTINGS ? "settings" :
+    (Object.keys(PAGES) as Page[]).find((page) => pageHref(page) === window.location.hash);
+
+export function openSettings(tab: "general" | "schwab"): void {
+  window.location.hash = tab === "schwab" ? SCHWAB_SETTINGS : pageHref("settings");
+  for (const listener of listeners) listener();
+}
+
+export const useSettingsTab = () =>
+  useSyncExternalStore(subscribe, () => window.location.hash === SCHWAB_SETTINGS ? "schwab" : "general");
 
 /**
  * Names the default page in an address that names none, so that a later change

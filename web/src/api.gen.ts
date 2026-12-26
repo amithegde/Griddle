@@ -33,6 +33,7 @@ export const routes = {
   SIGN_IN: "/v1/schwab/sign-in",
   SIGN_IN_REDIRECT: "/v1/schwab/sign-in/redirect",
   SCHWAB_CREDENTIALS: "/v1/schwab/credentials",
+  SCHWAB_ACCOUNTS: "/v1/schwab/accounts",
   JOBS: "/v1/jobs",
   JOB_HISTORY: "/v1/jobs/history",
   JOB_SCHEDULE: "/v1/jobs/schedule",
@@ -288,7 +289,7 @@ export type OrderPreviewResponse = { previewId: string, createdAt: number, expir
  * When a review of this preview must be abandoned; at most `expires_at`.
  * Previews saved before this field read as already expired.
  */
-reviewExpiresAt: number, trade: TradeIntent, schwabStrategyType: string | null, ticket: OrderTicket,
+reviewExpiresAt: number, trade: TradeIntent, schwabStrategyType: string | null, accountLastFour?: string | null, ticket: OrderTicket,
 /**
  * The executable-side quote used to estimate a market order and price a Paper fill.
  */
@@ -477,6 +478,16 @@ export type RenameStrategyGroupRequest = { groupId: string, name: string, };
 export type RenameJobRequest = { job: JobKey, name: string, };
 
 export type RunJobRequest = { job: JobKey, };
+
+export type SchwabAccount = { id: string, lastFour: string, };
+
+export type SchwabAccounts = { accounts: Array<SchwabAccount>,
+/**
+ * Effective account, including automatic selection for a sole account.
+ */
+defaultId: string | null, locked: boolean, };
+
+export type SelectSchwabAccount = { accountId: string, };
 
 export type SecretText = string;
 

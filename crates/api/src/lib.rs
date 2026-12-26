@@ -59,6 +59,7 @@ pub mod routes {
     pub const SIGN_IN: &str = "/v1/schwab/sign-in"; // POST
     pub const SIGN_IN_REDIRECT: &str = "/v1/schwab/sign-in/redirect"; // POST
     pub const SCHWAB_CREDENTIALS: &str = "/v1/schwab/credentials"; // DELETE
+    pub const SCHWAB_ACCOUNTS: &str = "/v1/schwab/accounts"; // GET, POST
     pub const JOBS: &str = "/v1/jobs"; // GET
     pub const JOB_HISTORY: &str = "/v1/jobs/history"; // GET
     pub const JOB_SCHEDULE: &str = "/v1/jobs/schedule"; // POST
