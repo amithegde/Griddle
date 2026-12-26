@@ -92,6 +92,10 @@ struct Mock {
     order_read_held: tokio::sync::Notify,
     release_order_read: tokio::sync::Notify,
     quote_mode: Mutex<QuoteMode>,
+    hold_next_quote: AtomicBool,
+    quote_held: tokio::sync::Notify,
+    release_quote: tokio::sync::Notify,
+    capture_hours: Mutex<Option<bool>>,
     submitted: Mutex<Option<Value>>,
     extra_history_order: Mutex<Option<Value>>,
     captured_send: Mutex<Option<(String, String)>>,
@@ -359,6 +363,10 @@ async fn cancel(State(mock): State<Arc<Mock>>) -> StatusCode {
 
 async fn quotes(State(mock): State<Arc<Mock>>) -> Response {
     mock.quote_reads.fetch_add(1, Ordering::SeqCst);
+    if mock.hold_next_quote.swap(false, Ordering::SeqCst) {
+        mock.quote_held.notify_one();
+        mock.release_quote.notified().await;
+    }
     let mut data = json!({
         "$SPX":{"symbol":"$SPX","realtime":true,"quote":{"lastPrice":5000.0,"quoteTime":1}},
         SYMBOL:{"symbol":SYMBOL,"realtime":false,"quote":{"bidPrice":9.0,"askPrice":11.0,"volatility":20.0,"delta":-999.0,"gamma":-999.0,"vega":1.5,"totalVolume":12,"openInterest":-1}},
@@ -492,6 +500,33 @@ async fn hours(
         return StatusCode::NOT_FOUND.into_response();
     }
     let date = &query["date"];
+    if let Some(open) = *mock.capture_hours.lock().unwrap()
+        && *date
+            == Utc::now()
+                .with_timezone(&chrono_tz::America::New_York)
+                .date_naive()
+                .to_string()
+    {
+        let day = date.parse::<chrono::NaiveDate>().unwrap();
+        let eastern = chrono_tz::America::New_York;
+        let time = |h, m, s, ms| {
+            use chrono::TimeZone;
+            eastern
+                .from_local_datetime(&day.and_hms_milli_opt(h, m, s, ms).unwrap())
+                .single()
+                .unwrap()
+                .to_rfc3339()
+        };
+        let book = if open {
+            json!({"isOpen":true,"sessionHours":{"regularMarket":[{
+                "start":time(0,0,0,0),"end":time(23,59,59,999)
+            }]}})
+        } else {
+            json!({"isOpen":false})
+        };
+        return Json(json!({"option":{"IND":book,"EQO":book},"equity":{"EQ":book}}))
+            .into_response();
+    }
     if date == "2030-01-21" {
         return Json(json!({"option":{"IND":{"isOpen":false}},"equity":{"EQ":{"isOpen":false}}}))
             .into_response();

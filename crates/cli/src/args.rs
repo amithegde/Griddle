@@ -365,6 +365,16 @@ pub enum JobCommand {
 #[derive(Subcommand)]
 pub enum TrackedPositionCommand {
     List,
+    /// Read recorded option leg prices, newest first.
+    Prices {
+        #[arg(long)]
+        position_id: String,
+        /// The nextBefore UTC millisecond value from an earlier page.
+        #[arg(long, allow_hyphen_values = true)]
+        before: Option<i64>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
     Create {
         #[arg(long)]
         name: String,

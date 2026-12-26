@@ -138,6 +138,7 @@ end the schedule, and jobs stop when the host does.
 | Order tracking | 15 s (15 to 900) | Reconcile unknown sends and read open orders. |
 | Token refresh | 25 min (5 to 25, whole) | [Refresh ahead](#schwab-token), unless the token outlasts the next run by a minute. |
 | Telemetry cleanup | 6 h (1 to 24, whole) | Delete [telemetry](telemetry.md#retention) older than it is kept. |
+| Position price capture | 3 min | Record [option leg prices](position-price-history.md) for confirmed holdings during their regular sessions. |
 
 - `/v1/jobs` lists the jobs, reads a job's history, changes its schedule and
   runs it now. Changes apply at once and are stored.

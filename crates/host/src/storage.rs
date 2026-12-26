@@ -76,7 +76,7 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(2))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))?;
-        if !(0..=6).contains(&version) {
+        if !(0..=7).contains(&version) {
             return Err("Unsupported Griddle database version".into());
         }
         if version == 0 {
@@ -116,6 +116,34 @@ impl Store {
             tx.execute_batch(
                 "ALTER TABLE order_history ADD COLUMN retry_fills_until INTEGER;
                  PRAGMA user_version = 6;",
+            )?;
+        }
+        if version < 7 {
+            tx.execute_batch(
+                "CREATE TABLE position_capture_queue (
+                     id INTEGER PRIMARY KEY CHECK(id = 1),
+                     scheduled_at INTEGER,
+                     run_id TEXT,
+                     started_at INTEGER,
+                     trigger TEXT
+                 );
+                 INSERT INTO position_capture_queue(id) VALUES(1);
+                 CREATE TABLE position_price_samples (
+                     position_id TEXT NOT NULL REFERENCES tracked_positions(id),
+                     captured_at INTEGER NOT NULL,
+                     run_id TEXT NOT NULL,
+                     legs TEXT NOT NULL,
+                     PRIMARY KEY(position_id, captured_at)
+                 ) WITHOUT ROWID;
+                 PRAGMA user_version = 7;",
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO job_identities(kind,id,name) VALUES(?1,?2,?3)",
+                params![
+                    crate::capture::KIND,
+                    crate::trades::id("job"),
+                    crate::capture::NAME
+                ],
             )?;
         }
         tx.commit()?;

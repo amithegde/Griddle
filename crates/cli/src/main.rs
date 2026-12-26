@@ -375,6 +375,21 @@ async fn execute(
         Command::TrackedPositions { command } => {
             let value = match command.unwrap_or(TrackedPositionCommand::List) {
                 TrackedPositionCommand::List => host.get(TRACKED_POSITIONS, &EMPTY).await?,
+                TrackedPositionCommand::Prices {
+                    position_id,
+                    before,
+                    limit,
+                } => {
+                    host.get(
+                        POSITION_PRICE_HISTORY,
+                        &PositionPriceHistoryRequest {
+                            position_id,
+                            before,
+                            limit,
+                        },
+                    )
+                    .await?
+                }
                 TrackedPositionCommand::Create {
                     name,
                     symbol,

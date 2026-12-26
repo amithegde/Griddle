@@ -12,7 +12,7 @@ use griddle_schwab as broker;
 
 use crate::{Failure, Host, Params, Result, now, session::Session, strip};
 
-const FRESH_MS: i64 = 30_000;
+pub(crate) const FRESH_MS: i64 = 30_000;
 const REST_QUOTE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -150,6 +150,51 @@ impl StreamCache {
 }
 
 impl Session {
+    /// Reads existing option subscriptions without adding or extending them.
+    pub(crate) fn streaming_prices(&self, symbols: &[String]) -> BTreeMap<String, api::Quote> {
+        let Ok(cache) = self.market.lock() else {
+            return BTreeMap::new();
+        };
+        let Some(handle) = &cache.handle else {
+            return BTreeMap::new();
+        };
+        symbols
+            .iter()
+            .filter_map(|key| {
+                let quote = handle.quote(broker::StreamService::Options, key)?;
+                let mut quote = stream_quote(quote, api::FeedStatus::Live);
+                quote.symbol.clone_from(key);
+                Some((key.clone(), quote))
+            })
+            .collect()
+    }
+
+    /// Reads broker quotes keyed by Griddle's canonical symbols.
+    pub(crate) async fn rest_prices(
+        &self,
+        symbols: &[&str],
+    ) -> std::result::Result<BTreeMap<String, api::Quote>, broker::Error> {
+        let quotes = self
+            .broker
+            .quotes(broker::QuoteQuery {
+                symbols,
+                ..Default::default()
+            })
+            .await?;
+        let captured = now();
+        Ok(quotes
+            .into_iter()
+            .filter_map(|(key, quote)| {
+                let key = quote_symbol(&key).ok()?;
+                if !symbols.contains(&key.as_str()) {
+                    return None;
+                }
+                let price = rest_quote(&key, &quote, captured)?;
+                Some((key, price))
+            })
+            .collect())
+    }
+
     pub(crate) fn stream_status(&self) -> api::StreamStatus {
         let mut cache = self
             .market
@@ -233,29 +278,16 @@ impl Session {
             .filter(|key| !found.contains_key(*key) && !rest.entries.contains_key(*key))
             .collect();
         if !missing.is_empty() && rest.failure.is_none() {
-            let result = self
-                .broker
-                .quotes(broker::QuoteQuery {
-                    symbols: &missing,
-                    ..Default::default()
-                })
-                .await;
+            let result = self.rest_prices(&missing).await;
             match result {
-                Ok(quotes) => {
-                    let captured = now();
+                Ok(mut quotes) => {
                     let at = Instant::now();
-                    let indexed: BTreeMap<_, _> = quotes
-                        .into_iter()
-                        .filter_map(|(key, quote)| Some((quote_symbol(&key).ok()?, quote)))
-                        .collect();
                     for key in missing {
                         if rest.entries.len() >= 2_000 {
                             rest.entries.pop_first();
                         }
-                        let quote = indexed
-                            .get(key)
-                            .and_then(|quote| rest_quote(key, quote, captured));
-                        rest.entries.insert(key.to_owned(), (at, quote));
+                        rest.entries
+                            .insert(key.to_owned(), (at, quotes.remove(key)));
                     }
                 }
                 Err(error) => rest.failure = Some((Instant::now(), error)),
@@ -822,7 +854,7 @@ pub(crate) fn eastern_date(time: i64) -> Option<NaiveDate> {
 const MARKET_CHECK: Duration = Duration::from_secs(30);
 
 /// Every hours request names the same markets, so that all share one cache entry.
-const MARKETS: [&str; 2] = ["equity", "option"];
+pub(crate) const MARKETS: [&str; 2] = ["equity", "option"];
 
 /// While a market is open the streamer treats a feed without quotes as stale.
 async fn follow_market_hours(broker: broker::SchwabClient, stream: broker::StreamHandle) {
@@ -870,49 +902,73 @@ fn days_until(date: NaiveDate, now: i64) -> Option<u32> {
 
 impl Session {
     pub(crate) async fn option_session(&self, date: NaiveDate, root: &str) -> OptionSession {
-        use OptionSession::*;
-        use chrono::Timelike;
         if matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
-            return Closed;
+            return OptionSession::Closed;
         }
-        let info = root_info(root);
-        let index = info.is_some_and(|info| info.cash_settled);
-        let class = if index { "IND" } else { "EQO" };
         let Ok(markets) = self.broker.market_hours(&MARKETS, date).await else {
-            return Unavailable;
+            return OptionSession::Unavailable;
         };
-        let Some(hours) = markets
-            .get("option")
-            .and_then(|products| products.get(class))
-        else {
-            return Unavailable;
-        };
-        let sessions = hours
-            .session_hours
-            .as_ref()
-            .and_then(|hours| hours.regular_market.as_deref())
-            .unwrap_or_default();
-        if sessions.is_empty() {
-            return if hours.is_open { Unavailable } else { Closed };
+        option_session_from_hours(&markets, date, root)
+    }
+}
+
+/// The reported regular windows. Empty means Schwab reported a closed product.
+/// A missing or incomplete product gives no permission to collect its quotes.
+pub(crate) fn option_windows<'a>(
+    markets: &'a broker::Markets,
+    root: &str,
+) -> Option<&'a [broker::MarketSession]> {
+    let class = if root_info(root)?.cash_settled {
+        "IND"
+    } else {
+        "EQO"
+    };
+    option_product_windows(markets, class)
+}
+
+pub(crate) fn option_product_windows<'a>(
+    markets: &'a broker::Markets,
+    class: &str,
+) -> Option<&'a [broker::MarketSession]> {
+    let hours = markets.get("option")?.get(class)?;
+    let windows = hours
+        .session_hours
+        .as_ref()
+        .and_then(|hours| hours.regular_market.as_deref())
+        .unwrap_or_default();
+    (!windows.is_empty() || !hours.is_open).then_some(windows)
+}
+
+pub(crate) fn option_session_from_hours(
+    markets: &broker::Markets,
+    date: NaiveDate,
+    root: &str,
+) -> OptionSession {
+    use OptionSession::*;
+    use chrono::Timelike;
+    let Some(sessions) = option_windows(markets, root) else {
+        return Unavailable;
+    };
+    if sessions.is_empty() {
+        return Closed;
+    }
+    let close = sessions
+        .iter()
+        .filter_map(|session| {
+            let start = session.start.with_timezone(&chrono_tz::America::New_York);
+            let end = session.end.with_timezone(&chrono_tz::America::New_York);
+            (start.date_naive() == date && end.date_naive() == date && end > start)
+                .then_some((end.hour() * 60 + end.minute()) as u16)
+        })
+        .max();
+    match close {
+        Some(close) if close >= 16 * 60 => Open(None),
+        Some(close) if (570..16 * 60).contains(&close) => {
+            let pm_index = root_info(root)
+                .is_some_and(|info| info.cash_settled && info.settlement == core::Settlement::Pm);
+            Open(Some(if pm_index { close.min(13 * 60) } else { close }))
         }
-        let close = sessions
-            .iter()
-            .filter_map(|session| {
-                let start = session.start.with_timezone(&chrono_tz::America::New_York);
-                let end = session.end.with_timezone(&chrono_tz::America::New_York);
-                (start.date_naive() == date && end.date_naive() == date && end > start)
-                    .then_some((end.hour() * 60 + end.minute()) as u16)
-            })
-            .max();
-        match close {
-            Some(close) if close >= 16 * 60 => Open(None),
-            Some(close) if (570..16 * 60).contains(&close) => {
-                let pm_index =
-                    index && info.is_some_and(|info| info.settlement == core::Settlement::Pm);
-                Open(Some(if pm_index { close.min(13 * 60) } else { close }))
-            }
-            _ => Unavailable,
-        }
+        _ => Unavailable,
     }
 }
 

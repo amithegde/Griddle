@@ -538,21 +538,61 @@ fn position(db: &Connection, id: &str) -> Result<api::TrackedPosition> {
         )
         .optional()?
         .ok_or_else(|| Failure::missing("Position not found"))?;
+    result.orders = position_orders(db, id)?;
+    (result.state, result.contracts) = inventory(&result.orders, Utc::now());
+    Ok(result)
+}
+
+fn position_orders(db: &Connection, id: &str) -> Result<Vec<api::PositionOrder>> {
     let mut query = db.prepare(
         "SELECT p.order_id,p.role FROM position_orders p JOIN order_history h ON h.id=p.order_id
          WHERE p.position_id=?1 ORDER BY h.entered_at,h.id",
     )?;
-    for row in query.query_map([id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })? {
-        let (order_id, role) = row?;
-        result.orders.push(api::PositionOrder {
-            role: read_role(&role)?,
-            order: orders::read_summary(db, &order_id)?,
-        });
+    query
+        .query_map([id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .map(|row| {
+            let (order_id, role) = row?;
+            Ok(api::PositionOrder {
+                role: read_role(&role)?,
+                order: orders::read_summary(db, &order_id)?,
+            })
+        })
+        .collect()
+}
+
+/// Confirmed non-flat holdings and the count of positions with unknown inventory.
+pub(crate) fn capture_inventory(
+    db: &Connection,
+    at: DateTime<Utc>,
+) -> Result<(BTreeMap<String, Vec<api::PositionContract>>, usize)> {
+    let mut statement = db.prepare("SELECT DISTINCT position_id FROM position_orders")?;
+    let mut positions = BTreeMap::new();
+    let mut unknown = 0;
+    for id in statement.query_map([], |row| row.get::<_, String>(0))? {
+        let id = id?;
+        match held_contracts(db, &id, at)? {
+            Some(legs) if !legs.is_empty() => {
+                positions.insert(id, legs);
+            }
+            Some(_) => {}
+            None => unknown += 1,
+        }
     }
-    (result.state, result.contracts) = inventory(&result.orders, Utc::now());
-    Ok(result)
+    Ok((positions, unknown))
+}
+
+/// Open, parseable option contracts in the position's confirmed local fills.
+pub(crate) fn held_contracts(
+    db: &Connection,
+    id: &str,
+    at: DateTime<Utc>,
+) -> Result<Option<Vec<api::PositionContract>>> {
+    Ok(inventory(&position_orders(db, id)?, at).1.map(|mut legs| {
+        legs.retain(|leg| !leg.expired && leg.contract.is_some());
+        legs
+    }))
 }
 
 /// Builds inventory from whole-package fills. When the broker supplies

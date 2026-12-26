@@ -12,6 +12,7 @@ pub enum JobId {
     TokenRefresh,
     /// Deletes telemetry older than it is kept.
     TelemetryCleanup,
+    PositionPriceCapture,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +96,10 @@ pub enum JobNeed {
     AppCredentials,
     /// The token cannot be renewed, or its sign-in has ended.
     SignIn,
+    /// The regular option sessions for these holdings are closed.
+    MarketClosed,
+    /// Schwab has not supplied usable session hours.
+    MarketHours,
 }
 
 /// A number the user may change, within the host's bounds.

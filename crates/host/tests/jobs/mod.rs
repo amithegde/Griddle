@@ -7,6 +7,7 @@ use super::{security::*, *};
 const TRACKING: &str = "orderTracking";
 const TOKEN: &str = "tokenRefresh";
 const CLEANUP: &str = "telemetryCleanup";
+const CAPTURE: &str = "positionPriceCapture";
 
 fn job<'a>(jobs: &'a Value, id: &str) -> &'a Value {
     jobs["jobs"]
@@ -157,6 +158,11 @@ async fn schedules_start_at_their_defaults_and_stay_within_bounds() {
         json!({"value": 21600, "min": 3600, "max": 86400})
     );
     assert_eq!(cleanup["waitingFor"], Value::Null);
+    assert_eq!(
+        job(&listed, CAPTURE)["intervalSeconds"],
+        json!({"value":180,"min":180,"max":180})
+    );
+    assert_eq!(job(&listed, CAPTURE)["waitingFor"], "connection");
 
     for (refused, message) in [
         (
@@ -294,7 +300,7 @@ async fn databases_from_versions_1_and_2_gain_the_history() {
 
         let app = fixture.router(&fixture.open(fixture.config.clone()));
         let now = db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
-        assert_eq!(now.unwrap(), 6);
+        assert_eq!(now.unwrap(), 7);
         let listed = jobs_of(&app, &fixture).await;
         assert_eq!(job(&listed, TOKEN)["enabled"], version == 2);
         // Earlier timings meant something else and do not become this one.
@@ -316,6 +322,280 @@ async fn databases_from_versions_1_and_2_gain_the_history() {
         let app = fixture.router(&fixture.open(fixture.config.clone()));
         assert_eq!(history(&app, &fixture, TRACKING).await, [entry]);
     }
+}
+
+async fn paper_position(app: &Router, fixture: &Fixture, key: &str) -> String {
+    let preview = preview_mode(app, fixture, "paper").await;
+    ok(app, submit(fixture, &preview, key)).await["positionId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn prices(app: &Router, fixture: &Fixture, id: &str, page: &str) -> Value {
+    ok(
+        app,
+        fixture.request(
+            &format!(
+                "{}?positionId={id}{page}",
+                api::routes::POSITION_PRICE_HISTORY
+            ),
+            None,
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn capture_batches_shared_legs_and_pages_whole_observations_with_quote_quality() {
+    let fixture = Fixture::new().await;
+    *fixture.mock.capture_hours.lock().unwrap() = Some(true);
+    let app = fixture.router(&fixture.host().await);
+    let first = paper_position(&app, &fixture, "opening-one").await;
+    let second = paper_position(&app, &fixture, "opening-two").await;
+    assert_eq!(
+        prices(&app, &fixture, &first, "").await["samples"],
+        json!([])
+    );
+    let reads = fixture.mock.quote_reads.load(Ordering::SeqCst);
+
+    *fixture.mock.quote_mode.lock().unwrap() = QuoteMode::Stale;
+    let stale = run(&app, &fixture, CAPTURE).await;
+    assert_eq!(stale["outcome"], "succeeded", "{stale}");
+    assert!(stale["steps"].as_array().unwrap().len() >= 3);
+    assert_eq!(stale["steps"][1]["message"], "Read 1 of 1 option quotes");
+    assert_eq!(fixture.mock.quote_reads.load(Ordering::SeqCst), reads + 1);
+    let other = prices(&app, &fixture, &second, "").await;
+    assert_eq!(other["samples"][0]["runId"], stale["runId"]);
+
+    *fixture.mock.quote_mode.lock().unwrap() = QuoteMode::Missing;
+    let missing = run(&app, &fixture, CAPTURE).await;
+    let page = prices(&app, &fixture, &first, "&limit=1").await;
+    let legs = &page["samples"][0]["legs"];
+    assert_eq!(page["samples"][0]["runId"], missing["runId"]);
+    assert_eq!(legs[0]["feed"], "unknown");
+    assert_eq!(legs[0]["bid"], Value::Null);
+    let earlier = prices(
+        &app,
+        &fixture,
+        &first,
+        &format!("&before={}", page["nextBefore"]),
+    )
+    .await;
+    assert_eq!(earlier["nextBefore"], Value::Null);
+    assert_eq!(earlier["samples"][0]["runId"], stale["runId"]);
+    assert_eq!(
+        earlier["samples"][0]["legs"],
+        json!([{
+            "symbol":SYMBOL,"quantity":3,"bid":190_000,"ask":210_000,
+            "last":null,"mark":200_000,"quoteAt":1,"feed":"stale"
+        }])
+    );
+    let path = format!("{}?positionId={first}", api::routes::POSITION_PRICE_HISTORY);
+    assert_eq!(
+        request(&app, make_request(&path, Some(HOST), None, None))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn capture_requests_no_quotes_for_empty_positions_or_a_closed_market() {
+    let fixture = Fixture::new().await;
+    *fixture.mock.capture_hours.lock().unwrap() = Some(false);
+    let app = fixture.router(&fixture.host().await);
+    let empty = run(&app, &fixture, CAPTURE).await;
+    assert_eq!(empty["summary"], "No confirmed option holdings to capture");
+    assert_eq!(fixture.mock.hours_reads.load(Ordering::SeqCst), 0);
+    let position = paper_position(&app, &fixture, "opening-for-closed-market").await;
+    let reads = fixture.mock.quote_reads.load(Ordering::SeqCst);
+    let closed = run(&app, &fixture, CAPTURE).await;
+    assert_eq!(closed["summary"], "Regular option sessions are closed");
+    assert_eq!(
+        job(&jobs_of(&app, &fixture).await, CAPTURE)["waitingFor"],
+        "marketClosed"
+    );
+    assert_eq!(fixture.mock.quote_reads.load(Ordering::SeqCst), reads);
+    assert_eq!(
+        prices(&app, &fixture, &position, "").await["samples"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn capture_discards_quotes_after_reconnect_and_refuses_an_overlapping_run() {
+    let fixture = Fixture::new().await;
+    *fixture.mock.capture_hours.lock().unwrap() = Some(true);
+    let host = fixture.host().await;
+    let app = fixture.router(&host);
+    let position = paper_position(&app, &fixture, "opening-for-reconnect").await;
+    fixture.mock.hold_next_quote.store(true, Ordering::SeqCst);
+    ok(&app, run_now(&fixture, CAPTURE)).await;
+    timeout(Duration::from_secs(5), fixture.mock.quote_held.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        request(&app, run_now(&fixture, CAPTURE)).await.0,
+        StatusCode::CONFLICT
+    );
+    host.connect(grant(Utc::now()), None).await.unwrap();
+    fixture.mock.release_quote.notify_one();
+    idle(&app, &fixture, CAPTURE).await;
+    assert_eq!(
+        history(&app, &fixture, CAPTURE).await[0]["outcome"],
+        "skipped"
+    );
+    assert_eq!(
+        prices(&app, &fixture, &position, "").await["samples"],
+        json!([])
+    );
+    assert_eq!(run(&app, &fixture, CAPTURE).await["outcome"], "succeeded");
+}
+
+#[tokio::test]
+async fn capture_rechecks_leg_quantities_after_a_partial_close_during_the_quote_read() {
+    let fixture = Fixture::new().await;
+    *fixture.mock.capture_hours.lock().unwrap() = Some(true);
+    let app = fixture.router(&fixture.host().await);
+    let position = paper_position(&app, &fixture, "opening-before-partial-close").await;
+    let mut closing = ticket();
+    closing["legs"][0]["instruction"] = json!("sellToClose");
+    closing["limit"]["effect"] = json!("credit");
+    closing["quantity"] = json!(1);
+    let preview = ok(
+        &app,
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({
+                "ticket":closing,"trade":{"mode":"paper","role":"closing","positionId":position}
+            })),
+        ),
+    )
+    .await;
+
+    fixture.mock.hold_next_quote.store(true, Ordering::SeqCst);
+    ok(&app, run_now(&fixture, CAPTURE)).await;
+    timeout(Duration::from_secs(5), fixture.mock.quote_held.notified())
+        .await
+        .unwrap();
+    ok(
+        &app,
+        submit(
+            &fixture,
+            preview["previewId"].as_str().unwrap(),
+            "partial-close",
+        ),
+    )
+    .await;
+    fixture.mock.release_quote.notify_one();
+    idle(&app, &fixture, CAPTURE).await;
+    assert_eq!(
+        prices(&app, &fixture, &position, "").await["samples"],
+        json!([])
+    );
+    assert_eq!(run(&app, &fixture, CAPTURE).await["outcome"], "succeeded");
+    assert_eq!(
+        prices(&app, &fixture, &position, "").await["samples"][0]["legs"][0]["quantity"],
+        2
+    );
+}
+
+#[tokio::test]
+async fn capture_restores_scheduled_cadence_and_manual_runs_leave_it_in_place() {
+    let fixture = Fixture::new().await;
+    *fixture.mock.capture_hours.lock().unwrap() = Some(true);
+    let app = fixture.router(&fixture.host().await);
+    paper_position(&app, &fixture, "opening-for-restored-cadence").await;
+    drop(app);
+    let db = database(fixture.directory.path());
+    let at = Utc::now().timestamp_millis() - 30_000;
+    db.execute("UPDATE position_capture_queue SET scheduled_at=?1", [at])
+        .unwrap();
+    let app = fixture.router(&fixture.host().await);
+    let listed = jobs_of(&app, &fixture).await;
+    let next = job(&listed, CAPTURE)["nextRunAt"].as_i64().unwrap();
+    assert!((at + 179_000..=at + 181_000).contains(&next), "{next}");
+    assert_eq!(run(&app, &fixture, CAPTURE).await["outcome"], "succeeded");
+    let saved: i64 = db
+        .query_row(
+            "SELECT scheduled_at FROM position_capture_queue",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, at);
+}
+
+#[tokio::test]
+async fn scheduled_capture_preserves_prices_when_history_cannot_be_written() {
+    let fixture = Fixture::new().await;
+    *fixture.mock.capture_hours.lock().unwrap() = Some(true);
+    let host = fixture.host().await;
+    let app = fixture.router(&host);
+    let position = paper_position(&app, &fixture, "opening-for-scheduled-capture").await;
+    let db = database(fixture.directory.path());
+    db.execute_batch(
+        "CREATE TRIGGER capture_history_refusal BEFORE INSERT ON job_runs
+        WHEN NEW.job='positionPriceCapture' BEGIN SELECT RAISE(ABORT, 'history unavailable'); END;",
+    )
+    .unwrap();
+    fixture.mock.hold_next_quote.store(true, Ordering::SeqCst);
+    host.start_jobs();
+    timeout(Duration::from_secs(5), fixture.mock.quote_held.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        job(&jobs_of(&app, &fixture).await, CAPTURE)["running"],
+        true
+    );
+    fixture.mock.release_quote.notify_one();
+    idle(&app, &fixture, CAPTURE).await;
+    assert_eq!(
+        prices(&app, &fixture, &position, "").await["samples"][0]["legs"][0]["feed"],
+        "delayed"
+    );
+    assert!(history(&app, &fixture, CAPTURE).await.is_empty());
+    let queue: (i64, Option<String>) = db
+        .query_row(
+            "SELECT scheduled_at,run_id FROM position_capture_queue",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(queue.0 > 0);
+    assert_eq!(queue.1, None);
+}
+
+#[tokio::test]
+async fn version_six_gains_capture_and_interrupted_claims_are_reported_after_restart() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
+    let prior = run(&app, &fixture, TRACKING).await;
+    drop(app);
+    let db = database(fixture.directory.path());
+    db.execute_batch(
+        "DROP TABLE position_price_samples; DROP TABLE position_capture_queue;
+        DELETE FROM job_identities WHERE kind='positionPriceCapture'; PRAGMA user_version=6;",
+    )
+    .unwrap();
+
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
+    let identity = job(&jobs_of(&app, &fixture).await, CAPTURE)["jobId"].clone();
+    assert!(identity.as_str().unwrap().starts_with("job_"));
+    assert_eq!(history(&app, &fixture, TRACKING).await, [prior]);
+    drop(app);
+    let run_id = "run_a18fee95-1472-448a-968e-3a81a584b636";
+    db.execute("UPDATE position_capture_queue SET run_id=?1, trigger='scheduled', started_at=123, scheduled_at=123", [run_id]).unwrap();
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
+    let interrupted = history(&app, &fixture, CAPTURE).await;
+    assert_eq!(interrupted.len(), 1);
+    assert_eq!(interrupted[0]["runId"], run_id);
+    assert_eq!(interrupted[0]["outcome"], "failed");
+    assert_eq!(interrupted[0]["steps"][0]["error"], true);
+    drop(app);
+    let app = fixture.router(&fixture.open(fixture.config.clone()));
+    assert_eq!(history(&app, &fixture, CAPTURE).await, interrupted);
 }
 
 #[tokio::test]

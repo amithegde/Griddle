@@ -242,6 +242,7 @@ impl Host {
             next,
         );
         self.refresh_soon();
+        self.capture_connection_changed();
         previous
     }
 

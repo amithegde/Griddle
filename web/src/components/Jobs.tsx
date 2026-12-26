@@ -24,6 +24,10 @@ const names: Record<JobId, [name: string, does: string]> = {
     "Telemetry cleanup",
     "Deletes the host's logs and traces after 4 working days, and its metrics after a month.",
   ],
+  positionPriceCapture: [
+    "Position price capture",
+    "Records option leg prices for confirmed positions during regular market hours.",
+  ],
 };
 
 /** What each interval is shown and typed in. */
@@ -31,6 +35,7 @@ const units: Record<JobId, [seconds: number, short: string, name: string]> = {
   orderTracking: [1, "s", "seconds"],
   tokenRefresh: [60, "min", "minutes"],
   telemetryCleanup: [3600, "h", "hours"],
+  positionPriceCapture: [60, "min", "minutes"],
 };
 
 const needs: Record<JobNeed, string> = {
@@ -38,6 +43,8 @@ const needs: Record<JobNeed, string> = {
   appCredentials:
     "Waiting for the app key and secret: Schwab renews a token only with them. Add them under Schwab in the sidebar.",
   signIn: "Waiting for a new sign-in: this token cannot be renewed. Connect under Schwab in the sidebar.",
+  marketClosed: "Waiting for regular option market hours.",
+  marketHours: "Waiting for Schwab to report option market hours.",
 };
 
 const triggers: Record<JobTrigger, string> = {
@@ -150,9 +157,11 @@ function JobCard({ desk, job }: { desk: Desk; job: Job }) {
           <Button disabled={board.busy} onClick={toggle}>
             {job.enabled ? "Pause" : "Resume"}
           </Button>
-          <Button aria-expanded={editing} onClick={() => setEditing(!editing)}>
-            Edit schedule
-          </Button>
+          {job.intervalSeconds.min !== job.intervalSeconds.max && (
+            <Button aria-expanded={editing} onClick={() => setEditing(!editing)}>
+              Edit schedule
+            </Button>
+          )}
           <Button aria-expanded={renaming} onClick={() => { setDraft(name); setRenaming(!renaming); }}>
             Rename
           </Button>

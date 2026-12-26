@@ -1594,7 +1594,7 @@ describe("the strategy dialog", () => {
 describe("the jobs page", () => {
   const job = (over: Partial<Job> & Pick<Job, "id">): Job => ({
     jobId: `job_${over.id}`,
-    name: { orderTracking: "Order tracking", tokenRefresh: "Token refresh", telemetryCleanup: "Telemetry cleanup" }[over.id],
+    name: { orderTracking: "Order tracking", tokenRefresh: "Token refresh", telemetryCleanup: "Telemetry cleanup", positionPriceCapture: "Position price capture" }[over.id],
     enabled: true,
     running: false,
     intervalSeconds: { value: 15, min: 15, max: 900 },
@@ -1636,6 +1636,12 @@ describe("the jobs page", () => {
           id: "telemetryCleanup",
           intervalSeconds: { value: 21_600, min: 3_600, max: 86_400 },
         }),
+        job({
+          id: "positionPriceCapture",
+          intervalSeconds: { value: 180, min: 180, max: 180 },
+          waitingFor: "marketClosed",
+          nextRunAt: null,
+        }),
       ],
       runs,
     };
@@ -1670,6 +1676,11 @@ describe("the jobs page", () => {
     expect(token).toContain("Every 25 min");
     expect(token).toContain("Not run yet");
     expect(token).toContain("None while paused");
+    const capture = card(host, "Position price capture");
+    expect(capture.textContent).toContain("Every 3 min");
+    expect(capture.textContent).toContain("Waiting for regular option market hours");
+    expect(button(capture, "Run now").disabled).toBe(true);
+    expect([...capture.querySelectorAll("button")].map((control) => control.textContent)).not.toContain("Edit schedule");
   });
 
   it("shows and takes the telemetry cleanup interval in hours", async () => {
@@ -1821,7 +1832,7 @@ describe("the jobs page", () => {
     expect(host.querySelector('main [role="alert"]')?.textContent).toBe(
       "The local host did not respond. What is shown may be old.",
     );
-    expect(host.querySelectorAll("[data-job]")).toHaveLength(3);
+    expect(host.querySelectorAll("[data-job]")).toHaveLength(4);
 
     await visit("#/builder");
     const before = reads();

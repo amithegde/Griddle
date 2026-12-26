@@ -7,7 +7,7 @@ use griddle_api::{self as api, JobId, JobTrigger};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{
-    Body, Failure, Host, Params, Result,
+    Body, Failure, Host, Params, Result, capture,
     jobs::{self, Claim, Timing},
     now, orders,
     session::AUTO_REFRESH,
@@ -15,10 +15,11 @@ use crate::{
 };
 
 /// In the order they are listed; `Inner::jobs` holds a slot for each.
-pub(crate) const JOBS: [JobId; 3] = [
+pub(crate) const JOBS: [JobId; 4] = [
     JobId::OrderTracking,
     JobId::TokenRefresh,
     JobId::TelemetryCleanup,
+    JobId::PositionPriceCapture,
 ];
 
 /// Entries kept of each job's history.
@@ -44,6 +45,8 @@ const CLEANUP_SECONDS: RangeInclusive<u32> = 3_600..=86_400;
 const CLEANUP_DEFAULT: u32 = 6 * 3_600;
 const CLEANUP_PAUSED: &str = "telemetryCleanup.paused";
 const CLEANUP_INTERVAL: &str = "telemetryCleanup.intervalSeconds";
+const CAPTURE_PAUSED: &str = "positionPriceCapture.paused";
+const CAPTURE_SECONDS: RangeInclusive<u32> = capture::SECONDS..=capture::SECONDS;
 
 /// A token just renewed always lasts until the next run.
 const _: () = assert!(*REFRESH_SECONDS.end() + REFRESH_MARGIN_SECONDS < 30 * 60);
@@ -68,6 +71,7 @@ fn name(job: JobId) -> &'static str {
         JobId::OrderTracking => "orderTracking",
         JobId::TokenRefresh => "tokenRefresh",
         JobId::TelemetryCleanup => "telemetryCleanup",
+        JobId::PositionPriceCapture => capture::KIND,
     }
 }
 
@@ -79,6 +83,7 @@ pub(crate) fn job_names() -> [(&'static str, &'static str); JOBS.len()] {
                 JobId::OrderTracking => "Order tracking",
                 JobId::TokenRefresh => "Token refresh",
                 JobId::TelemetryCleanup => "Telemetry cleanup",
+                JobId::PositionPriceCapture => capture::NAME,
             },
         )
     })
@@ -123,6 +128,28 @@ impl Host {
         }
     }
 
+    /// Restores the capture cadence and exposes an interrupted run after restart.
+    pub(crate) fn restore_capture(&self) {
+        let job = JobId::PositionPriceCapture;
+        match capture::recover(&self.0.db) {
+            Ok((started, run)) => {
+                if let Some(started) = started {
+                    let elapsed = now().saturating_sub(started).max(0) as u64;
+                    if elapsed < u64::from(capture::SECONDS) * 1_000 {
+                        self.slot(job).restore_start(Duration::from_millis(elapsed));
+                    }
+                }
+                if let Some(run) = run {
+                    self.save(job, &run);
+                }
+            }
+            Err(_) => tracing::warn!(
+                name: "job.history_unsaved", { "griddle.job.name" = capture::KIND },
+                "Position price capture could not recover its pending run"
+            ),
+        }
+    }
+
     fn slot(&self, job: JobId) -> &std::sync::Arc<jobs::Slot> {
         &self.0.jobs[job as usize]
     }
@@ -147,6 +174,10 @@ impl Host {
                 enabled: !db.flag(CLEANUP_PAUSED)?,
                 interval_seconds: number(db, CLEANUP_INTERVAL, CLEANUP_DEFAULT, &CLEANUP_SECONDS)?,
             },
+            JobId::PositionPriceCapture => Config {
+                enabled: !db.flag(CAPTURE_PAUSED)?,
+                interval_seconds: capture::SECONDS,
+            },
         })
     }
 
@@ -167,6 +198,9 @@ impl Host {
         match job {
             JobId::OrderTracking | JobId::TelemetryCleanup => None,
             JobId::TokenRefresh => self.session().renewal_need(),
+            JobId::PositionPriceCapture => {
+                (!self.session().store.has_grant()).then_some(api::JobNeed::Connection)
+            }
         }
     }
 
@@ -178,6 +212,7 @@ impl Host {
                     JobId::OrderTracking => (true, *TRACKING_SECONDS.start()),
                     JobId::TokenRefresh => (false, *REFRESH_SECONDS.end()),
                     JobId::TelemetryCleanup => (true, CLEANUP_DEFAULT),
+                    JobId::PositionPriceCapture => (true, capture::SECONDS),
                 };
                 Timing {
                     enabled,
@@ -201,18 +236,82 @@ impl Host {
 
     /// One run of `job`, recorded.
     async fn run_job(self, job: JobId, trigger: JobTrigger) {
+        if job == JobId::PositionPriceCapture {
+            self.run_capture(trigger).await;
+            return;
+        }
         let host = self.clone();
         let run = jobs::perform(name(job), self.slot(job), trigger, move |log| async move {
             match job {
                 JobId::OrderTracking => host.track_orders(&log).await,
                 JobId::TokenRefresh => host.refresh_token(trigger, &log).await,
                 JobId::TelemetryCleanup => host.clean_telemetry().await,
+                JobId::PositionPriceCapture => unreachable!("capture has an eligibility check"),
             }
         })
         .await;
         if let Some(run) = run {
             self.save(job, &run);
         }
+    }
+
+    async fn run_capture(&self, trigger: JobTrigger) {
+        let job = JobId::PositionPriceCapture;
+        let at = now();
+        let prepared = self.prepare_capture().await;
+        let wait = prepared.as_ref().err().and_then(|block| block.need());
+        self.set_capture_wait(wait);
+        // A calendar check outside the capture window creates neither a queue
+        // claim nor a scheduled run. A manual attempt explains its refusal.
+        if trigger == JobTrigger::Scheduled && wait.is_some() {
+            return;
+        }
+        if trigger == JobTrigger::Scheduled
+            && matches!(
+                prepared,
+                Err(capture::Block::Inventory(_) | capture::Block::Replaced)
+            )
+        {
+            return;
+        }
+        let host = self.clone();
+        if let Some(run) = jobs::perform(
+            capture::KIND,
+            self.slot(job),
+            trigger,
+            move |log| async move {
+                match prepared {
+                    Ok(work) => host.capture_prices(work, trigger, at, &log).await,
+                    Err(block) => block.report(&log),
+                }
+            },
+        )
+        .await
+        {
+            self.save(job, &run);
+            if run.outcome != api::JobOutcome::Succeeded
+                && capture::finish(&self.0.db, &run.run_id).is_err()
+            {
+                tracing::warn!(name: "job.history_unsaved", { "griddle.job.name" = capture::KIND },
+                    "Position price capture could not clear its claim");
+            }
+        }
+    }
+
+    fn set_capture_wait(&self, need: Option<api::JobNeed>) {
+        let mut wait = self
+            .0
+            .capture_wait
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *wait = need
+            .filter(|need| *need != api::JobNeed::Connection)
+            .map(|need| (need, now() + i64::from(capture::SECONDS) * 1_000));
+    }
+
+    pub(crate) fn capture_connection_changed(&self) {
+        self.set_capture_wait(None);
+        self.slot(JobId::PositionPriceCapture).reschedule();
     }
 
     /// Records an order read made for a request if it failed, or if it is the
@@ -262,7 +361,16 @@ impl Host {
         })?;
         let config = self.config(id)?;
         let slot = self.slot(id);
-        let waiting_for = self.waiting_for(id);
+        let mut waiting_for = self.waiting_for(id);
+        if waiting_for.is_none() && id == JobId::PositionPriceCapture {
+            waiting_for = self
+                .0
+                .capture_wait
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .filter(|(_, until)| now() < *until)
+                .map(|(need, _)| need);
+        }
         let setting = |value, bounds: &RangeInclusive<u32>| api::JobSetting {
             value,
             min: *bounds.start(),
@@ -280,6 +388,7 @@ impl Host {
                     JobId::OrderTracking => &TRACKING_SECONDS,
                     JobId::TokenRefresh => &REFRESH_SECONDS,
                     JobId::TelemetryCleanup => &CLEANUP_SECONDS,
+                    JobId::PositionPriceCapture => &CAPTURE_SECONDS,
                 },
             ),
             waiting_for,
@@ -308,6 +417,7 @@ impl Host {
                 JobId::OrderTracking => (TRACKING_PAUSED, i64::from(!enabled)),
                 JobId::TokenRefresh => (AUTO_REFRESH, i64::from(enabled)),
                 JobId::TelemetryCleanup => (CLEANUP_PAUSED, i64::from(!enabled)),
+                JobId::PositionPriceCapture => (CAPTURE_PAUSED, i64::from(!enabled)),
             });
         }
         if let Some(seconds) = change.interval_seconds {
@@ -327,21 +437,31 @@ impl Host {
                     CLEANUP_SECONDS,
                     "Telemetry cleanup runs every 1 to 24 whole hours",
                 ),
+                JobId::PositionPriceCapture => (
+                    CAPTURE_PAUSED,
+                    CAPTURE_SECONDS,
+                    "Position price capture runs every 3 minutes",
+                ),
             };
             // The unit the interval is typed in.
             let unit = match job {
                 JobId::OrderTracking => 1,
                 JobId::TokenRefresh => 60,
                 JobId::TelemetryCleanup => 3_600,
+                JobId::PositionPriceCapture => 60,
             };
             if !bounds.contains(&seconds) || seconds % unit != 0 {
                 return Err(Failure::invalid(refusal));
             }
-            settings.push((setting, seconds.into()));
+            if job != JobId::PositionPriceCapture {
+                settings.push((setting, seconds.into()));
+            }
         }
         self.0.db.save_settings(&settings)?;
         match job {
-            JobId::OrderTracking | JobId::TelemetryCleanup => self.slot(job).reschedule(),
+            JobId::OrderTracking | JobId::TelemetryCleanup | JobId::PositionPriceCapture => {
+                self.slot(job).reschedule()
+            }
             JobId::TokenRefresh => self.refresh_soon(),
         }
         Ok(())

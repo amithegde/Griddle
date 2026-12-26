@@ -127,6 +127,48 @@ pub struct TrackedPosition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+pub struct PositionPriceHistoryRequest {
+    pub position_id: String,
+    /// Exclusive UTC capture time from the preceding page.
+    pub before: Option<UnixMillis>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PositionPriceHistoryResponse {
+    pub samples: Vec<PositionPriceSample>,
+    pub next_before: Option<UnixMillis>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PositionPriceSample {
+    pub captured_at: UnixMillis,
+    pub run_id: String,
+    pub legs: Vec<PositionLegPrice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PositionLegPrice {
+    pub symbol: String,
+    /// Positive for long and negative for short.
+    pub quantity: i64,
+    pub bid: Option<crate::Price>,
+    pub ask: Option<crate::Price>,
+    pub last: Option<crate::Price>,
+    pub mark: Option<crate::Price>,
+    pub quote_at: Option<UnixMillis>,
+    pub feed: crate::FeedStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct ImportOrdersRequest {
     /// Inclusive ET calendar dates in YYYY-MM-DD. Omit the end for today.
     pub from: String,

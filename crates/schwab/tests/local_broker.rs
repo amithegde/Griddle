@@ -1461,7 +1461,7 @@ async fn change_frames_are_usable_again_after_a_silent_feed() {
 }
 
 #[tokio::test]
-async fn an_hours_answer_lacking_a_market_is_asked_again_soon() {
+async fn incomplete_market_or_product_hours_are_asked_again_soon() {
     let asked = Arc::new(AtomicUsize::new(0));
     let requests = asked.clone();
     let (client, _) = mock(store(false, 0), move |request| {
@@ -1469,7 +1469,11 @@ async fn an_hours_answer_lacking_a_market_is_asked_again_soon() {
         let closed = json!({"isOpen": false});
         match requests.fetch_add(1, Ordering::Relaxed) {
             0 => MockReply::json(200, json!({"equity":{"EQ":closed}})),
-            _ => MockReply::json(200, json!({"equity":{"EQ":closed},"option":{"EQO":closed}})),
+            1 => MockReply::json(200, json!({"equity":{"EQ":closed},"option":{"EQO":closed}})),
+            _ => MockReply::json(
+                200,
+                json!({"equity":{"EQ":closed},"option":{"EQO":closed,"IND":closed}}),
+            ),
         }
     })
     .await;
@@ -1487,7 +1491,9 @@ async fn an_hours_answer_lacking_a_market_is_asked_again_soon() {
     assert_eq!(ask().await, (1, 1));
     pass(16).await;
     assert_eq!(ask().await, (2, 2));
+    pass(16).await;
+    assert_eq!(ask().await, (2, 3));
     // The complete answer is kept.
     pass(3_000).await;
-    assert_eq!(ask().await, (2, 2));
+    assert_eq!(ask().await, (2, 3));
 }

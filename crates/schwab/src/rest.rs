@@ -376,10 +376,24 @@ impl SchwabClient {
         }
         url.query_pairs_mut().append_pair("date", &date.to_string());
         let result: Result<Markets, Error> = self.get(url, ReadKind::Market).await;
-        // An answer that lacks a market asked for is asked again soon.
-        let complete = result
-            .as_ref()
-            .is_ok_and(|markets| key.1.iter().all(|name| markets.contains_key(name)));
+        // Missing product hours can be temporary even when the market key is present.
+        let complete = result.as_ref().is_ok_and(|markets| {
+            key.1.iter().all(|name| {
+                markets.get(name).is_some_and(|products| {
+                    name != "option"
+                        || ["EQO", "IND"].iter().all(|product| {
+                            products.get(*product).is_some_and(|hours| {
+                                !hours.is_open
+                                    || hours
+                                        .session_hours
+                                        .as_ref()
+                                        .and_then(|sessions| sessions.regular_market.as_ref())
+                                        .is_some_and(|sessions| !sessions.is_empty())
+                            })
+                        })
+                })
+            })
+        });
         let ttl = Duration::from_secs(if complete { 3_600 } else { 15 });
         if cache.len() >= 128
             && let Some(key) = cache.keys().next().cloned()

@@ -34,7 +34,8 @@ for market and account commands. Never handle the token or app credentials.
   or `rename --strategy-id ID --name NAME`.
 - `griddle tracked-positions` lists the local position ledger. Use `create`,
   `assign --position-id ID --order-id ID [--role opening|adjustment|closing]`,
-  or `set-strategy --position-id ID --strategy-id ID`.
+  or `set-strategy --position-id ID --strategy-id ID`. Use
+  `prices --position-id ID [--limit N] [--before MS]` for recorded leg prices.
 - `griddle orders import --from YYYY-MM-DD [--to YYYY-MM-DD]` imports Schwab
   option orders. The end defaults to today, and dates are inclusive in ET.
 - `griddle jobs` lists IDs for `jobs history`, `run`, `schedule`, and `rename` with `--job ID`.

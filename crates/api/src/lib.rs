@@ -45,6 +45,7 @@ pub mod routes {
     pub const IMPORT_ORDERS: &str = "/v1/orders/import"; // POST
     pub const STRATEGIES: &str = "/v1/strategies"; // GET, POST
     pub const TRACKED_POSITIONS: &str = "/v1/tracked-positions"; // GET, POST
+    pub const POSITION_PRICE_HISTORY: &str = "/v1/tracked-positions/prices"; // GET
     pub const ASSIGN_ORDER: &str = "/v1/tracked-positions/assign"; // POST
     pub const POSITION_STRATEGY: &str = "/v1/tracked-positions/strategy"; // POST
     pub const POSITIONS: &str = "/v1/positions"; // GET

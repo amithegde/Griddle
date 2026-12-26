@@ -91,6 +91,11 @@ impl Slot {
         *self.started.lock().unwrap_or_else(PoisonError::into_inner) = started;
     }
 
+    /// Restores a durable schedule if its saved start is recent enough to matter.
+    pub fn restore_start(&self, elapsed: Duration) {
+        self.set_started(Instant::now().checked_sub(elapsed));
+    }
+
     /// Notes how a run ended. One by hand can finish the work, but its failure
     /// does not bring a scheduled run forward.
     fn note(&self, trigger: api::JobTrigger, report: &Report) {
@@ -189,9 +194,16 @@ async fn execute(claim: Claim, run: impl Future<Output = ()> + Send + 'static) {
 /// Messages go to the database and the browser, so they are built from fixed
 /// text, counts, times and `reason`: never from broker or credential text.
 #[derive(Clone, Default)]
-pub(crate) struct Log(Arc<Mutex<Vec<api::JobStep>>>);
+pub(crate) struct Log {
+    run_id: Arc<str>,
+    steps: Arc<Mutex<Vec<api::JobStep>>>,
+}
 
 impl Log {
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
     pub fn note(&self, message: impl Into<String>) {
         self.push(false, message.into());
     }
@@ -215,7 +227,7 @@ impl Log {
     }
 
     fn steps(&self) -> std::sync::MutexGuard<'_, Vec<api::JobStep>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.steps.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -229,7 +241,10 @@ pub(crate) struct Attempt {
 impl Attempt {
     pub fn start() -> Self {
         Self {
-            log: Log::default(),
+            log: Log {
+                run_id: crate::trades::id("run").into(),
+                ..Log::default()
+            },
             started_at: now(),
             timer: Instant::now(),
         }
@@ -239,7 +254,7 @@ impl Attempt {
     pub fn entry(self, trigger: api::JobTrigger, report: Report) -> api::JobRun {
         api::JobRun {
             id: 0,
-            run_id: crate::trades::id("run"),
+            run_id: self.log.run_id().to_owned(),
             run_ids: Vec::new(),
             trigger,
             outcome: report.outcome,

@@ -1,6 +1,7 @@
 mod access;
 mod analysis;
 mod assets;
+mod capture;
 mod credentials;
 mod job_control;
 mod jobs;
@@ -192,6 +193,7 @@ struct Inner {
     sign_ins: sign_in::SignIns,
     tracking: tokio::sync::Mutex<orders::Tracking>,
     jobs: [Arc<jobs::Slot>; job_control::JOBS.len()],
+    capture_wait: std::sync::Mutex<Option<(griddle_api::JobNeed, i64)>>,
     telemetry: Telemetry,
 }
 
@@ -214,7 +216,7 @@ impl Host {
             MemoryStore::new(None, None, saved.clone()),
             account.clone(),
         )?;
-        Ok(Self(Arc::new(Inner {
+        let host = Self(Arc::new(Inner {
             db,
             account,
             config,
@@ -223,8 +225,11 @@ impl Host {
             sign_ins: Default::default(),
             tracking: Default::default(),
             jobs: Default::default(),
+            capture_wait: Default::default(),
             telemetry,
-        })))
+        }));
+        host.restore_capture();
+        Ok(host)
     }
 
     fn telemetry(&self) -> &Telemetry {
@@ -259,6 +264,7 @@ impl Host {
                 routes::TRACKED_POSITIONS,
                 get(trades::positions).post(trades::create_position),
             )
+            .route(routes::POSITION_PRICE_HISTORY, get(capture::history))
             .route(routes::ASSIGN_ORDER, post(trades::assign_order))
             .route(
                 routes::POSITION_STRATEGY,

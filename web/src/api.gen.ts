@@ -19,6 +19,7 @@ export const routes = {
   IMPORT_ORDERS: "/v1/orders/import",
   STRATEGIES: "/v1/strategies",
   TRACKED_POSITIONS: "/v1/tracked-positions",
+  POSITION_PRICE_HISTORY: "/v1/tracked-positions/prices",
   ASSIGN_ORDER: "/v1/tracked-positions/assign",
   POSITION_STRATEGY: "/v1/tracked-positions/strategy",
   POSITIONS: "/v1/positions",
@@ -170,7 +171,7 @@ export type JobHistoryRequest = { job: JobKey, };
 
 export type JobHistoryResponse = { runs: Array<JobRun>, };
 
-export type JobId = "orderTracking" | "tokenRefresh" | "telemetryCleanup";
+export type JobId = "orderTracking" | "tokenRefresh" | "telemetryCleanup" | "positionPriceCapture";
 
 export type JobKey = JobId | string;
 
@@ -200,7 +201,7 @@ durationMs: number, steps: Array<JobStep>, };
 
 export type JobScheduleRequest = { job: JobKey, enabled: boolean | null, intervalSeconds: number | null, };
 
-export type JobNeed = "connection" | "appCredentials" | "signIn";
+export type JobNeed = "connection" | "appCredentials" | "signIn" | "marketClosed" | "marketHours";
 
 export type JobSetting = { value: number, min: number, max: number, };
 
@@ -364,6 +365,22 @@ vega: number,
  * Per percentage point of the interest rate.
  */
 rho: number, };
+
+export type PositionLegPrice = { symbol: string,
+/**
+ * Positive for long and negative for short.
+ */
+quantity: number, bid: number | null, ask: number | null, last: number | null, mark: number | null, quoteAt: number | null, feed: FeedStatus, };
+
+export type PositionPriceHistoryRequest = { positionId: string,
+/**
+ * Exclusive UTC capture time from the preceding page.
+ */
+before: number | null, limit: number | null, };
+
+export type PositionPriceHistoryResponse = { samples: Array<PositionPriceSample>, nextBefore: number | null, };
+
+export type PositionPriceSample = { capturedAt: number, runId: string, legs: Array<PositionLegPrice>, };
 
 export type TableSize = {
 /**
