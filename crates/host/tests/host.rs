@@ -1369,6 +1369,7 @@ async fn paper_position_keeps_strategy_identity_and_closes_across_multiple_order
     .await;
     assert_eq!(renamed["strategyId"], strategy_id);
     assert_eq!(renamed["name"], "Index protection");
+    let opening_before_close = ok(&app, review(None)).await;
 
     let mut closing = ticket();
     closing["legs"][0]["instruction"] = json!("sellToClose");
@@ -1401,6 +1402,20 @@ async fn paper_position_keeps_strategy_identity_and_closes_across_multiple_order
     let (status, _) = request(&app, fixture.request(api::routes::ORDER_PREVIEW,
         Some(json!({"ticket":closing, "trade":{"mode":"paper","role":"closing","positionId":position_id}})))).await;
     assert_eq!(status, StatusCode::CONFLICT);
+    let (status, error) = request(&app, review(None)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    let (status, error) = request(
+        &app,
+        submit(
+            &fixture,
+            opening_before_close["previewId"].as_str().unwrap(),
+            "after-close",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    let (status, error) = request(&app, change_strategy(None)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
     assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
 }
 
@@ -1512,6 +1527,110 @@ async fn imported_child_spread_is_deduplicated_and_can_be_assigned_to_a_live_pos
     let (_, history) = request(&app, fixture.request(api::routes::ORDER_HISTORY, None)).await;
     assert_eq!(history["orders"].as_array().unwrap().len(), 1);
     assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_stop_for_a_held_live_option_sends_the_trigger_and_no_limit() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host().await);
+    fixture.mock.show_order.store(true, Ordering::SeqCst);
+    fixture.mock.many_orders.store(true, Ordering::SeqCst);
+    let entered = Utc::now() - chrono::Duration::minutes(1);
+    *fixture.mock.extra_history_order.lock().unwrap() = Some(json!({
+        "orderId": 92, "status":"FILLED", "enteredTime":entered,
+        "orderType":"LIMIT", "duration":"DAY", "price":10.0,
+        "quantity":1,"filledQuantity":1,"remainingQuantity":0,
+        "orderLegCollection":[{
+            "quantity":1,"instruction":"BUY_TO_OPEN","instrument":{"assetType":"OPTION","symbol":SYMBOL}
+        }]
+    }));
+    let date = entered
+        .with_timezone(&chrono_tz::America::New_York)
+        .format("%Y-%m-%d")
+        .to_string();
+    let imported = ok(
+        &app,
+        fixture.request(api::routes::IMPORT_ORDERS, Some(json!({"from":date}))),
+    )
+    .await;
+    let position = ok(
+        &app,
+        fixture.request(
+            api::routes::TRACKED_POSITIONS,
+            Some(json!({"name":"Option with a stop","symbol":"SPX","mode":"live"})),
+        ),
+    )
+    .await;
+    let position_id = &position["positionId"];
+    let assigned = ok(
+        &app,
+        fixture.request(
+            api::routes::ASSIGN_ORDER,
+            Some(json!({"positionId":position_id,"orderId":imported["orders"][0]["orderId"]})),
+        ),
+    )
+    .await;
+    assert_eq!(assigned["state"], "open");
+
+    let mut stop = ticket();
+    stop["quantity"] = json!(1);
+    stop["execution"] = json!("stop");
+    stop["limit"] = Value::Null;
+    stop["stopPrice"] = json!(75_000);
+    stop["legs"][0]["instruction"] = json!("sellToClose");
+    let review = |ticket: &Value, mode: &str| {
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({"ticket":ticket,"trade":{"mode":mode,"positionId":position_id}})),
+        )
+    };
+    assert_eq!(
+        request(&app, review(&stop, "paper")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut missing_trigger = stop.clone();
+    missing_trigger["stopPrice"] = Value::Null;
+    assert_eq!(
+        request(&app, review(&missing_trigger, "live")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let reviewed = ok(&app, review(&stop, "live")).await;
+    assert_eq!(reviewed["ticket"]["stopPrice"], 75_000);
+    assert_eq!(reviewed["trade"]["role"], "closing");
+    assert!(reviewed["netDebitCents"].is_null());
+    assert!(
+        reviewed["warnings"]
+            .to_string()
+            .contains("Live bid and ask quotes are unavailable")
+    );
+    let mut crossed = stop.clone();
+    crossed["stopPrice"] = json!(110_000);
+    let crossed = ok(&app, review(&crossed, "live")).await;
+    assert!(
+        crossed["warnings"]
+            .to_string()
+            .contains("could trigger as soon as Schwab accepts it")
+    );
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
+    ok(
+        &app,
+        submit(
+            &fixture,
+            reviewed["previewId"].as_str().unwrap(),
+            "single-stop",
+        ),
+    )
+    .await;
+    let wire = fixture.mock.submitted.lock().unwrap();
+    let wire = wire.as_ref().unwrap();
+    assert_eq!(wire["orderType"], "STOP");
+    assert_eq!(wire["stopPrice"], 7.5);
+    assert!(wire.get("price").is_none());
+    assert_eq!(
+        wire["orderLegCollection"][0]["instruction"],
+        "SELL_TO_CLOSE"
+    );
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

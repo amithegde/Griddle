@@ -226,6 +226,7 @@ fn materialize(group: Group, positions: &[api::Position]) -> api::StrategyGroup 
             quantity: 1,
             time_in_force: api::TimeInForce::Day,
             execution: None,
+            stop_price: None,
             limit: Some(analysis::classification_limit(&orders)),
             legs: orders,
         })

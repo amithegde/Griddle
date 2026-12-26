@@ -244,7 +244,9 @@ async fn execute(
                     } else {
                         input.execution
                     };
-                    if execution != Some(OrderExecution::Market) && input.limit.is_none() {
+                    if matches!(execution, None | Some(OrderExecution::Limit))
+                        && input.limit.is_none()
+                    {
                         return Err(Failure::input(
                             "preview requires --limit-effect and --limit-price, --market, or an explicit JSON ticket",
                         ));
@@ -262,6 +264,7 @@ async fn execute(
                         quantity: input.quantity,
                         limit: input.limit,
                         execution,
+                        stop_price: input.stop_price,
                         time_in_force,
                     };
                     let trade = TradeIntent {
@@ -691,6 +694,7 @@ impl Pricing {
             quantity: 1,
             limit: self.limit.clone(),
             execution: self.market.then_some(OrderExecution::Market),
+            stop_price: None,
             time_in_force: self.time_in_force,
         }
     }

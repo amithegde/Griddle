@@ -472,6 +472,9 @@ impl SchwabClient {
         if let Some(price) = order.price {
             body["price"] = json!(price);
         }
+        if let Some(price) = order.stop_price {
+            body["stopPrice"] = json!(price);
+        }
         let reply = self
             .mutation(Method::POST, url.clone(), account_hash, Some(&body))
             .await?;
@@ -1106,16 +1109,20 @@ fn transient(error: &Error) -> bool {
 
 fn validate_order(order: &OrderRequest) -> Result<(), Error> {
     let count = order.order_leg_collection.len();
-    let price_valid = match (order.order_type, order.price) {
-        (OrderType::Market, None) => order.duration == OrderDuration::Day,
-        (OrderType::Market, Some(_)) | (_, None) => false,
-        (OrderType::NetZero, Some(price)) => price == 0.0,
-        (_, Some(price)) => price.is_finite() && price > 0.0,
+    let price_valid = match (order.order_type, order.price, order.stop_price) {
+        (OrderType::Market, None, None) => order.duration == OrderDuration::Day,
+        (OrderType::Stop, None, Some(price)) => count == 1 && price.is_finite() && price > 0.0,
+        (OrderType::Market | OrderType::Stop, _, _) => false,
+        (OrderType::NetZero, Some(price), None) => price == 0.0,
+        (_, Some(price), None) => price.is_finite() && price > 0.0,
+        _ => false,
     };
     if !(1..=4).contains(&count)
         || (count == 1
-            && (!matches!(order.order_type, OrderType::Limit | OrderType::Market)
-                || order.complex_order_strategy_type != ComplexStrategy::None))
+            && (!matches!(
+                order.order_type,
+                OrderType::Limit | OrderType::Market | OrderType::Stop
+            ) || order.complex_order_strategy_type != ComplexStrategy::None))
         || (count > 1
             && (order.order_type == OrderType::Limit
                 || order.complex_order_strategy_type == ComplexStrategy::None))
@@ -1130,6 +1137,11 @@ fn validate_order(order: &OrderRequest) -> Result<(), Error> {
             || !valid_symbol(symbol)
             || option == matches!(leg.instruction, Instruction::Buy | Instruction::Sell)
             || (option && (symbol.len() != 21 || option_wire_parts(symbol).is_none()))
+            || (order.order_type == OrderType::Stop
+                && !matches!(
+                    leg.instruction,
+                    Instruction::BuyToClose | Instruction::SellToClose
+                ))
         {
             return Err(Error::InvalidInput("invalid order leg"));
         }

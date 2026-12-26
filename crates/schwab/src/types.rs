@@ -320,6 +320,8 @@ pub struct OrderRequest {
     pub complex_order_strategy_type: ComplexStrategy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub price: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_price: Option<f64>,
     pub order_leg_collection: Vec<OrderLeg>,
 }
 
@@ -344,6 +346,7 @@ impl OrderDuration {
 pub enum OrderType {
     Limit,
     Market,
+    Stop,
     NetDebit,
     NetCredit,
     NetZero,
@@ -454,6 +457,7 @@ pub struct Order {
     #[serde(default, deserialize_with = "order_time")]
     pub close_time: Option<DateTime<chrono::FixedOffset>>,
     pub price: Option<f64>,
+    pub stop_price: Option<f64>,
     pub quantity: Option<f64>,
     pub filled_quantity: Option<f64>,
     pub remaining_quantity: Option<f64>,

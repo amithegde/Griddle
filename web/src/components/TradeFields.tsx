@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { routes, type OrderRole, type Strategy, type TrackedPosition } from "../api.gen";
 import type { Desk } from "../desk";
 import { title } from "../format";
-import { ROLES } from "../orders";
+import { ROLES, terminalPosition } from "../orders";
 import { builderHref, pageHref, settingsHref } from "../pages";
 import { Callout } from "../ui/Callout";
 import { Field, Select } from "../ui/Field";
@@ -55,7 +55,7 @@ export function TradeFields({ desk }: { desk: Desk }) {
     return () => { active = false; };
   }, [desk]);
   const selectable = positions.filter((position) =>
-    position.mode === trade.mode && position.symbol === desk.symbol
+    !terminalPosition(position) && position.mode === trade.mode && position.symbol === desk.symbol
   );
   const strategy = strategies.find((each) => each.strategyId === trade.strategyId);
   // Several orders make one position, live as well, and the host tells each one's role.

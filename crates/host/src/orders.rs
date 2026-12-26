@@ -105,10 +105,32 @@ fn preview_warnings(limit: &api::OrderLimit, market: Option<&api::PackageMarket>
     warnings
 }
 
+/// The bid for a sell stop or ask for a buy stop is indicative of how close it is to triggering.
+fn stop_warnings(
+    stop: api::Price,
+    buy: bool,
+    market: Option<&api::PackageMarket>,
+    live: bool,
+) -> Vec<String> {
+    let mut warnings =
+        vec!["This stop triggers a market order. The fill can differ from the stop price.".into()];
+    if !live {
+        warnings.push("Live bid and ask quotes are unavailable. Check the stop price against the market before submitting.".into());
+    }
+    if market.is_some_and(|market| {
+        let quote = market.natural.price;
+        if buy { quote >= stop } else { quote <= stop }
+    }) {
+        warnings.push("The last available quote is at or through the stop price. The order could trigger as soon as Schwab accepts it.".into());
+    }
+    warnings
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 enum OrderType {
     Limit,
     Market,
+    Stop,
     NetDebit,
     NetCredit,
     NetZero,
@@ -242,6 +264,11 @@ pub(crate) async fn preview(
 ) -> Result<Json<api::OrderPreviewResponse>> {
     let ticket = analysis::normalize(request.ticket)?;
     let mut trade = request.trade;
+    if ticket.api.is_stop() && (trade.mode != api::TradeMode::Live || trade.position_id.is_none()) {
+        return Err(Failure::invalid(
+            "A stop requires an existing live position",
+        ));
+    }
     let session = host.session();
     let (linked, routing) = if trade.mode == api::TradeMode::Live {
         if let Some(id) = &trade.position_id {
@@ -288,7 +315,9 @@ pub(crate) async fn preview(
     if front <= created_at {
         return Err(Failure::invalid("The ticket includes an expired option"));
     }
-    let order_type = if ticket.api.is_market() {
+    let order_type = if ticket.api.is_stop() {
+        OrderType::Stop
+    } else if ticket.api.is_market() {
         OrderType::Market
     } else {
         ticket.order_type.into()
@@ -302,12 +331,18 @@ pub(crate) async fn preview(
     let submit_blocked_reason = (ticket.api.is_market()
         && result.market.as_ref().is_some_and(|market| market.stale))
     .then(|| STALE_MARKET_REVIEW.to_owned());
-    let mut warnings = match &ticket.api.limit {
-        Some(limit) => preview_warnings(limit, result.market.as_ref()),
-        None if trade.mode == api::TradeMode::Live => vec![
+    let mut warnings = match (&ticket.api.limit, ticket.api.stop_price) {
+        (Some(limit), _) => preview_warnings(limit, result.market.as_ref()),
+        (None, Some(stop)) => stop_warnings(
+            stop,
+            ticket.api.legs[0].instruction == api::Instruction::BuyToClose,
+            result.market.as_ref(),
+            result.natural_debit_cents.is_some(),
+        ),
+        (None, None) if trade.mode == api::TradeMode::Live => vec![
             "This market order has no price limit. Its fill may differ from the estimate.".into(),
         ],
-        None => Vec::new(),
+        (None, None) => Vec::new(),
     };
     if trade.mode == api::TradeMode::Live
         && trade.position_id.is_none()
@@ -404,24 +439,22 @@ fn broker_ticket(
 ) -> Result<broker::OrderRequest> {
     use api::StrategyType;
     use broker::ComplexStrategy;
-    let price = ticket
-        .limit
-        .as_ref()
-        .map(|limit| {
-            let price = limit.price as f64 / api::PRICE_SCALE as f64;
-            if market::price(price) != Some(limit.price) {
-                return Err(Failure::invalid(
-                    "Price cannot be represented by the broker",
-                ));
-            }
+    let broker_price = |amount| {
+        let price = amount as f64 / api::PRICE_SCALE as f64;
+        if market::price(price) == Some(amount) {
             Ok(price)
-        })
-        .transpose()?;
+        } else {
+            Err(Failure::invalid(
+                "Price cannot be represented by the broker",
+            ))
+        }
+    };
     Ok(broker::OrderRequest {
         duration: broker_duration(ticket.time_in_force),
         order_type: match order_type {
             OrderType::Limit => broker::OrderType::Limit,
             OrderType::Market => broker::OrderType::Market,
+            OrderType::Stop => broker::OrderType::Stop,
             OrderType::NetDebit => broker::OrderType::NetDebit,
             OrderType::NetCredit => broker::OrderType::NetCredit,
             OrderType::NetZero => broker::OrderType::NetZero,
@@ -432,7 +465,12 @@ fn broker_ticket(
             ComplexStrategy,
             None
         )),
-        price,
+        price: ticket
+            .limit
+            .as_ref()
+            .map(|limit| broker_price(limit.price))
+            .transpose()?,
+        stop_price: ticket.stop_price.map(broker_price).transpose()?,
         order_leg_collection: ticket
             .legs
             .iter()
@@ -531,6 +569,45 @@ mod spread_wire_tests {
     use super::*;
 
     #[test]
+    fn stop_reconciliation_requires_the_same_known_trigger() {
+        let attempted_at = 1_900_000_000_000;
+        let entered = chrono::DateTime::from_timestamp_millis(attempted_at).unwrap();
+        let symbol = "SPXW  300118C05000000";
+        let preview = serde_json::from_value(serde_json::json!({
+            "response": {
+                "previewId":"stop-preview", "createdAt":attempted_at, "expiresAt":attempted_at + 60_000,
+                "ticket":{"symbol":"$SPX","quantity":1,"execution":"stop","stopPrice":75_000,
+                    "timeInForce":"day","legs":[{"symbol":symbol,"quantity":1,"instruction":"sellToClose"}]},
+                "strategyType":"single", "estimated":false
+            },
+            "order_type":"Stop"
+        })).unwrap();
+        let intent = Unknown {
+            id: "stop".into(),
+            attempted_at,
+            preview,
+        };
+        let base = serde_json::json!({
+            "orderId":7, "status":"AWAITING_STOP_CONDITION", "enteredTime":entered,
+            "orderType":"STOP", "duration":"DAY",
+            "orderLegCollection":[{"quantity":1,"instruction":"SELL_TO_CLOSE","instrument":{"symbol":symbol,"assetType":"OPTION"}}]
+        });
+        for (trigger, expected) in [
+            (Some(7.5), Match::Exact),
+            (Some(8.0), Match::No),
+            (None, Match::Possible),
+        ] {
+            let mut wire = base.clone();
+            wire["stopPrice"] = serde_json::json!(trigger);
+            let broker_order = serde_json::from_value(wire).unwrap();
+            assert!(
+                match_order(&intent, &broker_order) == expected,
+                "stop trigger {trigger:?}"
+            );
+        }
+    }
+
+    #[test]
     fn recognized_ratio_collar_and_roll_legs_keep_their_schwab_wire_type() {
         use api::Instruction::*;
         let leg = |contract: &str, instruction, quantity| api::OrderLeg {
@@ -570,6 +647,7 @@ mod spread_wire_tests {
                 legs,
                 quantity: 1,
                 execution: None,
+                stop_price: None,
                 limit: Some(api::OrderLimit {
                     effect: api::PriceEffect::Debit,
                     price: 10_000,
@@ -1464,11 +1542,13 @@ fn match_order(intent: &Unknown, order: &broker::Order) -> Match {
     let expected_type = match intent.preview.order_type {
         OrderType::Limit => "LIMIT",
         OrderType::Market => "MARKET",
+        OrderType::Stop => "STOP",
         OrderType::NetDebit => "NET_DEBIT",
         OrderType::NetCredit => "NET_CREDIT",
         OrderType::NetZero => "NET_ZERO",
     };
     let price = order.price.and_then(market::price);
+    let stop = order.stop_price.and_then(market::price);
     let duration = order.duration.as_deref();
     let expected_duration = broker_duration(expected.time_in_force).as_str();
     if order
@@ -1479,6 +1559,10 @@ fn match_order(intent: &Unknown, order: &broker::Order) -> Match {
             .limit
             .as_ref()
             .is_some_and(|limit| price.is_some_and(|price| price != limit.price))
+        || expected
+            .stop_price
+            .zip(stop)
+            .is_some_and(|(expected, actual)| expected != actual)
         || duration.is_some_and(|duration| duration != expected_duration)
     {
         return Match::No;
@@ -1541,6 +1625,7 @@ fn match_order(intent: &Unknown, order: &broker::Order) -> Match {
         || entered.is_none()
         || order.order_type.is_none()
         || (expected.limit.is_some() && price.is_none())
+        || (expected.stop_price.is_some() && stop.is_none())
         || duration.is_none()
     {
         possible
@@ -2055,6 +2140,7 @@ fn imported_order(order: &broker::Order) -> Option<api::OrderSummary> {
         symbol: underlying?,
         quantity: 1,
         execution: None,
+        stop_price: None,
         limit: Some(inferred.clone()),
         time_in_force: if order.duration.as_deref() == Some("GOOD_TILL_CANCEL") {
             api::TimeInForce::Gtc
@@ -2091,14 +2177,22 @@ fn imported_order(order: &broker::Order) -> Option<api::OrderSummary> {
         Some("NET_DEBIT") => api::PriceEffect::Debit,
         _ => inferred.effect,
     };
-    if order.order_type.as_deref() == Some("MARKET") {
-        ratios.execution = Some(api::OrderExecution::Market);
-        ratios.limit = None;
-    } else {
-        ratios.limit = Some(api::OrderLimit {
-            effect,
-            price: broker_price.unwrap_or(0),
-        });
+    match order.order_type.as_deref() {
+        Some("MARKET") => {
+            ratios.execution = Some(api::OrderExecution::Market);
+            ratios.limit = None;
+        }
+        Some("STOP") => {
+            ratios.execution = Some(api::OrderExecution::Stop);
+            ratios.stop_price = order.stop_price.and_then(market::price);
+            ratios.limit = None;
+        }
+        _ => {
+            ratios.limit = Some(api::OrderLimit {
+                effect,
+                price: broker_price.unwrap_or(0),
+            })
+        }
     }
     Some(api::OrderSummary {
         order_id: crate::trades::id("ord"),

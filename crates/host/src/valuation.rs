@@ -612,6 +612,7 @@ impl Drafts {
                 quantity: draft.quantity,
                 limit: Some(limit),
                 execution: None,
+                stop_price: None,
                 time_in_force: api::TimeInForce::Day,
                 legs: draft.legs,
             })?;

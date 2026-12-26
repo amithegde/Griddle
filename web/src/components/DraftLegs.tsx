@@ -53,7 +53,8 @@ function terms(order: OrderEntry): string {
   const limit = order.orderLimit;
   const at = order.orderExecution === "market"
     ? "market"
-    : known(limit, ({ price: amount, effect }) => `${limitPrice(amount)} ${effectName[effect].toLowerCase()}`);
+    : order.orderExecution === "stop" ? `stop ${order.stopPriceText || "–"}`
+      : known(limit, ({ price: amount, effect }) => `${limitPrice(amount)} ${effectName[effect].toLowerCase()}`);
   return `${known(order.quantity, String)} × ${at} · ${tifName[order.timeInForce]}`;
 }
 

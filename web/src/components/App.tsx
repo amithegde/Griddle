@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { accessDown, tokenSummary } from "../connection";
+import type { TrackedPosition } from "../api.gen";
 import type { Desk } from "../desk";
+import { terminalPosition } from "../orders";
 import { openSettings, PAGES, useBuilderPosition, usePage } from "../pages";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
@@ -13,6 +15,7 @@ import { Dialog } from "./Dialog";
 import { Jobs } from "./Jobs";
 import { Orders } from "./Orders";
 import { Positions } from "./Positions";
+import { PositionOrderDialog } from "./PositionOrderDialog";
 import { Settings } from "./Settings";
 import { Sidebar } from "./Sidebar";
 import { StrategyModal } from "./StrategyModal";
@@ -24,28 +27,42 @@ export function App({ desk }: { desk: Desk }) {
   const positionId = useBuilderPosition();
   const building = page === "builder";
   // Until the desk is on what the address names, its controls would act on another draft.
-  const attached = building && (desk.trade.positionId === positionId || desk.draftHeld);
+  const attached = building && (desk.trade.positionId === positionId || desk.draftHeld) &&
+    !(desk.position && terminalPosition(desk.position));
   const [strategies, setStrategies] = useState(false);
+  const [quickOrderId, setQuickOrderId] = useState<string | null>(null);
+  const quickOrder = quickOrderId !== null && desk.position?.positionId === quickOrderId &&
+    (page === "positions" || desk.draftHeld);
   const symbol = useRef<HTMLInputElement>(null);
   // Each symbol's strike scroll, kept while the chain view hides the line.
   const [places] = useState(() => new Map<string, number>());
   const openAccount = useCallback(() => openSettings("schwab"), []);
   const closeStrategies = useCallback(() => setStrategies(false), []);
+  const openOrder = (position: TrackedPosition) => {
+    if (desk.canStartPositionOrder && desk.openDraft(position)) setQuickOrderId(position.positionId);
+  };
+  const closeOrder = useCallback(() => {
+    if (desk.builderLocked) return;
+    desk.invalidateReview("Review closed.");
+    setQuickOrderId(null);
+  }, [desk]);
   // The strategy dialog belongs to the draft in view and does not wait for its return.
   if (strategies && (!attached || desk.trade.positionId !== positionId)) setStrategies(false);
+  if (quickOrderId !== null && !quickOrder) setQuickOrderId(null);
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         if (strategies) setStrategies(false);
         else if (desk.confirmation) desk.dismissConfirmation();
+        else if (quickOrder) closeOrder();
         else if (!building) return;
         else if (desk.reviewing) {
           desk.invalidateReview("Review closed.");
         } else if (desk.selectedLeg !== null) desk.selectLeg(null);
         return;
       }
-      if (!attached || strategies || desk.confirmation) return;
+      if (!attached || strategies || quickOrder || desk.confirmation) return;
       if (event.altKey || event.ctrlKey || event.metaKey || isTyping(event.target)) return;
       if (event.key === "/") {
         symbol.current?.focus();
@@ -62,7 +79,7 @@ export function App({ desk }: { desk: Desk }) {
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  }, [desk, strategies, building, attached]);
+  }, [desk, strategies, quickOrder, closeOrder, building, attached]);
 
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
@@ -76,7 +93,7 @@ export function App({ desk }: { desk: Desk }) {
     <>
       <div
         className="flex h-full"
-        inert={strategies || desk.confirmation !== null}
+        inert={strategies || quickOrder || desk.confirmation !== null}
       >
         <Sidebar desk={desk} page={page} openAccount={openAccount} />
         <Page
@@ -113,7 +130,7 @@ export function App({ desk }: { desk: Desk }) {
           ) : page === "settings" ? (
             <Settings desk={desk} />
           ) : page === "positions" ? (
-            <Positions desk={desk} />
+            <Positions desk={desk} addOrder={openOrder} />
           ) : page === "orders" ? (
             <Orders desk={desk} />
           ) : (
@@ -126,6 +143,9 @@ export function App({ desk }: { desk: Desk }) {
           {desk.notice.text}
         </Toast>
       )}
+      {quickOrder && desk.position && <div inert={desk.confirmation !== null}>
+        <PositionOrderDialog desk={desk} position={desk.position} close={closeOrder} />
+      </div>}
       {desk.confirmation && <Dialog desk={desk} />}
       {strategies && <StrategyModal key={desk.symbol} desk={desk} close={closeStrategies} />}
     </>

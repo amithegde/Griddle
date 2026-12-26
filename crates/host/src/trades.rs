@@ -231,6 +231,7 @@ pub(crate) async fn save_position_strategy(
     Body(input): Body<api::SavePositionStrategyRequest>,
 ) -> Result<Json<api::TrackedPosition>> {
     host.0.db.write(|tx| {
+        require_active(&position(tx, &input.position_id)?)?;
         check_strategy(tx, input.strategy_id.as_deref())?;
         tx.execute(
             "UPDATE tracked_positions SET strategy_id=?2 WHERE id=?1",
@@ -250,6 +251,23 @@ fn owner(db: &Connection, id: &str) -> Result<Option<String>> {
     .ok_or_else(|| Failure::missing("Position not found"))
 }
 
+fn terminal_position(state: api::PositionState) -> bool {
+    matches!(
+        state,
+        api::PositionState::Closed | api::PositionState::Expired | api::PositionState::Unfilled
+    )
+}
+
+/// Positions listed under Closed can be read or reconciled, but cannot accept operator changes.
+fn require_active(position: &api::TrackedPosition) -> Result<()> {
+    if terminal_position(position.state) {
+        return Err(Failure::conflict(
+            "This position is read-only because it is closed",
+        ));
+    }
+    Ok(())
+}
+
 fn compatible(
     db: &Connection,
     position: &api::TrackedPosition,
@@ -257,6 +275,7 @@ fn compatible(
     trade: api::TradeMode,
     account: Option<&str>,
 ) -> Result<()> {
+    require_active(position)?;
     if position.symbol != ticket.symbol
         || position.mode != trade
         || owner(db, &position.position_id)?.as_deref() != account
@@ -430,7 +449,12 @@ pub(crate) fn validate(
             position
                 .orders
                 .retain(|entry| !apart.contains(&entry.order.order_id));
-            position.contracts = inventory(&position.orders, Utc::now()).1;
+            let (without_batch, contracts) = inventory(&position.orders, Utc::now());
+            position.contracts = contracts;
+            // A batch can temporarily close its own position before opening other contracts.
+            if terminal_position(position.state) {
+                position.state = without_batch;
+            }
         }
         compatible(db, &position, ticket, intent.mode, account)?;
         if intent.strategy_id.is_some() && position.strategy_id != intent.strategy_id {
@@ -577,6 +601,8 @@ fn check_move(db: &Connection, order: &api::OrderSummary, target_id: &str) -> Re
     let Some(source_id) = order.position_id.as_deref().filter(|id| *id != target_id) else {
         return Ok(());
     };
+    let source = position(db, source_id)?;
+    require_active(&source)?;
     let Some(filled) = orders::confirmed_packages(order).filter(|_| orders::terminal(order.status))
     else {
         return Err(Failure::conflict(
@@ -586,7 +612,6 @@ fn check_move(db: &Connection, order: &api::OrderSummary, target_id: &str) -> Re
     if filled == 0 {
         return Ok(());
     }
-    let source = position(db, source_id)?;
     if source.orders.iter().any(|entry| {
         (!orders::terminal(entry.order.status)
             || orders::confirmed_packages(&entry.order) != Some(0))

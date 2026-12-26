@@ -1388,6 +1388,118 @@ describe("pages", () => {
     expect(desk.trade.role).toBeNull();
   });
 
+  it("reviews and submits a closing order from the position's quick ticket", async () => {
+    const setup = await ready();
+    const { api, desk } = setup;
+    api.on("GET", routes.TRACKED_POSITIONS, () => [heldPosition()]);
+    window.history.replaceState(null, "", "/#/positions");
+    const host = render(<App desk={desk} />);
+    await act(() => flush());
+    act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Add order"]')!.click());
+    const modal = host.querySelector<HTMLElement>('[role="dialog"]')!;
+    await click(modal, "Closing");
+    await act(() => analyze(setup));
+    await click(modal, "Review order");
+    expect(api.sent("POST", routes.ORDER_PREVIEW)).toMatchObject([{
+      trade: { positionId: "pos_fixture", role: "closing", mode: "paper" },
+      ticket: { legs: [{ instruction: "sellToClose" }] },
+    }]);
+    expect(api.sent("POST", routes.ORDER_SUBMIT)).toEqual([]);
+    await click(modal, "Submit order");
+    expect(api.sent("POST", routes.ORDER_SUBMIT)).toHaveLength(1);
+    expect(window.location.hash).toBe("#/positions");
+  });
+
+  for (const [purpose, label, amount, terms] of [
+    ["Profit target", "Target per spread", "150", { limit: { effect: "credit", price: 15_000 } }],
+    ["Stop loss", "Stop price (points)", "7.50", { execution: "stop", limit: null, stopPrice: 75_000 }],
+  ] as const) {
+    it(`reviews a live ${purpose.toLowerCase()} with its own price`, async () => {
+      const setup = await ready();
+      const { api, desk } = setup;
+      api.on("GET", routes.TRACKED_POSITIONS, () => [heldPosition({ mode: "live" })]);
+      api.on("POST", routes.ANALYZE, () => ({
+        ...analysis,
+        market: null,
+        limitPricing: { cashMultiplier: 100, effects: ["credit"], directionWithoutQuotes: "credit" },
+      }));
+      window.history.replaceState(null, "", "/#/positions");
+      const host = render(<App desk={desk} />);
+      await act(() => flush());
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Add order"]')!.click());
+      const modal = host.querySelector<HTMLElement>('[role="dialog"]')!;
+      await click(modal, purpose);
+      await act(() => analyze(setup));
+      const input = field(modal, label);
+      const enterPrice = () => act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, amount);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      enterPrice();
+      if (purpose === "Profit target") {
+        act(() => desk.setLegQuantity(0, 2));
+        await act(() => analyze(setup));
+        expect(input.value).toBe("");
+        expect(button(modal, "Review order").disabled).toBe(true);
+        enterPrice();
+      } else await click(modal, "GTC");
+      await click(modal, "Review order");
+      expect(api.sent("POST", routes.ORDER_PREVIEW)).toMatchObject([{
+        trade: { positionId: "pos_fixture", role: "closing", mode: "live" },
+        ticket: { ...terms, legs: [{ instruction: "sellToClose" }] },
+      }]);
+      expect(api.sent("POST", routes.ORDER_SUBMIT)).toEqual([]);
+      if (purpose === "Stop loss") {
+        api.on("POST", routes.ORDER_SUBMIT, () => ({ order: order({ status: "rejected", submissionState: "rejected" }) }));
+        await click(modal, "Submit live order");
+        await click(modal, "New order");
+        expect(field(modal, label).value).toBe(amount);
+        expect(button(modal, "GTC").ariaPressed).toBe("true");
+      }
+    });
+  }
+
+  it("lets an unknown quick order be closed and found again in the Builder", async () => {
+    const setup = await ready();
+    const { api, desk } = setup;
+    api.on("GET", routes.TRACKED_POSITIONS, () => [heldPosition({ mode: "live" })]);
+    api.on("POST", routes.ORDER_SUBMIT, () => { throw new HostError("Timed out"); });
+    window.history.replaceState(null, "", "/#/positions");
+    const host = render(<App desk={desk} />);
+    await act(() => flush());
+    act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Add order"]')!.click());
+    const modal = host.querySelector<HTMLElement>('[role="dialog"]')!;
+    await click(modal, "Closing");
+    await act(() => analyze(setup));
+    await click(modal, "Review order");
+    await click(modal, "Submit live order");
+    expect(modal.querySelector('[role="alert"]')?.textContent).toContain("Status unknown");
+    act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    await visit("#/builder");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Status unknown");
+    expect(api.sent("POST", routes.ORDER_SUBMIT)).toHaveLength(1);
+  });
+
+  it("shows the orders and settings of a closed position without offering edits", async () => {
+    const { api, desk } = await ready();
+    const closed = heldPosition({ name: "Finished close", state: "closed", contracts: [] });
+    api.on("GET", routes.TRACKED_POSITIONS, () => [closed]);
+    window.history.replaceState(null, "", "/#/positions?positionId=pos_fixture");
+    const host = render(<App desk={desk} />);
+    await act(() => flush());
+    const row = host.querySelector<HTMLElement>('[aria-label="Finished close"]')!;
+    expect(row.querySelector('a[href^="#/builder?"], button[aria-label="Add order"]')).toBeNull();
+    expect(row.querySelector('article[data-order="order-open"]')).not.toBeNull();
+    await click(row, "Settings");
+    expect(row.textContent).toContain("Strategy");
+    expect(row.querySelector("select")).toBeNull();
+    await visit("#/builder?positionId=pos_fixture");
+    await act(() => flush());
+    expect(host.textContent).toContain("This position is read-only because it is closed.");
+    expect(host.querySelector('aside[aria-label="Position and order"]')).toBeNull();
+  });
+
   it("filters the positions by state, mode and name", async () => {
     const { api, desk } = await ready();
     const closed = position({ positionId: "pos_closed", name: "Finished", state: "closed", mode: "live" });

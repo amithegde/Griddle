@@ -137,6 +137,41 @@ async fn a_batch_with_a_stale_market_review_sends_no_orders() {
 }
 
 #[tokio::test]
+async fn a_paper_adjustment_batch_can_close_one_contract_then_open_another() {
+    let fixture = Fixture::new().await;
+    let app = fixture.router(&fixture.host().await);
+    let strategy_id = strategy(&app, &fixture).await;
+    let opening = ok(
+        &app,
+        review(
+            &fixture,
+            json!([order(SYMBOL, "buyToOpen", 100_000)]),
+            &json!({"mode":"paper","strategyId":strategy_id}),
+        ),
+    )
+    .await;
+    let position = ok(&app, send_batch(&fixture, &opening, "opening")).await;
+    let tickets = json!([
+        order(SYMBOL, "sellToClose", 90_000),
+        order(CALENDAR_BACK, "buyToOpen", 120_000),
+    ]);
+    let adjustment = ok(
+        &app,
+        review(
+            &fixture,
+            tickets,
+            &json!({"mode":"paper","positionId":position["positionId"]}),
+        ),
+    )
+    .await;
+    let booked = ok(&app, send_batch(&fixture, &adjustment, "adjustment")).await;
+    assert_eq!(kinds(&booked), ["paper", "paper"]);
+    let positions = tracked(&app, &fixture).await;
+    assert_eq!(positions[0]["state"], "open");
+    assert_eq!(positions[0]["contracts"][0]["symbol"], CALENDAR_BACK);
+}
+
+#[tokio::test]
 async fn a_live_batch_is_sent_in_order_and_stops_at_the_first_refusal() {
     let fixture = Fixture::new().await;
     fixture.mock.many_orders.store(true, Ordering::SeqCst);

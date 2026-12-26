@@ -74,7 +74,7 @@ export function OrderRow({ order, detail, role, context, actions, now, startsOpe
         </div>
       </div>
       <dl className="flex gap-6">
-        <Metric name={price?.filled ? "Fill per unit" : "Limit per unit"} value={price?.text ?? UNKNOWN} className="w-28" />
+        <Metric name={price?.filled ? "Fill per unit" : ticket.execution === "stop" ? "Stop price" : "Limit per unit"} value={price?.text ?? UNKNOWN} className="w-28" />
         <Metric name="Total" value={known(cash, (cents) => money(Math.abs(cents)))}
           note={cash === null || cash === 0 ? undefined : cash > 0 ? "paid" : "received"} className="w-20" />
       </dl>

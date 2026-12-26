@@ -312,7 +312,7 @@ symbol: string, expiration: Expiration, strike: number, right: OptionRight, mult
 
 export type OptionRight = "call" | "put";
 
-export type OrderExecution = "limit" | "market";
+export type OrderExecution = "limit" | "market" | "stop";
 
 export type OrderFill = { fillId: string | null, symbol: string | null, instruction: Instruction | null,
 /**
@@ -406,9 +406,13 @@ export type OrderTicket = { symbol: string, legs: Array<OrderLeg>,
  */
 quantity: number,
 /**
- * Required for a limit order and absent for a market order.
+ * Required for a limit order. Market and stop orders omit it.
  */
 limit: OrderLimit | null,
+/**
+ * The option premium that triggers a single-leg stop, in fixed-point units.
+ */
+stopPrice?: number | null,
 /**
  * Omission means limit, including for old stored tickets.
  */

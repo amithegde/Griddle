@@ -43,6 +43,7 @@ import { Field, Input, Select } from "../ui/Field";
 import { Facts, Metric } from "../ui/Figures";
 import { Segmented, type Option } from "../ui/Segmented";
 import { Tabs } from "../ui/Tabs";
+import { cx } from "../ui/tone";
 import { AssignForm, CancelAction, LedgerMessages, StrategyOptions } from "./LedgerParts";
 import { OrderRow } from "./OrderRow";
 import { PositionPayoff } from "./PositionPayoff";
@@ -110,7 +111,7 @@ const SORTS: Record<Sort, (a: TrackedPosition, b: TrackedPosition) => number> = 
     (b.summary.profitLossCents ?? -Infinity) - (a.summary.profitLossCents ?? -Infinity) || 0,
 };
 
-export function Positions({ desk }: { desk: Desk }) {
+export function Positions({ desk, addOrder }: { desk: Desk; addOrder: (position: TrackedPosition) => void }) {
   const ledger = useLedger(desk);
   const { book } = ledger;
   const focusedId = usePositionFocus();
@@ -206,6 +207,7 @@ export function Positions({ desk }: { desk: Desk }) {
       </div>}
     </Card>
     {shown.map((position) => <PositionRow key={position.positionId} desk={desk} ledger={ledger} position={position}
+      addOrder={() => addOrder(position)}
       open={focusedId !== null || open.has(position.positionId)}
       toggle={focusedId ? undefined : () => toggle(position.positionId)} />)}
     {book && shown.length === 0 && <Card>
@@ -291,20 +293,22 @@ function Unassigned({ desk, ledger }: { desk: Desk; ledger: Ledger }) {
 
 type Panel = "orders" | "payoff" | "prices" | "settings";
 
-function PositionRow({ desk, ledger, position, open, toggle }: {
+function PositionRow({ desk, ledger, position, open, toggle, addOrder }: {
   desk: Desk;
   ledger: Ledger;
   position: TrackedPosition;
   open: boolean;
   /** Missing when the page is about this position alone. */
   toggle?: () => void;
+  addOrder: () => void;
 }) {
   const [drop, setDrop] = useState(false);
   const [panel, setPanel] = useState<Panel>("orders");
   const { summary, contracts } = position;
   const working = position.orders.filter(({ order }) => workingOrder(order));
   const strategy = ledger.book?.strategies.find((each) => each.strategyId === position.strategyId);
-  const canDrop = (types: readonly string[]) => !ledger.busy && types.includes(DRAGGED);
+  const readOnly = terminalPosition(position);
+  const canDrop = (types: readonly string[]) => !readOnly && !ledger.busy && types.includes(DRAGGED);
   const held = contracts?.filter((contract) => contract.closingLeg && contract.contract) ?? [];
   const closing = closingPicks(position);
   const close = () => {
@@ -325,7 +329,7 @@ function PositionRow({ desk, ledger, position, open, toggle }: {
     summary.openedAt === null ? `Created ${time(position.createdAt)}` : `Opened ${time(summary.openedAt)}`,
     summary.closedAt !== null && `Closed ${time(summary.closedAt)}`,
   ].filter(Boolean);
-  return <Card label={position.name} className={drop ? "inset-ring-2 inset-ring-accent" : undefined}
+  return <Card label={position.name} className={cx(open && "border-line-strong", drop && "inset-ring-2 inset-ring-accent")}
     onDragOver={(event) => {
       if (canDrop(event.dataTransfer.types)) { event.preventDefault(); setDrop(true); }
     }}
@@ -336,9 +340,9 @@ function PositionRow({ desk, ledger, position, open, toggle }: {
       event.preventDefault();
       setDrop(false);
       const id = event.dataTransfer.getData(DRAGGED);
-      if (id && !ledger.busy) void ledger.assign(id, position.positionId, null);
+      if (id && canDrop(event.dataTransfer.types)) void ledger.assign(id, position.positionId, null);
     }}>
-    <div className="grid items-center gap-x-6 gap-y-2 py-2.5 pr-3 pl-2 @3xl:grid-cols-[minmax(0,1fr)_auto] @5xl:grid-cols-[minmax(0,1fr)_auto_auto]">
+    <div className={cx("grid items-center gap-x-6 gap-y-2 py-2.5 pr-3 pl-2 @3xl:grid-cols-[minmax(0,1fr)_auto] @5xl:grid-cols-[minmax(0,1fr)_auto_auto]", open && "bg-raised")}>
       <div className="flex min-w-0 items-center gap-2">
         {toggle && <IconButton icon="right" label={`${open ? "Collapse" : "Expand"} ${position.name}`} aria-expanded={open}
           className="transition-transform motion-reduce:transition-none aria-expanded:rotate-90" onClick={toggle} />}
@@ -349,23 +353,25 @@ function PositionRow({ desk, ledger, position, open, toggle }: {
             <Badge tone={stateTones[position.state]}>{title(position.state)}</Badge>
             <Badge tone={modeTone(position.mode)}>{title(position.mode)}</Badge>
             {working.length > 0 && <Badge tone="warn">{working.length} working</Badge>}
-            {desk.hasDraft(position.positionId) && <Badge tone="accent" title="Legs in the builder that were not sent">Draft order</Badge>}
+            {!readOnly && desk.hasDraft(position.positionId) && <Badge tone="accent" title="Legs in the builder that were not sent">Draft order</Badge>}
           </div>
           <p className="mt-0.5 text-sm text-muted">{facts.join(" · ")}</p>
         </div>
       </div>
       <Metrics position={position} />
-      <div className="flex justify-end gap-1.5 @3xl:col-span-2 @5xl:col-span-1 @5xl:min-w-48">
+      {!readOnly && <div className="flex flex-wrap justify-end gap-1.5 @3xl:col-span-2 @5xl:col-span-1">
         {held.length > 0 && <Button disabled={!desk.canStartPositionOrder || closing.length > MAX_ORDERS}
           title={closing.length > MAX_ORDERS ? `This takes more than ${MAX_ORDERS} orders. Close one order at a time.`
             : closing.length > 1 ? `Builds ${closing.length} closing orders to review together` : "Builds a closing order to review"}
           onClick={close}>Close all</Button>}
         <ButtonLink variant="soft" icon="builder" href={builderHref(position.positionId)}
-          title="Show its orders and payoff, and add an order">Add order</ButtonLink>
-      </div>
+          title="Open the position in the Builder">Build order</ButtonLink>
+        <Button icon="plus" aria-label="Add order" disabled={!desk.canStartPositionOrder} onClick={addOrder}>Order</Button>
+      </div>}
     </div>
-    {open && <>
-      <div className="flex flex-wrap items-center gap-x-4 border-t border-line pr-3 pl-6">
+    {open && <div className="border-t border-line-strong bg-canvas p-2 @3xl:px-3">
+      <div className="min-w-0 border border-line bg-surface">
+      <div className="flex flex-wrap items-center gap-x-4 pr-3 pl-6">
         <Tabs label={`${position.name} details`} value={panel} onChange={setPanel} tabs={[
           { value: "orders", name: "Orders", note: count },
           { value: "payoff", name: "Payoff" },
@@ -378,7 +384,8 @@ function PositionRow({ desk, ledger, position, open, toggle }: {
         : panel === "payoff" ? <div className="flex min-h-40 flex-col border-t border-line"><PositionPayoff desk={desk} position={position} /></div>
         : panel === "prices" ? <div className="flex min-h-40 flex-col border-t border-line"><PriceHistory desk={desk} positionId={position.positionId} /></div>
         : <Settings desk={desk} ledger={ledger} position={position} />}
-    </>}
+      </div>
+    </div>}
   </Card>;
 }
 
@@ -441,7 +448,7 @@ function Contents({ desk, ledger, position }: { desk: Desk; ledger: Ledger; posi
       This position already has a working closing order.
     </p>}
     {sorted.map((entry) => <OrderRow key={entry.order.orderId} order={entry.order} detail={entry} role={entry.role} now={desk.now()}
-      actions={<>
+      actions={!terminalPosition(position) && <>
         <CancelAction desk={desk} order={entry.order} cancel={ledger.cancel} />
         {entry.closingLegs.length > 0 && orders.length > 1 && <Button variant="soft" disabled={!desk.canStartPositionOrder}
           title="Builds an order that closes what is still held of this one" onClick={() => closeOrder(entry)}>Close legs</Button>}
@@ -453,7 +460,8 @@ function Contents({ desk, ledger, position }: { desk: Desk; ledger: Ledger; posi
 function Settings({ desk, ledger, position }: { desk: Desk; ledger: Ledger; position: TrackedPosition }) {
   const roles = (role: OrderRole) => position.orders.filter((entry) => entry.role === role).length;
   return <div className="grid gap-x-8 gap-y-3 border-t border-line px-8 py-3 @3xl:grid-cols-2">
-    <Field label="Strategy" hint="Groups this position with others that trade the same plan." className="max-w-sm">
+    {terminalPosition(position) ? <Facts facts={[["Strategy", ledger.book?.strategies.find((strategy) => strategy.strategyId === position.strategyId)?.name ?? "Unassigned"]]} />
+      : <Field label="Strategy" hint="Groups this position with others that trade the same plan." className="max-w-sm">
       <Select value={position.strategyId ?? ""} disabled={ledger.busy}
         onChange={(event) => {
           const request: SavePositionStrategyRequest = { positionId: position.positionId, strategyId: event.target.value || null };
@@ -463,7 +471,7 @@ function Settings({ desk, ledger, position }: { desk: Desk; ledger: Ledger; posi
         }}>
         <StrategyOptions strategies={ledger.book?.strategies ?? []} />
       </Select>
-    </Field>
+    </Field>}
     <div className="max-w-sm"><Facts facts={[
       ["Created", time(position.createdAt)],
       ["Opening orders", String(roles("opening"))],

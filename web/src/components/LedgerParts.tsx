@@ -4,7 +4,7 @@ import { useState } from "react";
 import type { OrderRole, OrderSummary, Strategy, TrackedPosition } from "../api.gen";
 import type { Desk } from "../desk";
 import { title } from "../format";
-import { ROLES } from "../orders";
+import { ROLES, terminalPosition } from "../orders";
 import { pageHref } from "../pages";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
@@ -41,7 +41,7 @@ export function AssignForm({ order, positions, busy, assign }: {
 }) {
   const [target, setTarget] = useState("");
   const [role, setRole] = useState<OrderRole | null>(null);
-  const eligible = positions.filter((position) => position.mode === order.tradeMode && position.symbol === order.ticket.symbol);
+  const eligible = positions.filter((position) => !terminalPosition(position) && position.mode === order.tradeMode && position.symbol === order.ticket.symbol);
   if (!eligible.length) return <p className="mx-3 mb-3 ml-9 rounded-md bg-raised px-3 py-2 text-sm text-secondary">
     No {order.tradeMode} position in {order.ticket.symbol}. <a href={pageHref("positions")} className="text-accent underline">Create a position</a>
   </p>;

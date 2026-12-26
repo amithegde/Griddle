@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 import { HostError } from "../api";
 import { routes, type TrackedPosition } from "../api.gen";
 import type { Desk } from "../desk";
-import { pageHref } from "../pages";
+import { terminalPosition } from "../orders";
+import { pageHref, positionHref } from "../pages";
 import { Button, ButtonLink } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { Card, CardHeader, Empty } from "../ui/Card";
@@ -36,7 +37,8 @@ export function BuilderPage({ desk, positionId, places }: {
       (positions) => {
         if (!active) return;
         const position = positions.find((each) => each.positionId === positionId);
-        if (position) desk.openDraft(position);
+        if (position && terminalPosition(position)) setFailure("This position is read-only because it is closed.");
+        else if (position) desk.openDraft(position);
         else setFailure("This position could not be found.");
       },
       (error: unknown) => {
@@ -47,6 +49,11 @@ export function BuilderPage({ desk, positionId, places }: {
     return () => { active = false; };
   }, [desk, positionId, waiting, connected]);
 
+  if (attached && !held && desk.ticket.kind === "editing" && desk.position && terminalPosition(desk.position)) {
+    return <Card><Empty className="flex-col gap-2">This position is read-only because it is closed.
+      <ButtonLink href={positionHref(desk.position.positionId)}>View position</ButtonLink>
+    </Empty></Card>;
+  }
   if (attached) return <Builder desk={desk} places={places} />;
   if (held) {
     return <>

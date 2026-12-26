@@ -414,6 +414,7 @@ mod tests {
             quantity: 1,
             limit: None,
             execution: None,
+            stop_price: None,
             time_in_force: api::TimeInForce::Day,
             legs: legs
                 .iter()

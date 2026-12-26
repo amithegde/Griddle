@@ -54,6 +54,7 @@ import { MAX_LEGS, MAX_ORDERS, OrderEntry, type Leg, type LimitUnit } from "./en
 import { legTitle, limitPrice, marketDate, parseQuantity, symbolName, time, title } from "./format";
 import { JobsBoard } from "./jobs";
 import type { Measure } from "./measure";
+import { terminalPosition } from "./orders";
 import type { Pick } from "./strategies";
 
 export type { Leg, LimitUnit, OrderEntry } from "./entry";
@@ -779,6 +780,7 @@ export class Desk {
 
   /** Old quotes can support an indicative market review or a limit the user has set. */
   private canReview(order: OrderEntry): boolean {
+    if (order.orderExecution === "stop") return true;
     if (this.quotesOld(order)) return order.orderExecution === "market" || order.limitEdited;
     return this.tradingFeed;
   }
@@ -1689,6 +1691,7 @@ export class Desk {
     const before = JSON.stringify(this.position?.contracts);
     this.position = position;
     this.positionError = null;
+    if (terminalPosition(position)) this.invalidateReview("This position is read-only because it is closed.");
     if (this.trade.strategyId !== position.strategyId) {
       this.trade = { ...this.trade, strategyId: position.strategyId };
       this.invalidateReview("The position's strategy changed.");
@@ -1794,6 +1797,12 @@ export class Desk {
 
   /** Why an order cannot be reviewed, or null. */
   private orderReason(order: OrderEntry): string | null {
+    if (order.orderExecution === "stop") {
+      if (!this.stopAvailable(order)) return "A stop requires one closing option leg in a live position.";
+      if (this.moving) return "Wait for the leg expiration to load.";
+      if (order.quantity === null) return "Enter a positive quantity.";
+      return order.ticket(this.symbol) ? null : "Enter a positive stop price.";
+    }
     const atMarket = order.orderExecution === "market";
     if (!this.canReview(order)) {
       if (!this.quotesOld(order)) return "Wait for current quotes.";
@@ -1811,6 +1820,7 @@ export class Desk {
 
   get reviewReason(): string | null {
     if (!this.health) return "Reconnect to the local host.";
+    if (this.position && terminalPosition(this.position)) return "This position is read-only because it is closed.";
     const { placed } = this;
     if (this.allLegs.length === 0) return "Add at least one leg.";
     if (placed.length === 0) return "Include at least one leg.";
@@ -1862,6 +1872,7 @@ export class Desk {
    * leaves is kept, and the one last left there comes back.
    */
   openDraft(position: TrackedPosition | null): boolean {
+    if (position && terminalPosition(position)) return false;
     const positionId = position?.positionId ?? null;
     if (this.trade.positionId === positionId) {
       if (position) this.applyPosition(position);
@@ -1949,7 +1960,7 @@ export class Desk {
 
   /** Makes the order being drafted without a position the next order of one. */
   moveDraftTo(position: TrackedPosition): boolean {
-    if (this.trade.positionId || this.draftHeld) return false;
+    if (this.trade.positionId || this.draftHeld || terminalPosition(position)) return false;
     if (position.mode !== this.trade.mode || position.symbol !== this.symbol) return false;
     this.invalidateReview("The position changed.");
     this.drafts.delete(position.positionId);
@@ -2001,6 +2012,26 @@ export class Desk {
     this.ticketChanged("The limit changed.");
   }
 
+  stopAvailable(order: OrderEntry): boolean {
+    const [leg] = order.includedLegs;
+    return this.trade.positionId !== null && this.trade.mode === "live" &&
+      order.includedLegs.length === 1 && leg !== undefined && leg.order.instruction.endsWith("Close");
+  }
+
+  setStopPrice(text: string): void {
+    this.order.stopPriceText = text;
+    this.ticketChanged("The stop price changed.");
+  }
+
+  /** Starts a target with an explicit price. A quote must never supply its limit. */
+  setProfitTarget(enabled: boolean): void {
+    this.order.profitTarget = enabled;
+    if (enabled) {
+      this.order.orderExecution = "limit";
+      this.setLimit("");
+    }
+  }
+
   applyPreset(limit: OrderLimit): void {
     this.order.limitEdited = true;
     this.order.manualEffect = limit.effect;
@@ -2046,7 +2077,9 @@ export class Desk {
   setOrderExecution(execution: OrderExecution): void {
     if (this.order.orderExecution === execution) return;
     this.order.orderExecution = execution;
+    if (execution !== "limit") this.order.profitTarget = false;
     if (execution === "market") this.order.timeInForce = "day";
+    if (execution === "stop" && this.trade.positionId) this.trade = { ...this.trade, role: "closing" };
     this.ticketChanged("The order type changed.");
   }
 
@@ -2058,7 +2091,9 @@ export class Desk {
 
   private legsChanged(reason: string, order = this.order): void {
     if (order.legs.length === 0) order.orderExecution = "limit";
-    order.limitEdited = false;
+    order.stopPriceText = "";
+    order.limitEdited = order.profitTarget;
+    if (order.profitTarget) order.limitText = "";
     order.manualEffect = null;
     order.forgetMarket();
     this.ticketChanged(reason);
@@ -2289,7 +2324,7 @@ export class Desk {
     // Orders not sent keep their terms.
     if (batch) return;
     const { order } = this;
-    if (this.trade.positionId) order.timeInForce = "day";
+    if (this.trade.positionId && order.orderExecution !== "stop" && !order.profitTarget) order.timeInForce = "day";
     if (order.orderExecution === "market") {
       order.orderExecution = "limit";
       order.limitEdited = false;

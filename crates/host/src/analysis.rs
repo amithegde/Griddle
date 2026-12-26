@@ -89,22 +89,45 @@ pub(crate) fn normalize(mut ticket: api::OrderTicket) -> Result<Ticket> {
             instruction: instruction(leg.instruction),
         });
     }
-    let limit = match (&ticket.limit, ticket.is_market()) {
-        (Some(limit), false) => limit.clone(),
-        (None, true) if ticket.time_in_force == api::TimeInForce::Day => {
-            classification_limit(&ticket.legs)
-        }
-        (None, true) => {
+    if !ticket.is_stop() && ticket.stop_price.is_some() {
+        return Err(Failure::invalid(
+            "Only a stop order can specify a stop price",
+        ));
+    }
+    let limit = if ticket.is_stop() {
+        let Some(price) = ticket.stop_price.filter(|price| {
+            *price > 0
+                && price % tick == 0
+                && ticket.limit.is_none()
+                && ticket.legs.len() == 1
+                && crate::trades::close_leg(ticket.legs[0].instruction)
+        }) else {
             return Err(Failure::invalid(
-                "A market order must use Day time in force",
+                "A stop requires one closing option leg and a valid stop price",
             ));
+        };
+        api::OrderLimit {
+            price,
+            ..classification_limit(&ticket.legs)
         }
-        (Some(_), true) => {
-            return Err(Failure::invalid(
-                "A market order cannot specify a limit price",
-            ));
+    } else {
+        match (&ticket.limit, ticket.is_market()) {
+            (Some(limit), false) => limit.clone(),
+            (None, true) if ticket.time_in_force == api::TimeInForce::Day => {
+                classification_limit(&ticket.legs)
+            }
+            (None, true) => {
+                return Err(Failure::invalid(
+                    "A market order must use Day time in force",
+                ));
+            }
+            (Some(_), true) => {
+                return Err(Failure::invalid(
+                    "A market order cannot specify a limit price",
+                ));
+            }
+            (None, false) => return Err(Failure::invalid("A limit order requires a limit price")),
         }
-        (None, false) => return Err(Failure::invalid("A limit order requires a limit price")),
     };
     let normalized = core::normalize_order(&legs, price_effect(limit.effect), limit.price, tick)
         .map_err(|_| Failure::invalid("Invalid order legs, price or direction"))?;
@@ -217,6 +240,7 @@ pub(crate) async fn analyze(
         quantity: request.quantity,
         time_in_force: api::TimeInForce::Day,
         execution: None,
+        stop_price: None,
         limit: Some(
             request
                 .limit
@@ -299,6 +323,7 @@ pub(crate) fn holdings(symbol: &str, contracts: &[api::NetContract]) -> Option<T
         quantity: 1,
         limit: None,
         execution: None,
+        stop_price: None,
         time_in_force: api::TimeInForce::Day,
         legs,
     };
@@ -564,7 +589,10 @@ pub(crate) async fn evaluate(
     } else {
         ticket.api.limit.as_ref().filter(|_| priced)
     };
-    let entry = if let Cost::Paid(cash) = cost {
+    let entry = if ticket.api.is_stop() {
+        // Its quote can inform the trigger warning, but provides no estimate of the future fill.
+        Ok(None)
+    } else if let Cost::Paid(cash) = cost {
         Ok(cash)
     } else if let Some(limit) = entry_price {
         cash_at(limit)
@@ -1159,6 +1187,7 @@ mod tests {
             quantity: 3,
             limit: None,
             execution: None,
+            stop_price: None,
             time_in_force: api::TimeInForce::Day,
             legs: legs.into(),
         };
@@ -1213,6 +1242,7 @@ mod tests {
                 quantity: 1,
                 limit: Some(classification_limit(&legs)),
                 execution: None,
+                stop_price: None,
                 time_in_force: api::TimeInForce::Day,
                 legs,
             })

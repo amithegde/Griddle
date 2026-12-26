@@ -359,6 +359,31 @@ fn preview_and_analyze_forward_padded_and_compact_legs() {
     );
     assert_eq!(request.body, json!({"ticket": disk_ticket, "trade": paper}));
 
+    let mut stop_ticket = disk_ticket;
+    stop_ticket["execution"] = json!("stop");
+    stop_ticket["limit"] = Value::Null;
+    stop_ticket["stopPrice"] = json!(75_000);
+    stop_ticket["legs"][0]["instruction"] = json!("sellToClose");
+    std::fs::write(&path, stop_ticket.to_string()).unwrap();
+    let (_, request) = run(
+        &config,
+        &[
+            "order",
+            "preview",
+            "--ticket",
+            path.to_str().unwrap(),
+            "--mode",
+            "live",
+            "--position-id",
+            "pos_live",
+        ],
+        json!({}),
+    );
+    assert_eq!(
+        request.body,
+        json!({"ticket":stop_ticket,"trade":{"mode":"live","role":null,"positionId":"pos_live","strategyId":null}})
+    );
+
     let (addr, server) = mock_server("200 OK", String::new(), "{}");
     let mut child = config
         .cli(

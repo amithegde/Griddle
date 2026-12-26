@@ -41,6 +41,8 @@ export class OrderEntry {
   manualEffect: PriceEffect | null = null;
   timeInForce: TimeInForce = "day";
   orderExecution: OrderExecution = "limit";
+  profitTarget = false;
+  stopPriceText = "";
   packageMarket: PackageMarket | null = null;
   limitPricing: LimitPricing | null = null;
   /** Of this order alone, and only while it fits the terms above. */
@@ -114,6 +116,7 @@ export class OrderEntry {
 
   /** What the whole order would cost now. Negative is a credit. */
   get cost(): number | null {
+    if (this.orderExecution === "stop") return null;
     if (this.orderExecution === "market") return this.analysis?.naturalDebitCents ?? null;
     if (this.limitEdited && !this.orderLimit) return null;
     return this.analysis?.netDebitCents ?? null;
@@ -121,15 +124,17 @@ export class OrderEntry {
 
   ticket(symbol: string): OrderTicket | null {
     const { quantity } = this;
-    const market = this.orderExecution === "market";
-    const limit = market ? null : this.orderLimit;
-    if (quantity === null || (!market && limit === null)) return null;
+    const limit = this.orderExecution === "limit" ? this.orderLimit : null;
+    const stopPrice = this.orderExecution === "stop" ? parsePrice(this.stopPriceText) : null;
+    if (quantity === null || (this.orderExecution === "limit" && limit === null) ||
+      (this.orderExecution === "stop" && (stopPrice === null || stopPrice <= 0))) return null;
     return {
       symbol,
       legs: this.includedLegs.map((leg) => leg.order),
       quantity,
       limit,
-      ...(market && { execution: "market" as const }),
+      ...(this.orderExecution !== "limit" && { execution: this.orderExecution }),
+      ...(stopPrice !== null && { stopPrice }),
       timeInForce: this.timeInForce,
     };
   }

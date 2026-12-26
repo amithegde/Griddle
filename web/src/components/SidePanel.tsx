@@ -15,7 +15,11 @@ import { PositionLegs } from "./PositionLegs";
 import { OrderMode, PositionRole, TradeFields } from "./TradeFields";
 
 /** The legs and their orders, beside the builder and in view while it scrolls. */
-export function SidePanel({ desk, className }: { desk: Desk; className?: string }) {
+export function SidePanel({ desk, className, profitTarget = false }: {
+  desk: Desk;
+  className?: string;
+  profitTarget?: boolean;
+}) {
   const { kind } = desk.ticket;
   const review = kind === "review" || kind === "batchReview";
   const several = desk.orders.length > 1;
@@ -28,7 +32,7 @@ export function SidePanel({ desk, className }: { desk: Desk; className?: string 
       aria-label="Position and order"
       className={cx("flex min-h-0 flex-col gap-gutter", className)}
     >
-      {desk.trade.positionId && (
+      {desk.trade.positionId && !profitTarget && desk.order.orderExecution !== "stop" && (
         <Card label="Position orders" className="flex max-h-[26%] shrink-0 flex-col overflow-hidden">
           <CardHeader title="Position orders" note={desk.position?.orders.length} />
           {desk.positionError && (
@@ -51,7 +55,7 @@ export function SidePanel({ desk, className }: { desk: Desk; className?: string 
           title={several ? "New orders" : desk.trade.positionId ? "New order" : "Legs"}
           note={several ? desk.orders.length : desk.legs.length}
         >
-          <Button
+          {!profitTarget && <Button
             variant="soft"
             icon="plus"
             title="Start another order. All of them are charted, reviewed and sent together."
@@ -59,7 +63,7 @@ export function SidePanel({ desk, className }: { desk: Desk; className?: string 
             onClick={() => desk.addOrder()}
           >
             Order
-          </Button>
+          </Button>}
           <Button
             variant="soft"
             disabled={desk.builderLocked || desk.allLegs.length === 0}
@@ -77,18 +81,18 @@ export function SidePanel({ desk, className }: { desk: Desk; className?: string 
           )}
         </CardHeader>
         <div className="flex min-h-0 flex-1 flex-col gap-2 px-3 pb-3">
-          <Ticket desk={desk} />
+          <Ticket desk={desk} profitTarget={profitTarget} />
         </div>
       </Card>
     </aside>
   );
 }
 
-function Ticket({ desk }: { desk: Desk }) {
+function Ticket({ desk, profitTarget }: { desk: Desk; profitTarget: boolean }) {
   const ticket = desk.ticket;
   switch (ticket.kind) {
     case "editing":
-      return <Edit desk={desk} />;
+      return <Edit desk={desk} profitTarget={profitTarget} />;
     case "previewing":
       return <p role="status">Preparing review…</p>;
     case "sending":
@@ -119,10 +123,12 @@ function Ticket({ desk }: { desk: Desk }) {
   }
 }
 
-function Edit({ desk }: { desk: Desk }) {
+function Edit({ desk, profitTarget }: { desk: Desk; profitTarget: boolean }) {
   const { order, cost, placed } = desk;
   const reason = desk.reviewReason;
   const atMarket = order.orderExecution === "market";
+  const stop = order.orderExecution === "stop";
+  const canStop = desk.stopAvailable(order);
   const several = placed.length > 1;
   const estimated = placed.some((each) => each.orderExecution === "market");
   return (
@@ -137,19 +143,27 @@ function Edit({ desk }: { desk: Desk }) {
             onChange={(event) => desk.setQuantity(event.target.value)}
           />
         </Field>
-        <div className="flex items-center justify-between gap-2">
+        {!profitTarget && <div className="flex items-center justify-between gap-2">
           <span className="text-sm text-secondary">Order type</span>
           <Segmented
             label="Order type"
             value={order.orderExecution}
-            options={[{ value: "limit", name: "Limit" }, { value: "market", name: "Market" }]}
+            options={[
+              { value: "limit", name: "Limit" }, { value: "market", name: "Market" },
+              ...(canStop || stop ? [{ value: "stop" as const, name: "Stop" }] : []),
+            ]}
             onChange={(execution) => desk.setOrderExecution(execution)}
           />
-        </div>
+        </div>}
         {atMarket ? (
           <p className="text-xs text-muted">Market orders use Day. The fill can differ from the quote.</p>
+        ) : stop ? (
+          <Field label="Stop price (points)" inline>
+            <Input className="max-w-24 text-right" inputMode="decimal" value={order.stopPriceText}
+              onChange={(event) => desk.setStopPrice(event.target.value)} />
+          </Field>
         ) : (
-          <LimitFields desk={desk} />
+          <LimitFields desk={desk} profitTarget={profitTarget} />
         )}
         <div className="flex items-center justify-between gap-2">
           <span className="text-sm text-secondary">Time in force</span>
@@ -162,7 +176,7 @@ function Edit({ desk }: { desk: Desk }) {
         </div>
         {desk.trade.positionId ? (
           // The host tells the role of each of several orders from its legs.
-          !several && <PositionRole desk={desk} />
+          !several && !profitTarget && !stop && <PositionRole desk={desk} />
         ) : (
           <TradeFields key={desk.trade.mode} desk={desk} />
         )}
@@ -172,14 +186,14 @@ function Edit({ desk }: { desk: Desk }) {
           </Callout>
         )}
       </div>
-      <div className="flex justify-between gap-2 border-t border-line pt-2 text-sm">
+      {!stop && <div className="flex justify-between gap-2 border-t border-line pt-2 text-sm">
         <span className="text-secondary">
           {estimated ? "Estimated " : "Net "}
           {cost !== null && cost < 0 ? "credit" : "debit"}
           {several && ` of ${placed.length} orders`}
         </span>
         <strong>{known(cost, (cents) => money(Math.abs(cents)))}</strong>
-      </div>
+      </div>}
       <Button
         variant="primary"
         size="lg"
@@ -193,7 +207,7 @@ function Edit({ desk }: { desk: Desk }) {
   );
 }
 
-function LimitFields({ desk }: { desk: Desk }) {
+function LimitFields({ desk, profitTarget }: { desk: Desk; profitTarget: boolean }) {
   const { order } = desk;
   const market = order.packageMarket;
   const limit = order.orderLimit;
@@ -211,7 +225,7 @@ function LimitFields({ desk }: { desk: Desk }) {
     <>
       <div className="flex items-center justify-between gap-2">
         <label htmlFor="limit" className="text-sm text-secondary">
-          Limit per spread
+          {profitTarget ? "Target per spread" : "Limit per spread"}
         </label>
         <span className="grid shrink-0 grid-cols-[7.5rem_5.5rem] items-center gap-1.5">
           <Select

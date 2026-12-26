@@ -105,6 +105,12 @@ function placement(desk: Desk, { trade }: OrderPreviewResponse, several: boolean
 function orderFacts(preview: OrderPreviewResponse): Fact[] {
   const { ticket } = preview;
   const atMarket = ticket.execution === "market";
+  if (ticket.execution === "stop") return [
+    ["Order type", "Stop loss"],
+    ["Contracts", String(ticket.quantity)],
+    ["Stop price", known(ticket.stopPrice, (price) => `${limitPrice(price)} points`)],
+    ["Time in force", tifName[ticket.timeInForce]],
+  ];
   const reference = atMarket ? preview.marketEstimate : ticket.limit;
   return [
     ["Schwab spread", preview.schwabStrategyType ?? UNKNOWN],

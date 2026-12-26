@@ -630,6 +630,7 @@ impl TicketInput {
                 legs: ticket.legs,
                 quantity: ticket.quantity,
                 limit: ticket.limit,
+                stop_price: ticket.stop_price,
                 execution: ticket.execution,
                 time_in_force: Some(ticket.time_in_force),
             });
@@ -642,6 +643,7 @@ impl TicketInput {
             legs: self.legs,
             quantity: self.quantity.unwrap_or(1),
             limit: self.limit.read(),
+            stop_price: None,
             execution: None,
             time_in_force: None,
         })
@@ -653,6 +655,7 @@ pub struct TicketParts {
     pub legs: Vec<OrderLeg>,
     pub quantity: u32,
     pub limit: Option<OrderLimit>,
+    pub stop_price: Option<i64>,
     pub execution: Option<OrderExecution>,
     pub time_in_force: Option<TimeInForce>,
 }

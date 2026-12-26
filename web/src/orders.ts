@@ -56,6 +56,9 @@ export function orderTerms(order: OrderSummary): string {
   const tif = duration === "GOOD_TILL_CANCEL" ? "GTC" : duration === "DAY" ? "Day"
     : duration ? duration.replaceAll("_", " ").toLowerCase() : tifName[ticket.timeInForce];
   const kind = order.brokerOrderType;
+  if (ticket.execution === "stop") {
+    return `Stop${ticket.stopPrice == null ? "" : ` ${limitPrice(ticket.stopPrice)}`} · ${tif}`;
+  }
   const market = kind ? kind === "MARKET" : ticket.execution === "market";
   const premium = order.brokerPrice ?? (order.imported ? null : ticket.limit?.price);
   const effect = ticket.limit?.effect;
@@ -81,7 +84,7 @@ export function spreadName(order: OrderSummary): string | null {
 /** What the fill paid or received per unit, or what the limit asks. */
 export function orderPrice(order: OrderSummary): { filled: boolean; text: string } | null {
   const filled = order.averageFillPrice !== null;
-  const price = order.averageFillPrice ?? (order.imported ? order.brokerPrice : order.ticket.limit?.price);
+  const price = order.averageFillPrice ?? order.ticket.stopPrice ?? (order.imported ? order.brokerPrice : order.ticket.limit?.price);
   if (price == null) return null;
   const effect = (filled ? order.fillEffect : null) ?? order.ticket.limit?.effect;
   return { filled, text: `${effect ? `${effectName[effect]} ` : ""}${limitPrice(price)}` };

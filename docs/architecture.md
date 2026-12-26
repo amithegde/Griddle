@@ -196,6 +196,10 @@ end the schedule, and jobs stop when the host does.
    A Day Market order carries no limit. Its estimate uses the natural price.
    A preview based on stale option quotes is read-only and returns a warning in
    `submitBlockedReason`. A live estimate is frozen in the preview for a simulated fill.
+   A stop uses `execution: "stop"` and `stopPrice`. It requires one closing
+   option leg in an existing Live position. The host sends the broker a STOP
+   with `stopPrice` and no limit. The order preview shows the trigger and leaves
+   the fill price unknown. Reconciliation matches the trigger as part of the ticket.
 2. **Submit.** Accept the preview ID and an idempotency key. Bind replay to
    the original preview and order intent, return its persisted result or
    current state, and reject a conflicting key reuse. An atomic SQLite write

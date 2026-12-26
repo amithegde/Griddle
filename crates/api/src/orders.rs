@@ -57,6 +57,7 @@ pub enum TimeInForce {
 pub enum OrderExecution {
     Limit,
     Market,
+    Stop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,8 +69,12 @@ pub struct OrderTicket {
     /// Positive number of strategy units. The host divides leg quantities by their GCD
     /// and multiplies this by it; `limit` is per reduced unit.
     pub quantity: u32,
-    /// Required for a limit order and absent for a market order.
+    /// Required for a limit order. Market and stop orders omit it.
     pub limit: Option<OrderLimit>,
+    /// The option premium that triggers a single-leg stop, in fixed-point units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub stop_price: Option<Price>,
     /// Omission means limit, including for old stored tickets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
@@ -80,6 +85,10 @@ pub struct OrderTicket {
 impl OrderTicket {
     pub fn is_market(&self) -> bool {
         self.execution == Some(OrderExecution::Market)
+    }
+
+    pub fn is_stop(&self) -> bool {
+        self.execution == Some(OrderExecution::Stop)
     }
 }
 
