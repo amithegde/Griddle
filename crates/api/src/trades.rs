@@ -51,6 +51,29 @@ pub struct TradeIntent {
 pub struct Strategy {
     pub strategy_id: String,
     pub name: String,
+    /// An override for new Live trades. Omitted when the default applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SaveStrategyAccountRequest {
+    pub strategy_id: String,
+    pub account: StrategyAccountSelection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum StrategyAccountSelection {
+    Default,
+    Linked {
+        #[serde(rename = "accountId")]
+        account_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

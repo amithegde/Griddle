@@ -16,7 +16,7 @@ import { Settings } from "./Settings";
 import { Sidebar } from "./Sidebar";
 import { StrategyModal } from "./StrategyModal";
 import { SymbolBar } from "./SymbolBar";
-import { StrategiesPage, TradeLedger } from "./TradePages";
+import { TradeLedger } from "./TradePages";
 
 export function App({ desk }: { desk: Desk }) {
   useSyncExternalStore(desk.subscribe, desk.getVersion);
@@ -120,8 +120,6 @@ export function App({ desk }: { desk: Desk }) {
             <Settings desk={desk} />
           ) : page === "positions" || page === "orders" ? (
             <TradeLedger desk={desk} page={page} />
-          ) : page === "strategies" ? (
-            <StrategiesPage desk={desk} />
           ) : (
             <Analytics desk={desk} />
           )}

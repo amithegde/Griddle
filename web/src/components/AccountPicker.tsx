@@ -11,6 +11,9 @@ import { Field, Select } from "../ui/Field";
 const errorText = (error: unknown) =>
   error instanceof HostError ? error.message : "The local host did not respond.";
 
+export const accountLabel = (lastFour: string, index: number): string =>
+  lastFour ? `Account ending in ${lastFour}` : `Account ${index + 1}`;
+
 export function AccountPicker({ desk, connected }: { desk: Desk; connected: boolean }) {
   const [accounts, setAccounts] = useState<SchwabAccounts | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -72,15 +75,19 @@ export function AccountPicker({ desk, connected }: { desk: Desk; connected: bool
                 onChange={(event) => void select(event.target.value)}>
                 <option value="" disabled>Select an account</option>
                 {accounts.accounts.map((account, index) => <option key={account.id} value={account.id}>
-                  {account.lastFour ? `Account ending in ${account.lastFour}` : `Account ${index + 1}`}
+                  {accountLabel(account.lastFour, index)}
                 </option>)}
               </Select>
             </Field>
           </div>
           <p className="text-sm text-muted">
             {accounts.locked ? "Set by the host’s --account option."
-              : "Used for new Live orders and positions, holdings, and Schwab imports."}
+              : accounts.automatic ? "Using the first linked account automatically. Save it to keep this account as the default."
+              : "Strategies can use a different account from the default."}
           </p>
+          {accounts.automatic && accounts.defaultId && !accounts.locked &&
+            <Button className="self-start" disabled={saving}
+              onClick={() => { if (accounts.defaultId) void select(accounts.defaultId); }}>Save as default</Button>}
           {saving && <p role="status">Saving default account…</p>}
         </>}
       {saveError && <Callout role="alert" tone="neg">{saveError}</Callout>}

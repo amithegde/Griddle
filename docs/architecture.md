@@ -227,7 +227,13 @@ end the schedule, and jobs stop when the host does.
   mapping, while possible matches for unresolved sends remain available to
   reconciliation. Imported orders reuse the ordinary status and fill tracker.
 - `/v1/strategies`, `/v1/tracked-positions`, and the position's assignment and
-  strategy routes serve both web and CLI. Jobs have stable `job_` UUIDs and
+  strategy routes serve both web and CLI. `POST /v1/strategies/account` maps a
+  strategy to a linked Schwab account or returns it to the default. A new Live
+  order or position uses its strategy's mapping when present. The default
+  resolves from the host's account option, the saved choice, or Schwab's first
+  linked account, in that order. Existing positions keep their account. Live
+  order claims verify that the applicable settings still match the preview.
+  Jobs have stable `job_` UUIDs and
   retained occurrences have `run_` UUIDs even when their history is grouped.
 
 ## Version 1

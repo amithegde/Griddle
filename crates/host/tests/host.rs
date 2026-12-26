@@ -148,6 +148,10 @@ impl Fixture {
             .route("/trader/v1/accounts/MockAccount", get(positions))
             .route(ORDER_PATH, post(send).get(history))
             .route(
+                "/trader/v1/accounts/OtherAccount/orders",
+                post(send).get(history),
+            )
+            .route(
                 "/trader/v1/accounts/MockAccount/orders/71",
                 get(read_order).delete(cancel),
             )
@@ -259,7 +263,11 @@ async fn accounts(State(mock): State<Arc<Mock>>) -> Json<Value> {
     Json(json!(accounts))
 }
 
-async fn send(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Response {
+async fn send(
+    State(mock): State<Arc<Mock>>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
     let committed = database(&mock.db_path)
         .query_row(
             "SELECT state,body FROM order_intents JOIN order_history USING(id) WHERE phase='sending'",
@@ -305,7 +313,7 @@ async fn send(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Respons
     } else {
         (
             StatusCode::CREATED,
-            [(header::LOCATION, format!("{ORDER_PATH}/71"))],
+            [(header::LOCATION, format!("{}/71", uri.path()))],
         )
             .into_response()
     }
@@ -663,7 +671,7 @@ async fn changing_the_default_account_invalidates_unbound_live_reviews_but_keeps
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         list,
-        json!({"accounts":[{"id":"MockAccount","lastFour":"5678"},{"id":"OtherAccount","lastFour":"4321"}],"defaultId":null,"locked":false})
+        json!({"accounts":[{"id":"MockAccount","lastFour":"5678"},{"id":"OtherAccount","lastFour":"4321"}],"defaultId":"MockAccount","locked":false,"automatic":true})
     );
     let choose = |id| fixture.request(path, Some(json!({"accountId":id})));
     assert_eq!(
@@ -676,11 +684,8 @@ async fn changing_the_default_account_invalidates_unbound_live_reviews_but_keeps
             Some(json!({"ticket":ticket(),"trade":{"mode":"live"}})),
         )
     };
-    assert_eq!(
-        request(&app, review()).await.0,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(request(&app, choose("MockAccount")).await.0, StatusCode::OK);
+    let (_, first_review) = request(&app, review()).await;
+    assert_eq!(first_review["accountLastFour"], "5678");
     let original_review = preview(&app, &fixture).await;
     let (status, position) = request(
         &app,
@@ -707,7 +712,7 @@ async fn changing_the_default_account_invalidates_unbound_live_reviews_but_keeps
     let (_, error) = request(&app, submit(&fixture, &original_review, "stale-default")).await;
     assert_eq!(
         error["message"],
-        "The default Schwab account changed. Create a new preview."
+        "The default Schwab account changed. Try again."
     );
     assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
     let (status, pinned) = request(
@@ -737,6 +742,146 @@ async fn changing_the_default_account_invalidates_unbound_live_reviews_but_keeps
     let app = fixture.router(&fixture.host().await);
     let (_, after_restart) = request(&app, fixture.request(path, None)).await;
     assert_eq!(after_restart["defaultId"], "OtherAccount");
+}
+
+#[tokio::test]
+async fn strategy_mapping_routes_new_trades_and_does_not_reassign_existing_positions() {
+    let fixture = Fixture::new().await;
+    fixture.mock.multiple_accounts.store(true, Ordering::SeqCst);
+    let host = fixture.host().await;
+    let app = fixture.router(&host);
+    let (status, strategy) = request(
+        &app,
+        fixture.request(
+            api::routes::STRATEGIES,
+            Some(json!({"name":"Mapped strategy"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let id = &strategy["strategyId"];
+    let choose = |account| {
+        fixture.request(
+            api::routes::STRATEGY_ACCOUNT,
+            Some(json!({"strategyId":id,"account":account})),
+        )
+    };
+    let review = |position: Option<&Value>| {
+        fixture.request(
+            api::routes::ORDER_PREVIEW,
+            Some(json!({
+                "ticket":ticket(),"trade":{"mode":"live","strategyId":id,"positionId":position}
+            })),
+        )
+    };
+    assert_eq!(
+        request(&app, choose(json!({"kind":"linked","accountId":"Unknown"})))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, mapped) = request(
+        &app,
+        choose(json!({"kind":"linked","accountId":"OtherAccount"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{mapped}");
+    assert_eq!(mapped["accountId"], "OtherAccount");
+    let (_, renamed) = request(
+        &app,
+        fixture.request(
+            api::routes::STRATEGIES,
+            Some(json!({"strategyId":id,"name":"Renamed strategy"})),
+        ),
+    )
+    .await;
+    assert_eq!(renamed["accountId"], "OtherAccount");
+    let (status, draft) = request(&app, review(None)).await;
+    assert_eq!(status, StatusCode::OK, "{draft}");
+    assert_eq!(draft["accountLastFour"], "4321");
+    let (status, default) = request(
+        &app,
+        fixture.request(
+            api::routes::SCHWAB_ACCOUNTS,
+            Some(json!({"accountId":"MockAccount"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(default["automatic"], false);
+    let (status, sent) = request(
+        &app,
+        submit(
+            &fixture,
+            draft["previewId"].as_str().unwrap(),
+            "strategy-override",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let db = database(fixture.directory.path());
+    let routed: String = db
+        .query_row(
+            "SELECT account FROM broker_links WHERE order_id=?1",
+            [sent["order"]["orderId"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(routed, "OtherAccount");
+    let (status, position) = request(
+        &app,
+        fixture.request(
+            api::routes::TRACKED_POSITIONS,
+            Some(json!({"name":"Pinned position","symbol":"SPX","mode":"live","strategyId":id})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{position}");
+    let (_, before_change) = request(&app, review(None)).await;
+    let (status, cleared) = request(&app, choose(json!({"kind":"default"}))).await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert!(cleared["accountId"].is_null());
+    let (_, stale) = request(
+        &app,
+        submit(
+            &fixture,
+            before_change["previewId"].as_str().unwrap(),
+            "stale-strategy",
+        ),
+    )
+    .await;
+    assert_eq!(stale["code"], "previewStale");
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 1);
+    let (_, standalone) = request(&app, review(None)).await;
+    assert_eq!(standalone["accountLastFour"], "5678");
+    let (_, pinned) = request(&app, review(Some(&position["positionId"]))).await;
+    assert_eq!(pinned["accountLastFour"], "4321");
+
+    assert_eq!(
+        request(
+            &app,
+            choose(json!({"kind":"linked","accountId":"OtherAccount"}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    fixture
+        .mock
+        .multiple_accounts
+        .store(false, Ordering::SeqCst);
+    host.connect(grant(Utc::now()), None).await.unwrap();
+    let (status, error) = request(&app, review(None)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("strategy's Schwab account is unavailable")
+    );
+    let (status, error) = request(&app, fixture.request(api::routes::TRACKED_POSITIONS,
+        Some(json!({"name":"Unavailable account position","symbol":"SPX","mode":"live","strategyId":id})))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
 }
 
 #[tokio::test]

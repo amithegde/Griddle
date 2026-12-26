@@ -72,7 +72,7 @@ struct Preview {
     session: String,
     account: Option<String>,
     #[serde(default)]
-    default_revision: Option<i64>,
+    routing: Option<crate::accounts::Routing>,
     order_type: OrderType,
 }
 
@@ -234,7 +234,7 @@ pub(crate) async fn preview(
     let ticket = analysis::normalize(request.ticket)?;
     let mut trade = request.trade;
     let session = host.session();
-    let (linked, default_revision) = if trade.mode == api::TradeMode::Live {
+    let (linked, routing) = if trade.mode == api::TradeMode::Live {
         if let Some(id) = &trade.position_id {
             let account = crate::trades::live_position_account(&host, id)?;
             (
@@ -242,8 +242,10 @@ pub(crate) async fn preview(
                 None,
             )
         } else {
-            let (account, revision) = host.resolve_default(&session).await?;
-            (Some(account), Some(revision))
+            let (account, routing) = host
+                .new_trade_account(&session, trade.strategy_id.as_deref())
+                .await?;
+            (Some(account), Some(routing))
         }
     } else {
         (None, None)
@@ -327,9 +329,12 @@ pub(crate) async fn preview(
         },
         session: session.id.clone(),
         account,
-        default_revision,
+        routing,
     };
     host.0.db.write(|tx| {
+        if let Some(routing) = &preview.routing {
+            routing.verify(tx, preview.response.trade.strategy_id.as_deref())?;
+        }
         tx.execute(
             "INSERT INTO previews(id, body) VALUES(?1, ?2)",
             params![preview.response.preview_id, json(&preview)?],
@@ -606,10 +611,8 @@ pub(crate) async fn submit(
         if preview.session != session.id {
             return Err(Failure::stale("The Schwab token changed. Create a new preview."));
         }
-        if let Some(revision) = preview.default_revision
-            && crate::accounts::saved(tx)?.1 != revision
-        {
-            return Err(Failure::stale("The default Schwab account changed. Create a new preview."));
+        if let Some(routing) = &preview.routing {
+            routing.verify(tx, preview.response.trade.strategy_id.as_deref())?;
         }
         let already_claimed: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM order_intents WHERE preview_id = ?1)", [&input.preview_id], |row| row.get(0),

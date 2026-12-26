@@ -18,6 +18,7 @@ export const routes = {
   CANCEL_ORDER: "/v1/orders/cancel",
   IMPORT_ORDERS: "/v1/orders/import",
   STRATEGIES: "/v1/strategies",
+  STRATEGY_ACCOUNT: "/v1/strategies/account",
   TRACKED_POSITIONS: "/v1/tracked-positions",
   POSITION_PRICE_HISTORY: "/v1/tracked-positions/prices",
   ASSIGN_ORDER: "/v1/tracked-positions/assign",
@@ -485,7 +486,11 @@ export type SchwabAccounts = { accounts: Array<SchwabAccount>,
 /**
  * Effective account, including automatic selection for a sole account.
  */
-defaultId: string | null, locked: boolean, };
+defaultId: string | null, locked: boolean,
+/**
+ * The first linked account is in use because there is no saved or pinned choice.
+ */
+automatic: boolean, };
 
 export type SelectSchwabAccount = { accountId: string, };
 
@@ -636,7 +641,15 @@ export type SavePositionStrategyRequest = { positionId: string, strategyId: stri
 
 export type SaveStrategyRequest = { strategyId: string | null, name: string, };
 
-export type Strategy = { strategyId: string, name: string, };
+export type SaveStrategyAccountRequest = { strategyId: string, account: StrategyAccountSelection, };
+
+export type StrategyAccountSelection = { "kind": "default" } | { "kind": "linked", accountId: string, };
+
+export type Strategy = { strategyId: string, name: string,
+/**
+ * An override for new Live trades. Omitted when the default applies.
+ */
+accountId?: string | null, };
 
 export type TrackedPosition = { positionId: string, strategyId: string | null, name: string, symbol: string, mode: TradeMode, createdAt: number, state: PositionState,
 /**

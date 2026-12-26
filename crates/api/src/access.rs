@@ -215,6 +215,9 @@ pub struct SchwabAccounts {
     /// Effective account, including automatic selection for a sole account.
     pub default_id: Option<String>,
     pub locked: bool,
+    /// The first linked account is in use because there is no saved or pinned choice.
+    #[serde(default)]
+    pub automatic: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

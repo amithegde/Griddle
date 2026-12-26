@@ -7,7 +7,6 @@ export const PAGES = {
   positions: "Positions",
   orders: "Orders",
   builder: "Builder",
-  strategies: "Strategies",
   analytics: "Analytics",
   jobs: "Jobs",
   settings: "Settings",
@@ -15,7 +14,9 @@ export const PAGES = {
 export type Page = keyof typeof PAGES;
 
 export const pageHref = (page: Page): string => `#/${page}`;
-export const SCHWAB_SETTINGS = "#/settings/schwab";
+export const SETTINGS_TABS = { general: "General", schwab: "Schwab", strategies: "Strategies" } as const;
+export type SettingsTab = keyof typeof SETTINGS_TABS;
+export const settingsHref = (tab: SettingsTab): string => `#/settings/${tab}`;
 export const builderHref = (positionId: string): string =>
   `${pageHref("builder")}?${new URLSearchParams({ positionId })}`;
 export const positionHref = (positionId: string): string =>
@@ -26,6 +27,10 @@ const fragmentPath = (): string => window.location.hash.split("?", 1)[0] ?? "";
 /** The pages that can be the default one. */
 export const HOME_PAGES = ["positions", "orders", "builder", "strategies", "analytics", "jobs"] as const;
 export type HomePage = (typeof HOME_PAGES)[number];
+export const homeHref = (page: HomePage): string =>
+  page === "strategies" ? settingsHref(page) : pageHref(page);
+export const homeLabel = (page: HomePage): string =>
+  page === "strategies" ? SETTINGS_TABS[page] : PAGES[page];
 
 const KEY = "griddle.home";
 const listeners = new Set<() => void>();
@@ -38,8 +43,15 @@ export function setHome(page: HomePage): void {
   for (const listener of listeners) listener();
 }
 
+const settingsTab = (): SettingsTab | undefined => {
+  const path = fragmentPath();
+  if (path === "#/settings") return "general";
+  if (path === "#/strategies") return "strategies"; // Existing bookmarks.
+  return (Object.keys(SETTINGS_TABS) as SettingsTab[]).find((tab) => settingsHref(tab) === path);
+};
+
 const named = (): Page | undefined =>
-  fragmentPath() === SCHWAB_SETTINGS ? "settings" :
+  settingsTab() ? "settings" :
     (Object.keys(PAGES) as Page[]).find((page) => pageHref(page) === fragmentPath());
 
 const positionFromRoute = (): string | null => {
@@ -49,8 +61,8 @@ const positionFromRoute = (): string | null => {
   return new URLSearchParams(query).get("positionId") || null;
 };
 
-export function openSettings(tab: "general" | "schwab"): void {
-  window.location.hash = tab === "schwab" ? SCHWAB_SETTINGS : pageHref("settings");
+export function openSettings(tab: SettingsTab): void {
+  window.location.hash = settingsHref(tab);
   for (const listener of listeners) listener();
 }
 
@@ -65,18 +77,21 @@ export function replaceBuilderPosition(positionId: string | null): void {
 }
 
 export const useSettingsTab = () =>
-  useSyncExternalStore(subscribe, () => fragmentPath() === SCHWAB_SETTINGS ? "schwab" : "general");
+  useSyncExternalStore(subscribe, () => settingsTab() ?? (!named() && home() === "strategies" ? "strategies" : "general"));
 
 /**
  * Names the default page in an address that names none, so that a later change
  * of the default, here or in another tab, does not switch the page in view.
  */
 export function openHome(): void {
-  if (!named()) window.history.replaceState(null, "", pageHref(home()));
+  if (!named()) window.history.replaceState(null, "", homeHref(home()));
 }
 
 /** The default page, for any fragment that names no page. */
-const current = (): Page => named() ?? home();
+const current = (): Page => {
+  const page = named() ?? home();
+  return page === "strategies" ? "settings" : page;
+};
 
 function subscribe(listener: () => void): () => void {
   window.addEventListener("hashchange", listener);

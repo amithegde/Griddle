@@ -300,7 +300,7 @@ async fn databases_from_versions_1_and_2_gain_the_history() {
 
         let app = fixture.router(&fixture.open(fixture.config.clone()));
         let now = db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
-        assert_eq!(now.unwrap(), 8);
+        assert_eq!(now.unwrap(), 9);
         let listed = jobs_of(&app, &fixture).await;
         assert_eq!(job(&listed, TOKEN)["enabled"], version == 2);
         // Earlier timings meant something else and do not become this one.
@@ -577,7 +577,7 @@ async fn version_six_gains_capture_and_interrupted_claims_are_reported_after_res
     db.execute_batch(
         "DROP TABLE position_price_samples; DROP TABLE position_capture_queue;
         DELETE FROM job_identities WHERE kind='positionPriceCapture';
-        DROP TABLE schwab_default; PRAGMA user_version=6;",
+        DROP TABLE strategy_accounts; DROP TABLE schwab_default; PRAGMA user_version=6;",
     )
     .unwrap();
 

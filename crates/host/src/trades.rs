@@ -47,16 +47,39 @@ fn read_role(value: &str) -> Result<api::OrderRole> {
     }
 }
 
+const STRATEGY_COLUMNS: &str = "SELECT s.id,s.name,a.account
+    FROM strategies s LEFT JOIN strategy_accounts a ON s.id=a.strategy_id";
+
+fn strategy_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<api::Strategy> {
+    Ok(api::Strategy {
+        strategy_id: row.get(0)?,
+        name: row.get(1)?,
+        account_id: row.get(2)?,
+    })
+}
+
+fn read_strategy(db: &Connection, id: &str) -> Result<api::Strategy> {
+    db.query_row(
+        &format!("{STRATEGY_COLUMNS} WHERE s.id=?1"),
+        [id],
+        strategy_row,
+    )
+    .optional()?
+    .ok_or_else(|| Failure::missing("Strategy not found"))
+}
+
+pub(crate) fn strategy_account(db: &Connection, id: Option<&str>) -> Result<Option<String>> {
+    match id {
+        Some(id) => Ok(read_strategy(db, id)?.account_id),
+        None => Ok(None),
+    }
+}
+
 pub(crate) async fn strategies(State(host): State<Host>) -> Result<Json<Vec<api::Strategy>>> {
     host.0.db.read(|db| {
-        let mut query = db.prepare("SELECT id,name FROM strategies ORDER BY name,id")?;
+        let mut query = db.prepare(&format!("{STRATEGY_COLUMNS} ORDER BY s.name,s.id"))?;
         let strategies = query
-            .query_map([], |row| {
-                Ok(api::Strategy {
-                    strategy_id: row.get(0)?,
-                    name: row.get(1)?,
-                })
-            })?
+            .query_map([], strategy_row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Json(strategies))
     })
@@ -91,10 +114,45 @@ pub(crate) async fn save_strategy(
                 params![strategy_id, name],
             )?;
         }
-        Ok(Json(api::Strategy {
-            strategy_id,
-            name: name.to_owned(),
-        }))
+        read_strategy(tx, &strategy_id).map(Json)
+    })
+}
+
+/// Changes routing for new Live trades only. A null account restores the default.
+/// Saving an override requires a current Schwab session that links that account.
+pub(crate) async fn save_strategy_account(
+    State(host): State<Host>,
+    Body(input): Body<api::SaveStrategyAccountRequest>,
+) -> Result<Json<api::Strategy>> {
+    let session = host.session();
+    let account = match input.account {
+        api::StrategyAccountSelection::Default => None,
+        api::StrategyAccountSelection::Linked { account_id } => Some(account_id),
+    };
+    if let Some(account) = &account {
+        crate::accounts::linked_for_setting(&session, account).await?;
+    }
+    let _sign_ins = host.sign_ins();
+    if account.is_some() && host.session().id != session.id {
+        return Err(Failure::conflict(
+            "The Schwab connection changed. Reload the accounts.",
+        ));
+    }
+    host.0.db.write(|tx| {
+        check_strategy(tx, Some(&input.strategy_id))?;
+        if let Some(account) = account {
+            tx.execute(
+                "INSERT INTO strategy_accounts(strategy_id,account) VALUES(?1,?2)
+                 ON CONFLICT(strategy_id) DO UPDATE SET account=excluded.account",
+                params![input.strategy_id, account],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM strategy_accounts WHERE strategy_id=?1",
+                [&input.strategy_id],
+            )?;
+        }
+        read_strategy(tx, &input.strategy_id).map(Json)
     })
 }
 
@@ -141,13 +199,29 @@ pub(crate) async fn create_position(
     Body(mut input): Body<api::CreateTrackedPositionRequest>,
 ) -> Result<Json<api::TrackedPosition>> {
     input.symbol = market::underlying(&input.symbol)?;
-    let account = if input.mode == api::TradeMode::Live {
-        Some(host.default_account(&host.session()).await?)
+    let session = host.session();
+    let routing = if input.mode == api::TradeMode::Live {
+        Some(
+            host.new_trade_account(&session, input.strategy_id.as_deref())
+                .await?,
+        )
     } else {
         None
     };
+    let _sign_ins = routing.as_ref().map(|_| host.sign_ins());
+    if routing.is_some() && host.session().id != session.id {
+        return Err(Failure::conflict(
+            "The Schwab connection changed. Try again.",
+        ));
+    }
     host.0.db.write(|tx| {
-        let position_id = add_position(tx, &input, account.as_deref(), now())?;
+        let account = if let Some((account, route)) = &routing {
+            route.verify(tx, input.strategy_id.as_deref())?;
+            Some(account.hash_value.as_str())
+        } else {
+            None
+        };
+        let position_id = add_position(tx, &input, account, now())?;
         position(tx, &position_id).map(Json)
     })
 }

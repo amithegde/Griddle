@@ -1,23 +1,26 @@
 import type { ReactNode } from "react";
 
 import type { Desk } from "../desk";
-import { HOME_PAGES, openSettings, PAGES, setHome, useHome, useSettingsTab } from "../pages";
+import { HOME_PAGES, SETTINGS_TABS, homeLabel, settingsHref, setHome, useHome, useSettingsTab, type SettingsTab } from "../pages";
 import { setTheme, THEMES, useTheme, type Theme } from "../theme";
 import { Card, CardHeader } from "../ui/Card";
 import { Segmented } from "../ui/Segmented";
 import { Select } from "../ui/Field";
 import { SchwabSettings } from "./SchwabSettings";
+import { StrategySettings } from "./TradePages";
 
 export function Settings({ desk }: { desk: Desk }) {
   const tab = useSettingsTab();
   return <>
-    <div className="self-start px-2 py-1">
-      <Segmented label="Settings tabs" value={tab} onChange={openSettings} options={[
-        { value: "general", name: "General" },
-        { value: "schwab", name: "Schwab" },
-      ]} />
-    </div>
-    {tab === "schwab" ? <SchwabSettings desk={desk} /> : <General />}
+    <nav aria-label="Settings tabs" className="flex flex-wrap gap-1 self-start px-2 py-1">
+      {(Object.keys(SETTINGS_TABS) as SettingsTab[]).map((each) => <a key={each} href={settingsHref(each)}
+        aria-current={tab === each ? "page" : undefined}
+        className="inline-flex h-7 items-center rounded-full px-3 text-sm font-medium text-secondary hover:bg-hover hover:text-ink aria-[current=page]:bg-selected aria-[current=page]:text-ink">
+        {SETTINGS_TABS[each]}
+      </a>)}
+    </nav>
+    {tab === "schwab" ? <SchwabSettings desk={desk} /> : tab === "strategies"
+      ? <StrategySettings key={desk.token?.connectionId} desk={desk} /> : <General />}
   </>;
 }
 
@@ -33,7 +36,7 @@ function General() {
       >
         <Segmented
           label="Default page"
-          options={HOME_PAGES.map((page) => ({ value: page, name: PAGES[page], icon: page }))}
+          options={HOME_PAGES.map((page) => ({ value: page, name: homeLabel(page), icon: page }))}
           value={home}
           onChange={setHome}
         />

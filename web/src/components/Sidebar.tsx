@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { tokenSummary } from "../connection";
 import type { Desk } from "../desk";
-import { pageHref, PAGES, useHome, type Page } from "../pages";
+import { homeHref, homeLabel, pageHref, PAGES, useHome, type Page } from "../pages";
 import { setTheme, THEMES, useTheme, type Theme } from "../theme";
 import { Beacon } from "../ui/Badge";
 import { Icon } from "../ui/Icon";
@@ -57,9 +57,9 @@ export function Sidebar({
     >
       <div className={cx("mb-2 flex items-center", wide ? "h-9 justify-between" : "flex-col gap-1")}>
         <a
-          href={pageHref(home)}
+          href={homeHref(home)}
           aria-label="Griddle home"
-          title={`Go to ${PAGES[home]}`}
+          title={`Go to ${homeLabel(home)}`}
           className={cx(
             "flex h-9 items-center gap-2 rounded-md text-xl font-semibold hover:bg-sidebar-active",
             wide ? "px-2" : "w-9 justify-center",

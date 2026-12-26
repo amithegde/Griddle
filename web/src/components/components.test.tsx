@@ -212,7 +212,7 @@ describe("sign in with Schwab", () => {
     expect(api.sent("POST", routes.SIGN_IN)).toMatchObject([{ appKey: null, appSecret: null }]);
 
     // Leaving Settings does not end the sign-in attempt.
-    await click(host, "General");
+    await navigate(() => host.querySelector<HTMLAnchorElement>('nav[aria-label="Settings tabs"] a[href="#/settings/general"]')!.click());
     show();
     expect(link()!.href).toBe(SCHWAB);
 
@@ -1082,7 +1082,7 @@ describe("pages", () => {
   const home = (host: HTMLElement) =>
     host.querySelector<HTMLAnchorElement>('nav a[aria-label="Griddle home"]')!;
   const nav = (host: HTMLElement) =>
-    [...host.querySelectorAll<HTMLAnchorElement>("nav a")].filter((link) => link !== home(host));
+    [...host.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Main"] a')].filter((link) => link !== home(host));
   const current = (host: HTMLElement) =>
     nav(host).find((link) => link.getAttribute("aria-current") === "page")?.getAttribute("aria-label");
 
@@ -1094,7 +1094,6 @@ describe("pages", () => {
       ["Positions", "#/positions"],
       ["Orders", "#/orders"],
       ["Builder", "#/builder"],
-      ["Strategies", "#/strategies"],
       ["Analytics", "#/analytics"],
       ["Jobs", "#/jobs"],
       ["Settings", "#/settings"],
@@ -1148,6 +1147,7 @@ describe("pages", () => {
       return window.location.hash;
     };
     expect(start("", null)).toBe("#/positions");
+    expect(start("", "strategies")).toBe("#/settings/strategies");
     expect(start("", "builder")).toBe("#/builder");
     expect(start("#/jobs", "builder")).toBe("#/jobs");
     // Only the listed pages count as a choice.
@@ -1436,8 +1436,9 @@ describe("the navigation", () => {
     expect(behind()).toBe(false);
     expect(window.location.hash).toBe("#/settings/schwab");
     expect(host.querySelector('[aria-label="Schwab connection"]')).not.toBeNull();
-    await click(host, "General");
-    expect(window.location.hash).toBe("#/settings");
+    await navigate(() => host.querySelector<HTMLAnchorElement>('nav[aria-label="Settings tabs"] a[href="#/settings/general"]')!.click());
+    expect(window.location.hash).toBe("#/settings/general");
+    await act(() => flush());
     expect(host.querySelector('[aria-label="Schwab connection"]')).toBeNull();
   });
 
@@ -1467,6 +1468,54 @@ describe("the navigation", () => {
     await choose();
     expect(choice.value).toBe("second");
     expect(api.sent("POST", routes.SCHWAB_ACCOUNTS)).toEqual([{ accountId: "second" }, { accountId: "second" }]);
+  });
+
+  it("opens the strategy Settings URL and saves or clears its linked account", async () => {
+    const { api, desk } = await ready();
+    const accounts = [{ id: "first", lastFour: "1234" }, { id: "second", lastFour: "9876" }];
+    let strategy: { strategyId: string; name: string; accountId?: string } = { strategyId: "s1", name: "Long options" };
+    api.on("GET", routes.SCHWAB_ACCOUNTS, () => ({ accounts, defaultId: "first", locked: false }));
+    api.on("GET", routes.STRATEGIES, () => [strategy]);
+    api.on<{ account: { kind: "linked"; accountId: string } | { kind: "default" } }>("POST", routes.STRATEGY_ACCOUNT, ({ account: selection }) => {
+      strategy = { strategyId: "s1", name: "Long options",
+        ...(selection.kind === "linked" ? { accountId: selection.accountId } : {}) };
+      return strategy;
+    });
+    window.history.replaceState(null, "", "/#/settings/strategies");
+    const host = render(<App desk={desk} />);
+    await act(() => flush());
+    const tab = (name: string) => host.querySelector<HTMLAnchorElement>(`nav[aria-label="Settings tabs"] a[href="#/settings/${name}"]`)!;
+    expect(tab("strategies").getAttribute("aria-current")).toBe("page");
+    expect(button(host, "Create strategy")).toBeDefined();
+    const choice = () => host.querySelector<HTMLSelectElement>('select[aria-label="Schwab account for Long options"]')!;
+    expect(choice().options[0]?.textContent).toContain("1234");
+    await visit("#/builder");
+    act(() => desk.setTrade({ ...desk.trade, mode: "live", strategyId: "s1" }));
+    await click(host, "Review order");
+    expect(desk.ticket.kind).toBe("review");
+    await visit("#/settings/strategies");
+    const choose = async (id: string) => {
+      await act(async () => {
+        choice().value = id;
+        choice().dispatchEvent(new Event("change", { bubbles: true }));
+        await flush();
+      });
+    };
+    await choose("second");
+    expect(choice().value).toBe("second");
+    expect(desk.ticket.kind).toBe("editing");
+    await navigate(() => tab("schwab").click());
+    expect(window.location.hash).toBe("#/settings/schwab");
+    await navigate(() => tab("strategies").click());
+    expect(choice().value).toBe("second");
+    await choose("");
+    expect(choice().value).toBe("");
+    expect(api.sent("POST", routes.STRATEGY_ACCOUNT)).toEqual([
+      { strategyId: "s1", account: { kind: "linked", accountId: "second" } },
+      { strategyId: "s1", account: { kind: "default" } },
+    ]);
+    await visit("#/strategies");
+    expect(tab("strategies").getAttribute("aria-current")).toBe("page");
   });
 
   it.each([null, "pos_fixture"])("handles a default change during a Live review for %s", async (positionId) => {

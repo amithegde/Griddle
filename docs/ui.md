@@ -34,13 +34,12 @@ On the Builder page the legs and ticket column is 320 wide and stays in view whi
 ## 2. Components
 
 ### Navigation
-- `Griddle` with its mark opens the default page. The navigation lists `Positions`, `Orders`, `Builder`, `Strategies`, `Analytics`, `Jobs` and `Settings`. The current page is marked. Theme and Schwab controls sit at the bottom.
+- `Griddle` with its mark opens the default page. The navigation lists `Positions`, `Orders`, `Builder`, `Analytics`, `Jobs` and `Settings`. The current page is marked. Theme and Schwab controls sit at the bottom.
 - The button at the top or `Ctrl+B` collapses it from 216 to 56: the mark and icons, with tooltips. The browser remembers the choice; until then it starts collapsed below a 1280 window.
 - The URL fragment (`#/positions`, `#/builder`, `#/analytics`, `#/jobs`, `#/settings`) names the page, so reload and Back work. Any other fragment opens the default page, `Positions` until [Settings](#settings) names another.
 - `Positions` shows active positions first and offers Active and Closed filters. Cards show remaining contracts, working orders, and expandable order history. `Close all` builds a ticket for all eligible contracts, or select specific contracts to close. Unassigned orders expand below the cards and can be dropped onto a position.
 - `Add order` opens `#/builder?positionId=<id>`. Griddle reads the position from the ledger and attaches its symbol, trade mode, and strategy to the ticket. A new position ticket uses Day. A saved link works on reload and prompts before replacing another draft. Clearing legs or starting another order keeps the attachment. Changing the symbol, mode, or position updates the link.
 - `Orders` leads with working orders and supports status, symbol, and trade-mode filters. Rows show order type, limit if present, Day or GTC, fill progress, and the linked position. Use `Assign…` on an unassigned order, or `Import orders` to choose ET dates. `Cancel order` asks for confirmation on orders the host can cancel. A pending cancel stays visible while Schwab settles it.
-- `Strategies` creates and renames the strategy labels available in the Builder and Positions. Each row shows position usage. Position assignments keep the same strategy ID after a rename.
 - `Analytics` shows captured contract marks and the latest captured quote for a selected position. Missing samples break the chart line.
 - Switching pages keeps the builder's state, strike scroll and ticket. The strategy dialog closes on leaving `Builder`. The not-connected banner, notices and confirmations show on every page.
 - Theme switch: a swatch per [theme](#3-themes), applied on click; collapsed, a menu.
@@ -67,8 +66,8 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 - `Builder | Chain` switches between the payoff with the strikes and the [chain](#chain-view-builder--chain).
 
 ### Schwab connection
-- The Schwab tab puts the default account first, then connection status, sign-in, and token transfer. Account labels show only the last four digits. With several linked accounts, the user chooses the default. The host saves the choice and shows the destination account in each Live order review.
-- The default applies to new Live orders and positions, brokerage holdings, and Schwab order imports. Existing Live positions and orders keep their account. A default change requires a new review for an unsubmitted Live order that used the previous default.
+- The Schwab tab puts the default account first, then connection status, sign-in, and token transfer. Account labels show only the last four digits. Griddle uses the first linked account from Schwab until the user picks a default. The host saves the choice and shows the destination account in each Live order review.
+- The default applies to new Live orders and positions without a strategy account override, brokerage holdings, and Schwab order imports. Existing Live positions and orders keep their account. A change to the applicable account setting requires a new review for an unsubmitted Live order using it.
 - When app credentials are saved, the dialog shows their saved status and `Connect with Schwab` uses the host's credentials. `Change app credentials` opens App key and App secret with `Remember on this computer (encrypted)` off by default. `Forget saved credentials` removes the saved pair. The fields open directly if the host has no saved pair or cannot read it.
 - `Refresh the access token automatically` (off by default) is the host's setting and applies on change. When on and the connected token cannot be refreshed, it says what is missing.
 - Callback URL, default `https://127.0.0.1:8182`, with a note to register it exactly and to expect a certificate warning. The browser remembers an edited one.
@@ -187,9 +186,10 @@ Rules:
 - Read again every 3 s while the page is open. A failed read says that what is shown may be old.
 
 ### Settings
-- `General`: the default page and theme apply on selection.
+- `General` (`#/settings/general`, also `#/settings`): the default page and theme apply on selection.
 - `Schwab` (`#/settings/schwab`): linked accounts and Schwab connection controls.
-- `Default page`: `Positions`, `Orders`, `Builder`, `Strategies`, `Analytics` or `Jobs`. It opens when Griddle starts without a page in its address, and from `Griddle` in the navigation. A reload keeps the current page.
+- `Strategies` (`#/settings/strategies`): create or rename strategy labels, see position usage, and map each strategy to a linked Schwab account or the default. Old `#/strategies` bookmarks open this tab.
+- `Default page`: `Positions`, `Orders`, `Builder`, `Strategies` (in Settings), `Analytics` or `Jobs`. It opens when Griddle starts without a page in its address, and from `Griddle` in the navigation. A reload keeps the current page and tab.
 
 ### Feedback
 - Toast at the top right under the header for cancel results and refused actions, until dismissed. Color and icon say which: `pos` done, `info` under way, `warn` refused here or uncertain, `neg` failed or rejected.
@@ -261,6 +261,6 @@ Prices 2 dp; strikes without trailing zeros; money `$2,850` (cents only under $1
 - Fill and reject toasts; loading skeletons.
 
 ## 6. Not in v1
-Tracked-position P/L and Greeks · brokerage holdings and legacy strategy groups, available through the CLI · custom themes · candlesticks, indicators, order book, trades tape · expected move, greeks over price · optimizer, flow · saved/shared trades · stop, bracket, conditional order entry · modify-in-place · more than four legs and stock legs in the builder · multi-window, detachable or rearrangeable panels · per-strategy account overrides · watchlists, alerts, social, deposits/transfers · mobile/compact layout · tips and promo popups.
+Tracked-position P/L and Greeks · brokerage holdings and legacy strategy groups, available through the CLI · custom themes · candlesticks, indicators, order book, trades tape · expected move, greeks over price · optimizer, flow · saved/shared trades · stop, bracket, conditional order entry · modify-in-place · more than four legs and stock legs in the builder · multi-window, detachable or rearrangeable panels · watchlists, alerts, social, deposits/transfers · mobile/compact layout · tips and promo popups.
 
 The ticket selects Paper or Live and can carry a strategy, a position, and an order role. Paper books a simulated fill at the reviewed limit. A standalone paper opening requires a strategy and creates its position when submitted. A standalone Live order can be assigned from Orders. Pricing inputs are in [payoff.md](payoff.md).

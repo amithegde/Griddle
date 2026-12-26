@@ -258,6 +258,10 @@ impl Host {
                 get(trades::strategies).post(trades::save_strategy),
             )
             .route(
+                routes::STRATEGY_ACCOUNT,
+                post(trades::save_strategy_account),
+            )
+            .route(
                 routes::TRACKED_POSITIONS,
                 get(trades::positions).post(trades::create_position),
             )
