@@ -52,6 +52,7 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
   const redirect = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [editingApp, setEditingApp] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [copied, setCopied] = useState(false);
   const open = useRef(true);
@@ -164,6 +165,9 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
     status?.connected === true && !hasApp(status) && (status.refreshExpiresAt ?? 0) > now;
   const canRenew = signInLeft !== null || lacksApp;
   const saved = desk.token?.savedCredentials === true;
+  const unreadable = desk.token?.appCredentials === "unreadable";
+  const hasSavedApp = saved && !unreadable;
+  const showAppFields = !hasSavedApp || editingApp;
   const pending = desk.token?.signInExpiresAt != null;
   return (
     <Modal title="Schwab connection" width="lg" onClose={close}>
@@ -175,9 +179,12 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
                 ? "Schwab rejected the access token."
                 : "The access token expired."}{" "}
               The sign-in lasts {duration(signInLeft)} more, until {time(status.refreshExpiresAt)}.{" "}
-              {hasApp(status)
-                ? "Schwab refused to renew it: check the app key and secret, then Renew."
-                : "Add the app key and secret below and Renew."}
+              {hasApp(status) && "Schwab refused to renew it. "}
+              {!showAppFields
+                ? "Choose Change app credentials to enter updated credentials and renew."
+                : hasApp(status)
+                  ? "Check the app key and secret, then Renew."
+                  : "Add the app key and secret below and Renew."}
             </p>
           </Callout>
         )}
@@ -226,13 +233,38 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
           </section>
           <section aria-label="Sign in">
             <form className={FORM} onSubmit={signIn} autoComplete="off">
-              <Field label="App key">
-                <Input ref={appKey} {...hidden} />
-              </Field>
-              <Field label="App secret">
-                <Input ref={appSecret} {...hidden} />
-              </Field>
-              <Checkbox ref={remember} label="Remember on this computer (encrypted)" />
+              {status?.appCredentials === "entered" && signInLeft === null && (
+                <p className="text-sm text-pos">
+                  The last entered app key and secret are held in the host's memory. Connect with
+                  Schwab reuses them{showAppFields ? " when these fields are empty" : ""}.
+                </p>
+              )}
+              {hasSavedApp && (
+                <>
+                  <p className="text-sm text-muted">App key and secret are saved on this computer.</p>
+                  <Button
+                    type="button"
+                    variant="soft"
+                    className="self-start"
+                    aria-expanded={editingApp}
+                    disabled={busy}
+                    onClick={() => setEditingApp(!editingApp)}
+                  >
+                    {editingApp ? "Hide credential fields" : "Change app credentials"}
+                  </Button>
+                </>
+              )}
+              {showAppFields && (
+                <>
+                  <Field label="App key">
+                    <Input ref={appKey} {...hidden} />
+                  </Field>
+                  <Field label="App secret">
+                    <Input ref={appSecret} {...hidden} />
+                  </Field>
+                  <Checkbox ref={remember} label="Remember on this computer (encrypted)" />
+                </>
+              )}
               <Checkbox
                 label="Refresh the access token automatically"
                 checked={desk.token?.autoRefresh === true}
@@ -255,25 +287,12 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
                         : "Automatic refresh needs the app key and secret: connect again with them."}
                   </p>
                 )}
-              {desk.token?.appCredentials === "unreadable" && (
+              {unreadable && (
                 <p className="text-sm text-warn">
                   The saved app credentials cannot be read. Enter them again, or forget them.
                 </p>
               )}
-              {status?.appCredentials === "entered" && signInLeft === null ? (
-                <p className="text-sm text-pos">
-                  The app key and secret are held in the host's memory. Connect with Schwab reuses
-                  them when these are empty.
-                </p>
-              ) : (
-                status?.appCredentials === "saved" &&
-                signInLeft === null && (
-                  <p className="text-sm text-muted">
-                    Saved credentials are used when these are empty.
-                  </p>
-                )
-              )}
-              {(saved || canRenew) && (
+              {(saved || (canRenew && showAppFields)) && (
                 <div className="flex gap-2">
                   {saved && (
                     <Button
@@ -284,7 +303,7 @@ export function TokenModal({ desk, close }: { desk: Desk; close: () => void }) {
                       Forget saved credentials
                     </Button>
                   )}
-                  {canRenew && (
+                  {canRenew && showAppFields && (
                     <Button type="button" disabled={busy} onClick={renew}>
                       Renew
                     </Button>

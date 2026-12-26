@@ -157,6 +157,33 @@ describe("sign in with Schwab", () => {
     expect(document.body.innerHTML).not.toContain("fake-");
   });
 
+  it("uses saved app credentials and only asks for replacements on request", async () => {
+    const { api, desk, state } = workspace();
+    const { tab } = openedTab();
+    state.token = tokenStatus({ connected: false, savedCredentials: true, appCredentials: "saved" });
+    await desk.poll();
+    api.on("POST", routes.SIGN_IN, () => ({ authorizeUrl: SCHWAB, expiresAt: NOW + 300_000 }));
+    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    expect(host.textContent).toContain("App key and secret are saved on this computer.");
+    for (const name of ["App key", "App secret", "Remember"]) {
+      expect(() => field(host, name)).toThrow(`No field ${name}`);
+    }
+    await click(host, "Connect with Schwab");
+    expect(tab.location.replace).toHaveBeenCalledWith(SCHWAB);
+    expect(api.sent("POST", routes.SIGN_IN)).toEqual([{
+      appKey: null, appSecret: null, remember: false, callbackUrl: "https://127.0.0.1:8182",
+    }]);
+
+    await click(host, "Change app credentials");
+    const fields = fillApp(host);
+    field(host, "Remember").checked = true;
+    await click(host, "Connect with Schwab");
+    expect(api.sent("POST", routes.SIGN_IN)[1]).toEqual({
+      appKey: "fake-key", appSecret: "fake-secret", remember: true, callbackUrl: "https://127.0.0.1:8182",
+    });
+    expect(fields.map((input) => input.value)).toEqual(["", ""]);
+  });
+
   it("links to Schwab's page only while that attempt is pending", async () => {
     const { api, desk, state } = workspace();
     vi.spyOn(window, "open").mockReturnValue(null);
@@ -283,10 +310,31 @@ describe("sign in with Schwab", () => {
     desk.applyToken(tokenStatus({ savedCredentials: true, appCredentials: "saved" }));
     api.on("DELETE", routes.SCHWAB_CREDENTIALS, () => tokenStatus());
     const host = render(<TokenModal desk={desk} close={() => {}} />);
-    expect(host.textContent).toContain("Saved credentials are used when these are empty.");
+    expect(host.textContent).toContain("App key and secret are saved on this computer.");
     await click(host, "Forget saved credentials");
     expect(api.sent("DELETE", routes.SCHWAB_CREDENTIALS)).toHaveLength(1);
     expect(host.textContent).not.toContain("Forget saved credentials");
+    expect(field(host, "App key").value).toBe("");
+    expect(field(host, "App secret").value).toBe("");
+  });
+
+  it("asks for credentials when the saved pair is unreadable", () => {
+    const { desk } = workspace();
+    desk.applyToken(tokenStatus({ savedCredentials: true, appCredentials: "unreadable" }));
+    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    expect(host.textContent).toContain("The saved app credentials cannot be read.");
+    expect(field(host, "App key").value).toBe("");
+    expect(field(host, "App secret").value).toBe("");
+  });
+
+  it("identifies the credentials held in memory when a pair is also saved", () => {
+    const { desk } = workspace();
+    desk.applyToken(tokenStatus({ savedCredentials: true, appCredentials: "entered" }));
+    const host = render(<TokenModal desk={desk} close={() => {}} />);
+    expect(host.textContent).toContain("The last entered app key and secret are held in the host's memory.");
+    expect(host.textContent).toContain("Connect with Schwab reuses them.");
+    expect(host.textContent).toContain("App key and secret are saved on this computer.");
+    expect(() => field(host, "App key")).toThrow("No field App key");
   });
 });
 

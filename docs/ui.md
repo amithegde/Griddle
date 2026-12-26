@@ -67,12 +67,12 @@ A working token is `pos`; `Not connected` and every failed state are `neg`. It i
 
 ### Schwab connection
 - 980 wide, never wider than the window, in three columns: status with `Invalidate token` │ sign-in │ import and export. Warnings and errors span them above.
-- App key and App secret, `Remember on this computer (encrypted)` (off by default), and `Forget saved credentials` when some are saved.
+- When app credentials are saved, the dialog shows their saved status and `Connect with Schwab` uses the host's credentials. `Change app credentials` opens App key and App secret with `Remember on this computer (encrypted)` off by default. `Forget saved credentials` removes the saved pair. The fields open directly if the host has no saved pair or cannot read it.
 - `Refresh the access token automatically` (off by default) is the host's setting and applies on change. When on and the connected token cannot be refreshed, it says what is missing.
 - Callback URL, default `https://127.0.0.1:8182`, with a note to register it exactly and to expect a certificate warning. The browser remembers an edited one.
 - `Connect with Schwab` opens Schwab's page in a small popup window centred on the monitor, which the callback page closes once connected. While pending: a waiting note, a link to Schwab's page in case no window opened, and a field for the redirected address with `Finish sign-in`. The dialog and navigation update by themselves.
 - `Import token`: a paste box for the token JSON. `Export token`, while connected: `Copy token` puts the same JSON on the clipboard, says `Copied`, and warns what it gives access to. The token is requested on that click and never shown.
-- When the access token is down and the sign-in is not over: what happened, how long the sign-in remains, and `Renew` with the app key and secret. `Renew` is also there while access works, if the host lacks them.
+- When the access token is down and the sign-in is still valid, the dialog shows what happened and how long the sign-in remains. Use `Renew` with the entered app key and secret. If the app credentials are saved, open `Change app credentials` to reach `Renew`. `Renew` is also available while access works if the host lacks app credentials.
 - Secret fields are masked, have no autocomplete, and are cleared on submit. No secret is kept in the page or browser storage.
 - Status: access token issued and expiry, refresh grant issued and expiry (7 days), automatic refresh (the interval set on [Jobs](#jobs), e.g. `Every 25 minutes`, when the setting is on, `Only when a request needs it` when off; without app credentials, "Validity ends at access expiry"), last refresh result. Expiries, automatic refresh and the last result are `pos` when they work and `neg` when they do not. App credentials held only for this run are noted as reusable.
 - `Invalidate token` asks first and says Schwab accepts the token until it expires.
