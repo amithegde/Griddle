@@ -42,6 +42,13 @@ another session on that host.
 The page signs in with a single-use link. If it says it has no session, run
 `.\run.cmd` again, or `griddle open` against the running host.
 
+## Run a local release
+
+Run `.\publish.cmd` to build committed local `main` and start or update Griddle
+Release in the background on `127.0.0.1:17346`. Run `.\publish.cmd Open` to
+sign in to it. The development app still uses `.\run.cmd` on `17345`.
+See [Local release](docs/local-release.md) for data paths and day-to-day use.
+
 ## Connect to Schwab
 
 To connect for the first time, register `https://127.0.0.1:8182` as a callback

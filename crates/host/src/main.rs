@@ -1,7 +1,8 @@
 use std::{
-    io::Write,
+    io::{Read, Write},
     net::SocketAddrV4,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use clap::{Parser, ValueEnum};
@@ -22,6 +23,9 @@ struct Args {
     /// Open the web app in the default browser once listening.
     #[arg(long, requires = "web_dir")]
     open: bool,
+    /// Drain HTTP requests and exit when the release supervisor closes stdin.
+    #[arg(long, hide = true)]
+    shutdown_on_stdin_close: bool,
     /// The least severe telemetry to store.
     #[arg(long, value_enum, default_value_t = Level::Status)]
     telemetry_level: Level,
@@ -116,13 +120,45 @@ async fn serve(args: Args, directory: &Path, telemetry: Telemetry) -> Outcome {
     } else if args.web_dir.is_some() {
         println!("Run `griddle open` to open the web app.");
     }
-    let served = axum::serve(listener, host.router(access, assets))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await;
+    let server = axum::serve(listener, host.router(access, assets));
+    let served = if args.shutdown_on_stdin_close {
+        let (draining, drain_started) = tokio::sync::oneshot::channel();
+        let server = server.with_graceful_shutdown(async {
+            release_shutdown().await;
+            let _ = draining.send(());
+        });
+        tokio::select! {
+            result = server => result,
+            _ = async {
+                let _ = drain_started.await;
+                // Give broker requests and batches time to finish. A client
+                // that never finishes sending its HTTP request cannot hang
+                // the release indefinitely.
+                tokio::time::sleep(Duration::from_secs(240)).await;
+            } => Err(std::io::Error::other("Release HTTP drain timed out")),
+        }
+    } else {
+        server
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+    };
     tracing::info!(name: "host.stopping", "The host is stopping");
     Ok(served?)
+}
+
+async fn release_shutdown() {
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    // A standard thread lets Ctrl+C still exit if the pipe remains open.
+    std::thread::spawn(move || {
+        let _ = std::io::stdin().read(&mut [0]);
+        let _ = stopping.send(());
+    });
+    tokio::select! {
+        _ = stopped => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
 }
 
 // The CLI has its own copy: the crates the two binaries share are the wire
