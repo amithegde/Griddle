@@ -13,6 +13,9 @@ description: Coordinates implementation and acceptance across work lanes. Use be
    subagent when Codex is unavailable or out of tokens. Give it exclusive write
    access to a task worktree ([new-worktree](../new-worktree/SKILL.md)), one per
    concurrent lane. Serialize edits to shared files. Delegate one level deep.
+   For an architectural decision use [first-principles](../first-principles/SKILL.md).
+   Use [fable-mode](../fable-mode/SKILL.md) when an unknown could invalidate
+   several steps of the plan.
 2. Brief each implementer with its outcome, checks, worktree, base
    and target SHAs, owned files, and required skills. Do not hold implementation
    for research it does not need. If a delegate shows no activity after a few
