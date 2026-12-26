@@ -24,7 +24,7 @@ use super::{
 const SCHEMA: &str = include_str!("schema.sql");
 const VERSION: i64 = 1;
 /// Beyond this inserts fail until a cleanup makes room.
-const MAX_BYTES: i64 = 1 << 30;
+const MAX_BYTES: i64 = 5 << 30;
 const BUSY: Duration = Duration::from_secs(1);
 /// Rows are committed once this old, or once there are this many.
 const COMMIT_EVERY: Duration = Duration::from_millis(250);

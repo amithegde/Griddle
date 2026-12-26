@@ -87,7 +87,7 @@ quantities are not recorded: find an order in the application by its ID.
 - A trace joined through a caller's `traceparent` keeps all its logs.
 - `verbose` stores every trace and log.
 - Records wait in a bounded queue for one writer. When it is full, or the
-  database is locked, full (1 GiB) or unwritable, they are dropped and counted.
+  database is locked, full (5 GiB) or unwritable, they are dropped and counted.
   A database that cannot be read is renamed `telemetry-corrupt.sqlite3` and a
   new one started.
 
