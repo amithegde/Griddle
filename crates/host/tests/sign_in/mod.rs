@@ -18,7 +18,7 @@ struct SignIn {
     port: u16,
 }
 
-fn free_port() -> u16 {
+pub(super) fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -37,6 +37,7 @@ fn open(fixture: &Fixture) -> Host {
         Some(DpapiStore::at(secrets(fixture))),
         false,
         None,
+        griddle_host::Telemetry::off(),
     )
     .unwrap()
 }
@@ -123,7 +124,7 @@ impl SignIn {
     }
 }
 
-fn parameters(started: &Value) -> std::collections::BTreeMap<String, String> {
+pub(super) fn parameters(started: &Value) -> std::collections::BTreeMap<String, String> {
     url::Url::parse(started["authorizeUrl"].as_str().unwrap())
         .unwrap()
         .query_pairs()

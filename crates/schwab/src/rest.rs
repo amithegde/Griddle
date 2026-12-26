@@ -13,6 +13,7 @@ use tokio::{
     sync::{Mutex, Semaphore},
     time::{Instant, sleep, sleep_until, timeout},
 };
+use tracing::{Instrument, Span, field::Empty};
 use url::Url;
 
 use crate::{
@@ -168,7 +169,7 @@ impl SchwabClient {
             .await?;
         for id in &ids {
             if !valid_path_id(&id.hash_value) || id.account_number.is_empty() {
-                return Err(Error::Malformed("invalid account number mapping"));
+                return Err(malformed("invalid account number mapping"));
             }
         }
         Ok(ids)
@@ -255,7 +256,7 @@ impl SchwabClient {
                 continue;
             }
             let mut quote: Quote =
-                serde_json::from_value(value).map_err(|_| Error::Malformed("quote entry"))?;
+                serde_json::from_value(value).map_err(|_| malformed("quote entry"))?;
             quote.symbol.get_or_insert_with(|| key.clone());
             if let Some(prices) = &mut quote.quote {
                 prices.delta = greek(prices.delta).filter(|delta| delta.abs() <= 1.0);
@@ -265,7 +266,7 @@ impl SchwabClient {
                 prices.rho = greek(prices.rho);
             }
             if quotes.insert(key.to_ascii_uppercase(), quote).is_some() {
-                return Err(Error::Malformed("duplicate quote symbol"));
+                return Err(malformed("duplicate quote symbol"));
             }
         }
         Ok(quotes)
@@ -307,7 +308,7 @@ impl SchwabClient {
             }
         }
         if had_entries && dates.is_empty() {
-            return Err(Error::Malformed("no valid expiration dates"));
+            return Err(malformed("no valid expiration dates"));
         }
         let dates: Vec<_> = dates
             .into_values()
@@ -431,7 +432,7 @@ impl SchwabClient {
             )
             .await?;
         if order.order_id != id {
-            return Err(Error::Malformed("unexpected order ID"));
+            return Err(malformed("unexpected order ID"));
         }
         redact_order(&mut order, account_hash);
         Ok(order)
@@ -551,13 +552,13 @@ impl SchwabClient {
             ReadKind::Market | ReadKind::Chain => self.0.market.try_acquire(),
             ReadKind::Trading => self.0.trading.try_acquire(),
         }
-        .map_err(|_| Error::RateLimited)?;
+        .map_err(|_| exhausted())?;
         let _chain = if matches!(kind, ReadKind::Chain) {
             Some(
                 self.0
                     .chain_requests
                     .try_acquire()
-                    .map_err(|_| Error::RateLimited)?,
+                    .map_err(|_| exhausted())?,
             )
         } else {
             None
@@ -575,7 +576,7 @@ impl SchwabClient {
             let error = match result {
                 Ok(Reply::Body(body)) => {
                     return serde_json::from_slice(&body)
-                        .map_err(|_| Error::Malformed("REST response shape"));
+                        .map_err(|_| malformed("REST response shape"));
                 }
                 Ok(Reply::Failure {
                     status: StatusCode::UNAUTHORIZED,
@@ -594,7 +595,7 @@ impl SchwabClient {
                     retry_after,
                 },
                 Ok(Reply::Mutation { .. }) => {
-                    return Err(Error::Malformed("unexpected REST reply"));
+                    return Err(malformed("unexpected REST reply"));
                 }
                 Err(error) => error,
             };
@@ -626,7 +627,7 @@ impl SchwabClient {
     async fn chain_slot(&self) -> Result<(), Error> {
         let mut next = self.0.next_chain.lock().await;
         if next.saturating_duration_since(Instant::now()) > OPERATION_WAIT {
-            return Err(Error::RateLimited);
+            return Err(exhausted());
         }
         sleep_until(*next).await;
         *next = Instant::now() + Duration::from_secs(1);
@@ -644,7 +645,7 @@ impl SchwabClient {
             .0
             .mutation_inflight
             .try_acquire()
-            .map_err(|_| Error::RateLimited)?;
+            .map_err(|_| exhausted())?;
         let mut access = self.access_token(None).await?;
         self.mutation_slot(account).await?;
         let mut result = self
@@ -682,7 +683,7 @@ impl SchwabClient {
                 !times.is_empty()
             });
             if all.len() >= 256 && !all.contains_key(account) {
-                return Err(Error::RateLimited);
+                return Err(exhausted());
             }
             let times = all.entry(account.to_owned()).or_default();
             if times.len() < self.0.mutation_limit {
@@ -692,7 +693,7 @@ impl SchwabClient {
             let next = times[0] + window;
             drop(all);
             if next > deadline {
-                return Err(Error::RateLimited);
+                return Err(exhausted());
             }
             sleep_until(next).await;
         }
@@ -706,18 +707,137 @@ impl SchwabClient {
         body: Option<&Value>,
         account: Option<&str>,
     ) -> Result<Reply, Error> {
-        timeout(REQUEST_TIMEOUT, async {
-            let read = method == Method::GET;
-            let mut request = self.0.http.request(method, url.clone()).bearer_auth(token);
-            if let Some(body) = body {
-                request = request.json(body);
-            }
-            let mut response = request.send().await.map_err(transport)?;
-            response_reply(&mut response, read, account.map(|account| [account, token])).await
+        // The template cannot carry an account or order, unlike the address.
+        let template = template(
+            url.path()
+                .strip_prefix(self.0.base.path())
+                .unwrap_or_default(),
+        );
+        let verb = method.clone();
+        traced(&verb, template, async {
+            timeout(REQUEST_TIMEOUT, async {
+                let read = method == Method::GET;
+                let mut request = self.0.http.request(method, url.clone()).bearer_auth(token);
+                if let Some(body) = body {
+                    request = request.json(body);
+                }
+                let mut response = request.send().await.map_err(transport)?;
+                answered(response.status());
+                response_reply(&mut response, read, account.map(|account| [account, token])).await
+            })
+            .await
+            .map_err(|_| Error::Timeout)?
         })
         .await
-        .map_err(|_| Error::Timeout)?
     }
+}
+
+/// Runs one request in its client span, which records how it failed.
+pub(crate) async fn traced<T>(
+    method: &Method,
+    template: &'static str,
+    request: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error>
+where
+    T: Outcome,
+{
+    let name = format!("{method} {template}");
+    let span = tracing::info_span!(
+        "http.client",
+        "otel.name" = name.as_str(),
+        "otel.kind" = "client",
+        "otel.status_code" = Empty,
+        "http.request.method" = method.as_str(),
+        "url.template" = template,
+        "http.response.status_code" = Empty,
+        "error.type" = Empty,
+        "griddle.oauth.grant_type" = Empty,
+    );
+    async {
+        let result = request.await;
+        let failure = match &result {
+            Ok(reply) => reply.refused().map(|status| {
+                (
+                    Some(status.as_u16()),
+                    std::borrow::Cow::Owned(status.as_u16().to_string()),
+                )
+            }),
+            Err(Error::Http { status, .. }) => Some((
+                Some(*status),
+                std::borrow::Cow::Owned(status.to_string()),
+            )),
+            Err(error) => Some((None, std::borrow::Cow::Borrowed(error.kind()))),
+        };
+        if let Some((status, kind)) = failure {
+            let span = Span::current();
+            span.record("otel.status_code", "ERROR");
+            span.record("error.type", kind.as_ref());
+            match status {
+                Some(status) => tracing::warn!(name: "broker.request.failed", { "http.request.method" = method.as_str(), "url.template" = template, "http.response.status_code" = status, "error.type" = kind.as_ref() }, "A Schwab request failed"),
+                None => tracing::warn!(name: "broker.request.failed", { "http.request.method" = method.as_str(), "url.template" = template, "error.type" = kind.as_ref() }, "A Schwab request failed"),
+            }
+        }
+        result
+    }
+    .instrument(span)
+    .await
+}
+
+/// Records on the current client span the status Schwab answered with.
+pub(crate) fn answered(status: StatusCode) {
+    Span::current().record("http.response.status_code", i64::from(status.as_u16()));
+}
+
+/// A reply that may still be a refusal.
+pub(crate) trait Outcome {
+    fn refused(&self) -> Option<StatusCode> {
+        None
+    }
+}
+
+impl Outcome for Reply {
+    fn refused(&self) -> Option<StatusCode> {
+        match self {
+            Self::Failure { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+}
+
+/// The path of a request with its variable segments named, or `other`.
+fn template(path: &str) -> &'static str {
+    let segments: Vec<_> = path.trim_matches('/').split('/').collect();
+    match segments.as_slice() {
+        ["trader", "v1", "accounts"] => "/trader/v1/accounts",
+        ["trader", "v1", "accounts", "accountNumbers"] => "/trader/v1/accounts/accountNumbers",
+        ["trader", "v1", "accounts", _] => "/trader/v1/accounts/{account}",
+        ["trader", "v1", "accounts", _, "orders"] => "/trader/v1/accounts/{account}/orders",
+        ["trader", "v1", "accounts", _, "orders", _] => {
+            "/trader/v1/accounts/{account}/orders/{order}"
+        }
+        ["trader", "v1", "userPreference"] => "/trader/v1/userPreference",
+        ["marketdata", "v1", "quotes"] => "/marketdata/v1/quotes",
+        ["marketdata", "v1", _, "quotes"] => "/marketdata/v1/{symbol}/quotes",
+        ["marketdata", "v1", "expirationchain"] => "/marketdata/v1/expirationchain",
+        ["marketdata", "v1", "chains"] => "/marketdata/v1/chains",
+        ["marketdata", "v1", "markets"] => "/marketdata/v1/markets",
+        _ => "other",
+    }
+}
+
+/// An answer that cannot be used, recorded with the fixed reason why.
+fn malformed(reason: &'static str) -> Error {
+    tracing::warn!(name: "broker.response.malformed", { "griddle.reason" = reason }, "A Schwab answer could not be read");
+    Error::Malformed(reason)
+}
+
+/// A local request budget is used up; nothing was sent.
+fn exhausted() -> Error {
+    tracing::warn!(
+        name: "broker.budget_exhausted",
+        "A local Schwab request budget was used up"
+    );
+    Error::RateLimited
 }
 
 async fn response_reply(
@@ -1063,7 +1183,7 @@ impl WireChain {
                 .as_ref()
                 .is_some_and(|status| !status.eq_ignore_ascii_case("SUCCESS"))
         {
-            return Err(Error::Malformed("unexpected option chain"));
+            return Err(malformed("unexpected option chain"));
         }
         let mut contracts = Vec::new();
         for (side, map) in [
@@ -1075,24 +1195,24 @@ impl WireChain {
             }
             let map = map
                 .filter(|map| !map.is_empty())
-                .ok_or(Error::Malformed("missing requested chain side"))?;
+                .ok_or_else(|| malformed("missing requested chain side"))?;
             let mut seen = BTreeSet::new();
             for (key, strikes) in map {
                 let (date, dte) = key
                     .split_once(':')
-                    .ok_or(Error::Malformed("invalid chain expiration key"))?;
+                    .ok_or_else(|| malformed("invalid chain expiration key"))?;
                 let date = written_date(date)
                     .filter(|date| (*date >= query.from_date) && (*date <= query.to_date))
-                    .ok_or(Error::Malformed("unexpected chain expiration"))?;
+                    .ok_or_else(|| malformed("unexpected chain expiration"))?;
                 if !seen.insert(date) || dte.parse::<u32>().is_err() {
-                    return Err(Error::Malformed("invalid chain expiration key"));
+                    return Err(malformed("invalid chain expiration key"));
                 }
                 for (strike, entries) in strikes {
                     let strike: f64 = strike
                         .parse()
                         .ok()
                         .filter(|strike: &f64| strike.is_finite() && *strike >= 0.0)
-                        .ok_or(Error::Malformed("invalid chain strike key"))?;
+                        .ok_or_else(|| malformed("invalid chain strike key"))?;
                     for contract in entries {
                         contracts.push(contract.validate(date, strike, side)?);
                     }
@@ -1127,7 +1247,7 @@ impl WireContract {
         side: OptionSide,
     ) -> Result<OptionContract, Error> {
         let (root, suffix) = option_wire_parts(&self.symbol)
-            .ok_or(Error::Malformed("invalid chain option symbol"))?;
+            .ok_or_else(|| malformed("invalid chain option symbol"))?;
         let wire_strike = suffix[7..]
             .parse::<u32>()
             .ok()
@@ -1143,7 +1263,7 @@ impl WireContract {
             || suffix.as_bytes()[6] != side.broker().as_bytes()[0]
             || wire_strike != Some(strike)
         {
-            return Err(Error::Malformed("chain contract disagrees with its keys"));
+            return Err(malformed("chain contract disagrees with its keys"));
         }
         let root = root.to_ascii_uppercase();
         Ok(OptionContract {
@@ -1187,4 +1307,50 @@ fn written_date(value: &str) -> Option<NaiveDate> {
             .ok()?;
     }
     NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::template;
+
+    #[test]
+    fn a_path_is_recorded_with_its_variable_parts_named() {
+        let hash = "0F".repeat(32);
+        for (path, expected) in [
+            ("trader/v1/accounts", "/trader/v1/accounts"),
+            (
+                "trader/v1/accounts/accountNumbers",
+                "/trader/v1/accounts/accountNumbers",
+            ),
+            (
+                "/trader/v1/accounts/{hash}",
+                "/trader/v1/accounts/{account}",
+            ),
+            (
+                "/trader/v1/accounts/{hash}/orders",
+                "/trader/v1/accounts/{account}/orders",
+            ),
+            (
+                "/trader/v1/accounts/{hash}/orders/1002003004",
+                "/trader/v1/accounts/{account}/orders/{order}",
+            ),
+            ("/trader/v1/userPreference", "/trader/v1/userPreference"),
+            ("/marketdata/v1/quotes", "/marketdata/v1/quotes"),
+            (
+                "/marketdata/v1/%24SPX/quotes",
+                "/marketdata/v1/{symbol}/quotes",
+            ),
+            (
+                "/marketdata/v1/expirationchain",
+                "/marketdata/v1/expirationchain",
+            ),
+            ("/marketdata/v1/chains", "/marketdata/v1/chains"),
+            ("/marketdata/v1/markets", "/marketdata/v1/markets"),
+            ("/trader/v1/accounts/{hash}/transactions", "other"),
+            ("/trader/v2/accounts", "other"),
+            ("/{hash}", "other"),
+        ] {
+            assert_eq!(template(&path.replace("{hash}", &hash)), expected, "{path}");
+        }
+    }
 }

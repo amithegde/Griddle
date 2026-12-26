@@ -1556,6 +1556,10 @@ describe("the jobs page", () => {
           intervalSeconds: { value: 1_500, min: 300, max: 1_500 },
           nextRunAt: null,
         }),
+        job({
+          id: "telemetryCleanup",
+          intervalSeconds: { value: 21_600, min: 3_600, max: 86_400 },
+        }),
       ],
       runs,
     };
@@ -1590,6 +1594,24 @@ describe("the jobs page", () => {
     expect(token).toContain("Every 25 min");
     expect(token).toContain("Not run yet");
     expect(token).toContain("None while paused");
+  });
+
+  it("shows and takes the telemetry cleanup interval in hours", async () => {
+    const { api, host } = await open();
+    const cleanup = card(host, "Telemetry cleanup");
+    expect(cleanup.textContent).toContain("Every 6 h");
+    await click(cleanup, "Edit schedule");
+    const input = field(cleanup, "Interval (hours)");
+    expect(input.value).toBe("6");
+    expect(cleanup.textContent).toContain("1 to 24");
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "12");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click(cleanup, "Save");
+    expect(changes(api)).toEqual([
+      { ...unchanged, job: "telemetryCleanup", intervalSeconds: 43_200 },
+    ]);
   });
 
   it("says what a job waits for instead of a next run", async () => {
@@ -1723,7 +1745,7 @@ describe("the jobs page", () => {
     expect(host.querySelector('main [role="alert"]')?.textContent).toBe(
       "The local host did not respond. What is shown may be old.",
     );
-    expect(host.querySelectorAll("[data-job]")).toHaveLength(2);
+    expect(host.querySelectorAll("[data-job]")).toHaveLength(3);
 
     await visit("#/builder");
     const before = reads();

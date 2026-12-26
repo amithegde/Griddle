@@ -4,7 +4,7 @@ use std::{
 };
 
 use chrono::{DateTime, TimeDelta, Utc};
-use reqwest::{Response, StatusCode};
+use reqwest::{Method, Response, StatusCode};
 use serde::{Deserialize, Deserializer};
 use tokio::{
     sync::Mutex,
@@ -13,7 +13,10 @@ use tokio::{
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::{AppCredentials, Error, GrantLock, Secret, TokenDictionary, TokenGrant, TokenStore};
+use crate::{
+    AppCredentials, Error, GrantLock, Secret, TokenDictionary, TokenGrant, TokenStore,
+    rest::{Outcome, answered, traced},
+};
 
 pub(crate) const ERROR_LIMIT: usize = 16 * 1024;
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -158,6 +161,9 @@ struct PendingSave {
     grant: TokenGrant,
     previous: Option<TokenGrant>,
 }
+
+/// A refusal of a token request is already an error.
+impl Outcome for TokenResponse {}
 
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -563,6 +569,21 @@ impl Auth {
         form: &[(&str, &str)],
     ) -> Result<TokenResponse, Error> {
         let url = self.endpoint("v1/oauth/token")?;
+        // The first field names the grant type; the others are secrets.
+        let grant_type = form.first().map_or("", |(_, value)| value);
+        traced(&Method::POST, "/v1/oauth/token", async {
+            tracing::Span::current().record("griddle.oauth.grant_type", grant_type);
+            self.send_token_request(url, app, form).await
+        })
+        .await
+    }
+
+    async fn send_token_request(
+        &self,
+        url: Url,
+        app: &AppCredentials,
+        form: &[(&str, &str)],
+    ) -> Result<TokenResponse, Error> {
         timeout(REQUEST_TIMEOUT, async {
             let mut response = self
                 .http
@@ -573,6 +594,7 @@ impl Auth {
                 .await
                 .map_err(transport)?;
             let status = response.status();
+            answered(status);
             if status.is_success() {
                 let body = Zeroizing::new(bounded_body(&mut response, 1024 * 1024).await?);
                 return serde_json::from_slice(&body)
@@ -620,6 +642,18 @@ impl Auth {
 }
 
 fn record(state: &mut State, outcome: RefreshOutcome) {
+    let failed = match outcome {
+        RefreshOutcome::Succeeded => None,
+        RefreshOutcome::Rejected => Some("rejected"),
+        RefreshOutcome::AuthorizationRequired => Some("authorizationRequired"),
+        RefreshOutcome::Failed => Some("failed"),
+    };
+    match failed {
+        None => tracing::info!(name: "token.refreshed", "The access token was renewed"),
+        Some(kind) => {
+            tracing::warn!(name: "token.refresh_failed", { "error.type" = kind }, "The access token could not be renewed")
+        }
+    }
     state.last_refresh = Some(LastRefresh {
         at: Utc::now(),
         outcome,

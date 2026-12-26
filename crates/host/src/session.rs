@@ -202,16 +202,31 @@ impl Host {
         grant: Option<TokenGrant>,
         app: Option<AppCredentials>,
     ) -> std::result::Result<(), Error> {
+        let connected = grant.is_some();
         let next = Session::new(
             self.0.config.clone(),
             MemoryStore::new(grant, app, self.0.saved.clone()),
             self.0.account.clone(),
         )?;
+        let id = next.id.clone();
         let previous = {
             let mut sign_ins = self.sign_ins();
             sign_ins.supersede();
             self.swap_session(next)
         };
+        if connected {
+            tracing::info!(
+                name: "token.connected",
+                { "griddle.connection.id" = id.as_str() },
+                "A Schwab token was connected"
+            );
+        } else {
+            tracing::info!(
+                name: "token.removed",
+                { "griddle.connection.id" = id.as_str() },
+                "The Schwab token was removed"
+            );
+        }
         previous.retire().await;
         Ok(())
     }

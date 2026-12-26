@@ -12,6 +12,7 @@ mod sign_in;
 mod storage;
 mod strip;
 mod table;
+mod telemetry;
 
 use std::{
     io,
@@ -28,7 +29,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use griddle_api::{ApiError, ErrorCode, HealthResponse, routes};
+use griddle_api::{ApiError, ErrorCode, HealthResponse, routes, telemetry_routes};
 use griddle_schwab::{ClientConfig, DpapiStore, MemoryStore};
 use serde::de::DeserializeOwned;
 use tokio::net::TcpListener;
@@ -37,6 +38,7 @@ pub use access::Access;
 pub use assets::Assets;
 pub use credentials::load_token;
 use session::Session;
+pub use telemetry::{Telemetry, read_offline};
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -86,27 +88,36 @@ impl Failure {
     }
 }
 
+/// Why a request was refused: fixed values, which telemetry records.
+#[derive(Debug, Clone, Copy)]
+struct Refusal(ErrorCode, &'static str);
+
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        (
+        let mut response = (
             self.0,
             Json(ApiError {
                 code: self.1,
                 message: self.2.into(),
             }),
         )
-            .into_response()
+            .into_response();
+        response.extensions_mut().insert(Refusal(self.1, self.2));
+        response
     }
 }
 
 impl From<rusqlite::Error> for Failure {
-    fn from(_: rusqlite::Error) -> Self {
+    fn from(error: rusqlite::Error) -> Self {
+        // The code alone: the message can quote what was stored.
+        tracing::error!(name: "storage.failed", { "griddle.sqlite.code" = error.sqlite_error().map_or(0, |error| error.extended_code) }, "Host storage failed");
         Self::internal()
     }
 }
 
 impl From<serde_json::Error> for Failure {
     fn from(_: serde_json::Error) -> Self {
+        tracing::error!(name: "storage.decode_failed", "Stored data could not be read");
         Self::internal()
     }
 }
@@ -181,6 +192,7 @@ struct Inner {
     sign_ins: sign_in::SignIns,
     tracking: tokio::sync::Mutex<orders::Tracking>,
     jobs: [Arc<jobs::Slot>; job_control::JOBS.len()],
+    telemetry: Telemetry,
 }
 
 impl Host {
@@ -191,6 +203,7 @@ impl Host {
         saved: Option<DpapiStore>,
         live: bool,
         account: Option<String>,
+        telemetry: Telemetry,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         if account.as_ref().is_some_and(|id| !valid_account(id)) {
             return Err("Invalid account hash".into());
@@ -212,7 +225,12 @@ impl Host {
             sign_ins: Default::default(),
             tracking: Default::default(),
             jobs: Default::default(),
+            telemetry,
         })))
+    }
+
+    fn telemetry(&self) -> &Telemetry {
+        &self.0.telemetry
     }
 
     /// The API, plus the web app when `assets` holds one.
@@ -252,6 +270,12 @@ impl Host {
             .route(routes::JOB_HISTORY, get(job_control::runs))
             .route(routes::JOB_SCHEDULE, post(job_control::change_schedule))
             .route(routes::RUN_JOB, post(job_control::run))
+            .route(telemetry_routes::STATUS, get(telemetry::status))
+            .route(telemetry_routes::LOGS, get(telemetry::logs))
+            .route(telemetry_routes::TRACES, get(telemetry::traces))
+            .route(telemetry_routes::TRACE, get(telemetry::trace))
+            .route(telemetry_routes::METRICS, get(telemetry::metric_series))
+            .route(telemetry_routes::LEVEL, post(telemetry::set_level))
             .route(routes::SIGN_IN, post(sign_in::start))
             .route(routes::SIGN_IN_REDIRECT, post(sign_in::redirect))
             .route(

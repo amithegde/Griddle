@@ -2,12 +2,16 @@ use std::{
     fs::{self, File, OpenOptions},
     path::Path,
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{Failure, Result};
+
+/// A read or write slower than this is recorded.
+const SLOW: Duration = Duration::from_millis(500);
 
 /// Version 3 added what each job's runs did.
 const VERSION_3: &str = "
@@ -45,7 +49,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        conn.busy_timeout(Duration::from_secs(2))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))?;
         if !(0..=3).contains(&version) {
@@ -98,17 +102,30 @@ impl Store {
     }
 
     pub fn read<T>(&self, action: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = self.conn.lock().map_err(|_| Failure::internal())?;
-        action(&conn)
+        timed(|| {
+            let conn = self.conn.lock().map_err(|_| Failure::internal())?;
+            action(&conn)
+        })
     }
 
     pub fn write<T>(&self, action: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let mut conn = self.conn.lock().map_err(|_| Failure::internal())?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = action(&tx)?;
-        tx.commit()?;
-        Ok(result)
+        timed(|| {
+            let mut conn = self.conn.lock().map_err(|_| Failure::internal())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let result = action(&tx)?;
+            tx.commit()?;
+            Ok(result)
+        })
     }
+}
+
+fn timed<T>(action: impl FnOnce() -> T) -> T {
+    let began = Instant::now();
+    let result = action();
+    if began.elapsed() > SLOW {
+        tracing::warn!(name: "storage.slow", "Host storage was slow");
+    }
+    result
 }
 
 pub(crate) fn json(value: &impl Serialize) -> Result<String> {

@@ -15,7 +15,11 @@ use crate::{
 };
 
 /// In the order they are listed; `Inner::jobs` holds a slot for each.
-pub(crate) const JOBS: [JobId; 2] = [JobId::OrderTracking, JobId::TokenRefresh];
+pub(crate) const JOBS: [JobId; 3] = [
+    JobId::OrderTracking,
+    JobId::TokenRefresh,
+    JobId::TelemetryCleanup,
+];
 
 /// Entries kept of each job's history.
 const HISTORY_ENTRIES: u32 = 200;
@@ -34,6 +38,12 @@ const REFRESH_INTERVAL: &str = "tokenRefresh.everySeconds";
 const REFRESH_RETRY: Duration = Duration::from_secs(60);
 /// A token must outlast the next run by this much to be left until then.
 const REFRESH_MARGIN_SECONDS: u32 = 60;
+
+/// Whole hours.
+const CLEANUP_SECONDS: RangeInclusive<u32> = 3_600..=86_400;
+const CLEANUP_DEFAULT: u32 = 6 * 3_600;
+const CLEANUP_PAUSED: &str = "telemetryCleanup.paused";
+const CLEANUP_INTERVAL: &str = "telemetryCleanup.intervalSeconds";
 
 /// A token just renewed always lasts until the next run.
 const _: () = assert!(*REFRESH_SECONDS.end() + REFRESH_MARGIN_SECONDS < 30 * 60);
@@ -57,6 +67,7 @@ fn name(job: JobId) -> &'static str {
     match job {
         JobId::OrderTracking => "orderTracking",
         JobId::TokenRefresh => "tokenRefresh",
+        JobId::TelemetryCleanup => "telemetryCleanup",
     }
 }
 
@@ -103,6 +114,10 @@ impl Host {
                 enabled: db.flag(AUTO_REFRESH)?,
                 interval_seconds: self.refresh_seconds()?,
             },
+            JobId::TelemetryCleanup => Config {
+                enabled: !db.flag(CLEANUP_PAUSED)?,
+                interval_seconds: number(db, CLEANUP_INTERVAL, CLEANUP_DEFAULT, &CLEANUP_SECONDS)?,
+            },
         })
     }
 
@@ -121,7 +136,7 @@ impl Host {
     /// What `job` cannot run on its schedule without.
     fn waiting_for(&self, job: JobId) -> Option<api::JobNeed> {
         match job {
-            JobId::OrderTracking => None,
+            JobId::OrderTracking | JobId::TelemetryCleanup => None,
             JobId::TokenRefresh => self.session().renewal_need(),
         }
     }
@@ -133,6 +148,7 @@ impl Host {
                 let (enabled, seconds) = match job {
                     JobId::OrderTracking => (true, *TRACKING_SECONDS.start()),
                     JobId::TokenRefresh => (false, *REFRESH_SECONDS.end()),
+                    JobId::TelemetryCleanup => (true, CLEANUP_DEFAULT),
                 };
                 Timing {
                     enabled,
@@ -161,6 +177,7 @@ impl Host {
             match job {
                 JobId::OrderTracking => host.track_orders(&log).await,
                 JobId::TokenRefresh => host.refresh_token(trigger, &log).await,
+                JobId::TelemetryCleanup => host.clean_telemetry().await,
             }
         })
         .await;
@@ -192,7 +209,11 @@ impl Host {
     fn save(&self, job: JobId, run: &api::JobRun) {
         // The work is done whether or not it can be written down.
         if record(&self.0.db, job, run).is_err() {
-            eprintln!("A job's history could not be saved.");
+            tracing::warn!(
+                name: "job.history_unsaved",
+                { "griddle.job.name" = name(job) },
+                "A job's history could not be saved"
+            );
         }
     }
 
@@ -220,6 +241,7 @@ impl Host {
                 match id {
                     JobId::OrderTracking => &TRACKING_SECONDS,
                     JobId::TokenRefresh => &REFRESH_SECONDS,
+                    JobId::TelemetryCleanup => &CLEANUP_SECONDS,
                 },
             ),
             waiting_for,
@@ -247,6 +269,7 @@ impl Host {
             settings.push(match job {
                 JobId::OrderTracking => (TRACKING_PAUSED, i64::from(!enabled)),
                 JobId::TokenRefresh => (AUTO_REFRESH, i64::from(enabled)),
+                JobId::TelemetryCleanup => (CLEANUP_PAUSED, i64::from(!enabled)),
             });
         }
         if let Some(seconds) = change.interval_seconds {
@@ -261,16 +284,26 @@ impl Host {
                     REFRESH_SECONDS,
                     "Token refresh runs every 5 to 25 whole minutes",
                 ),
+                JobId::TelemetryCleanup => (
+                    CLEANUP_INTERVAL,
+                    CLEANUP_SECONDS,
+                    "Telemetry cleanup runs every 1 to 24 whole hours",
+                ),
             };
-            let whole = job != JobId::TokenRefresh || seconds % 60 == 0;
-            if !bounds.contains(&seconds) || !whole {
+            // The unit the interval is typed in.
+            let unit = match job {
+                JobId::OrderTracking => 1,
+                JobId::TokenRefresh => 60,
+                JobId::TelemetryCleanup => 3_600,
+            };
+            if !bounds.contains(&seconds) || seconds % unit != 0 {
                 return Err(Failure::invalid(refusal));
             }
             settings.push((setting, seconds.into()));
         }
         self.0.db.save_settings(&settings)?;
         match job {
-            JobId::OrderTracking => self.slot(job).reschedule(),
+            JobId::OrderTracking | JobId::TelemetryCleanup => self.slot(job).reschedule(),
             JobId::TokenRefresh => self.refresh_soon(),
         }
         Ok(())

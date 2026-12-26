@@ -7,6 +7,7 @@ mod jobs;
 mod market;
 mod orders;
 mod payoff;
+mod telemetry;
 #[cfg(test)]
 mod typescript;
 
@@ -16,6 +17,7 @@ pub use market::*;
 pub use orders::*;
 pub use payoff::*;
 use serde::{Deserialize, Serialize};
+pub use telemetry::*;
 
 pub const DEFAULT_HOST_ADDR: &str = "127.0.0.1:17345";
 /// Relative to LOCALAPPDATA.

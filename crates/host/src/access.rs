@@ -9,17 +9,24 @@ use std::{
 
 use axum::{
     Json,
-    extract::{Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    extract::{MatchedPath, Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use griddle_api::{self as api, ErrorCode, routes};
+use griddle_api::{self as api, ErrorCode, routes, telemetry_routes};
+use opentelemetry::{
+    propagation::{Extractor, TextMapPropagator},
+    trace::TraceContextExt,
+};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use rand::RngCore;
 use subtle::ConstantTimeEq;
 use tokio::time::Instant;
+use tracing::{Instrument, Span, field::Empty};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-use crate::{Body, Failure, Result, now};
+use crate::{Body, Failure, Refusal, Result, now};
 
 const CODE_TTL: Duration = Duration::from_secs(120);
 const MAX_CODES: usize = 16;
@@ -173,12 +180,104 @@ fn random_secret() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The span of one request. It names the route, never the path or query, and
+/// joins the caller's trace only for a request the check admitted.
+fn request_span(req: &Request, admitted: bool) -> (Span, &'static str, String) {
+    let method = match *req.method() {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::HEAD => "HEAD",
+        Method::OPTIONS => "OPTIONS",
+        Method::PATCH => "PATCH",
+        _ => "_OTHER",
+    };
+    let path = req.uri().path();
+    let route = req.extensions().get::<MatchedPath>().map_or_else(
+        || if is_api(path) { "unmatched" } else { "static" }.to_owned(),
+        |matched| matched.as_str().to_owned(),
+    );
+    let parent = (admitted && is_api(path) && path != routes::SESSION)
+        .then(|| TraceContextPropagator::new().extract(&Headers(req.headers())))
+        .filter(|context| context.span().span_context().is_valid());
+    // Reads that go well are not worth storing, unless someone asked for them.
+    let routine = path.starts_with(telemetry_routes::STATUS)
+        || (parent.is_none() && (method == "GET" || path == routes::ANALYZE));
+    let name = format!("{method} {route}");
+    let span = tracing::info_span!(
+        "http.request",
+        "otel.name" = name.as_str(),
+        "otel.kind" = "server",
+        "otel.status_code" = Empty,
+        "http.request.method" = method,
+        "http.route" = route.as_str(),
+        "http.response.status_code" = Empty,
+        "error.type" = Empty,
+        "griddle.routine" = routine,
+    );
+    if let Some(parent) = parent {
+        // Refused only if the span is not recorded.
+        let _ = span.set_parent(parent);
+    }
+    (span, method, route)
+}
+
+struct Headers<'a>(&'a HeaderMap);
+
+impl Extractor for Headers<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).and_then(|value| value.to_str().ok())
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.keys().map(HeaderName::as_str).collect()
+    }
+}
+
+/// Records how a request ended. Call inside its span.
+fn finished(span: &Span, method: &str, route: &str, response: &Response) {
+    let status = response.status();
+    span.record("http.response.status_code", i64::from(status.as_u16()));
+    if status.is_server_error() {
+        span.record("otel.status_code", "ERROR");
+    }
+    if !status.is_client_error() && !status.is_server_error() {
+        return;
+    }
+    let refusal = response.extensions().get::<Refusal>();
+    let code = refusal
+        .and_then(|refusal| serde_json::to_value(refusal.0).ok())
+        .and_then(|code| code.as_str().map(str::to_owned))
+        .unwrap_or_else(|| status.as_u16().to_string());
+    span.record("error.type", code.as_str());
+    let reason = refusal.map_or("", |refusal| refusal.1);
+    macro_rules! failed {
+        ($level:ident) => {
+            tracing::$level!(name: "http.request.failed", { "http.request.method" = method, "http.route" = route, "http.response.status_code" = status.as_u16(), "error.type" = code.as_str(), "griddle.reason" = reason }, "The request failed")
+        };
+    }
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+        failed!(error);
+    } else {
+        failed!(warn);
+    }
+}
+
 /// Wraps every route, static files and errors included.
 pub(crate) async fn guard(State(access): State<Access>, req: Request, next: Next) -> Response {
-    let mut response = match access.check(&req) {
-        Ok(()) => next.run(req).await,
-        Err(failure) => failure.into_response(),
-    };
+    let checked = access.check(&req);
+    let (span, method, route) = request_span(&req, checked.is_ok());
+    let mut response = async {
+        let response = match checked {
+            Ok(()) => next.run(req).await,
+            Err(failure) => failure.into_response(),
+        };
+        finished(&Span::current(), method, &route, &response);
+        response
+    }
+    .instrument(span.clone())
+    .await;
     let headers = response.headers_mut();
     for (name, value) in [
         (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),

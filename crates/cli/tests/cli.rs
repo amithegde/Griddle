@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use griddle_api::{API_TOKEN_FILE, routes::*};
+use griddle_api::{API_TOKEN_FILE, routes::*, telemetry_routes};
 use serde_json::{Value, json};
 
 struct TestConfig(PathBuf);
@@ -45,6 +45,8 @@ impl Drop for TestConfig {
 struct Request {
     line: String,
     body: Value,
+    /// The trace ID of its `traceparent`.
+    trace: String,
 }
 
 fn read_request(socket: &mut TcpStream, addr: &str) -> Request {
@@ -54,6 +56,7 @@ fn read_request(socket: &mut TcpStream, addr: &str) -> Request {
     let mut length = 0;
     let mut authenticated = false;
     let mut correct_host = false;
+    let mut traces = Vec::new();
     loop {
         let mut header = String::new();
         assert!(reader.read_line(&mut header).unwrap() > 0);
@@ -66,11 +69,24 @@ fn read_request(socket: &mut TcpStream, addr: &str) -> Request {
             "authorization" => authenticated = value == "Bearer mock-secret",
             "host" => correct_host = value == addr,
             "content-length" => length = value.parse().unwrap(),
+            "traceparent" => traces.push(value.to_owned()),
             _ => {}
         }
     }
     assert!(authenticated);
     assert!(correct_host);
+    let [traceparent] = &traces[..] else {
+        panic!("one traceparent, not {traces:?}");
+    };
+    let parts: Vec<_> = traceparent.split('-').collect();
+    let hex = |part: &str, digits| {
+        part.len() == digits && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    assert!(
+        matches!(parts[..], ["00", trace, span, "01"] if hex(trace, 32) && hex(span, 16)),
+        "{traceparent}"
+    );
+    let trace = parts[1].to_owned();
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
     let body = if body.is_empty() {
@@ -81,6 +97,7 @@ fn read_request(socket: &mut TcpStream, addr: &str) -> Request {
     Request {
         line: line.trim_end().into(),
         body,
+        trace,
     }
 }
 
@@ -405,14 +422,16 @@ fn submit_echoes_generated_key_and_preserves_supplied_key_on_api_error() {
         .unwrap();
     assert_eq!(output.status.code(), Some(5));
     assert!(output.stdout.is_empty());
+    let request = server.join().unwrap();
     assert_eq!(
         json_line(&output.stderr),
         json!({
             "code": "conflict", "message": "Key already used", "status": 409, "idempotencyKey": "saved",
+            "traceId": request.trace,
         })
     );
     assert_eq!(
-        server.join().unwrap().body,
+        request.body,
         json!({"previewId": "p1", "idempotencyKey": "saved"})
     );
 }
@@ -567,4 +586,176 @@ fn open_mints_a_login_code_and_prints_the_web_address() {
     server.join().unwrap();
     assert_eq!(output.status.code(), Some(6));
     assert!(output.stdout.is_empty());
+}
+
+const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+#[test]
+fn telemetry_commands_match_the_contract() {
+    let config = TestConfig::new();
+    let cases = [
+        (vec!["status"], format!("GET {}", telemetry_routes::STATUS)),
+        (
+            vec![
+                "logs",
+                "--level",
+                "warning",
+                "--from",
+                "1000",
+                "--to",
+                "2000",
+                "--event",
+                "job.failed",
+                "--attribute",
+                "griddle.job.name=tokenRefresh",
+                "--limit",
+                "5",
+                "--before",
+                "9",
+            ],
+            format!(
+                "GET {}?from=1000&to=2000&level=warning&event=job.failed\
+                 &attribute=griddle.job.name%3DtokenRefresh&before=9&limit=5",
+                telemetry_routes::LOGS
+            ),
+        ),
+        (
+            vec!["logs", "--trace-id", TRACE],
+            format!("GET {}?traceId={TRACE}", telemetry_routes::LOGS),
+        ),
+        (
+            vec!["traces", "--name", "job.run", "--errors", "--min-ms", "250"],
+            format!(
+                "GET {}?name=job.run&errorsOnly=true&minDurationMs=250",
+                telemetry_routes::TRACES
+            ),
+        ),
+        (
+            vec!["trace", TRACE],
+            format!("GET {}?traceId={TRACE}", telemetry_routes::TRACE),
+        ),
+        (
+            vec!["metrics", "griddle.events", "--points", "--limit", "500"],
+            format!(
+                "GET {}?name=griddle.events&points=true&limit=500",
+                telemetry_routes::METRICS
+            ),
+        ),
+    ];
+    for (mut args, target) in cases {
+        args.insert(0, "telemetry");
+        let expected = json!({"logs": [], "traces": [], "series": []});
+        let (output, request) = run(&config, &args, expected.clone());
+        assert_eq!(json_line(&output.stdout), expected);
+        assert_eq!(request.line, format!("{target} HTTP/1.1"));
+        // Reading a trace does not join it.
+        if args[1] == "trace" {
+            assert_ne!(request.trace, TRACE);
+        }
+    }
+
+    let (_, request) = run(
+        &config,
+        &["telemetry", "level", "verbose", "--minutes", "5"],
+        json!({"level": "verbose"}),
+    );
+    assert_eq!(
+        request.line,
+        format!("POST {} HTTP/1.1", telemetry_routes::LEVEL)
+    );
+    assert_eq!(request.body, json!({"level": "verbose", "minutes": 5}));
+
+    // A window measured back from now.
+    let before = chrono::Utc::now().timestamp_millis() - 7_200_000;
+    let (_, request) = run(
+        &config,
+        &["telemetry", "traces", "--since", "2h"],
+        json!({"traces": []}),
+    );
+    let after = chrono::Utc::now().timestamp_millis() - 7_200_000;
+    let (_, from) = request.line.split_once("?from=").unwrap();
+    let from: i64 = from.split_once(' ').unwrap().0.parse().unwrap();
+    assert!((before..=after).contains(&from), "{}", request.line);
+
+    let table = json!({"logs": [{
+        "loggedAt": 1_804_989_600_123_i64, "level": "warning", "event": "job.failed",
+        "body": "A job failed", "traceId": TRACE, "attributes": {"griddle.count": 1}
+    }]});
+    let (output, _) = run(&config, &["--format", "table", "telemetry", "logs"], table);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "loggedAt\tlevel\tevent\tbody\ttraceId\tattributes\n\
+             2027-03-13 21:00:00.123 ET\twarning\tjob.failed\tA job failed\t{TRACE}\t\
+             {{\"griddle.count\":1}}\n"
+        )
+    );
+}
+
+#[test]
+fn a_command_names_one_trace_and_reports_it_when_it_fails() {
+    let config = TestConfig::new();
+    let failure = |args: &[&str]| {
+        let refused = json!({"code": "notFound", "message": "Route not found"});
+        let (addr, server) = mock_server("404 Not Found", String::new(), refused.to_string());
+        let output = config.cli(&addr, args).output().unwrap();
+        assert_eq!(output.status.code(), Some(5));
+        (json_line(&output.stderr), server.join().unwrap())
+    };
+    let (error, first) = failure(&["health"]);
+    assert_eq!(error["traceId"], first.trace);
+    let (error, second) = failure(&["health"]);
+    assert_eq!(error["traceId"], second.trace);
+    assert_ne!(first.trace, second.trace);
+
+    // An agent groups commands under an ID of its own.
+    let chosen = TRACE.to_uppercase();
+    let (error, request) = failure(&["health", "--trace-id", &chosen]);
+    assert_eq!(request.trace, TRACE);
+    assert_eq!(error["traceId"], TRACE);
+    let (output, request) = run(&config, &["--trace-id", TRACE, "positions"], json!({}));
+    assert_eq!(request.trace, TRACE);
+    assert_eq!(json_line(&output.stdout), json!({}));
+
+    for refused in ["0".repeat(32), "4bf9".into()] {
+        let output = config
+            .cli("127.0.0.1:9", &["health", "--trace-id", &refused])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{refused}");
+        assert_eq!(json_line(&output.stderr).get("traceId"), None);
+    }
+}
+
+#[test]
+fn a_telemetry_command_names_the_way_to_read_without_a_host() {
+    let config = TestConfig::new();
+    // Nothing listens here once the listener is gone.
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    for (args, hint) in [
+        (vec!["status"], r#"griddle-host --telemetry "status""#),
+        (
+            vec!["logs", "--level", "warning"],
+            r#"griddle-host --telemetry "logs?level=warning""#,
+        ),
+        (vec!["level", "verbose"], "griddle-host --telemetry-level"),
+    ] {
+        let output = config
+            .cli(&addr, &["telemetry"])
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(4), "{args:?}");
+        let error = json_line(&output.stderr);
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(hint), "{message}");
+        assert!(error["traceId"].is_string(), "{error}");
+    }
+    let output = config.cli(&addr, &["health"]).output().unwrap();
+    let message = json_line(&output.stderr)["message"].clone();
+    assert_eq!(message, "could not reach the Griddle host");
 }

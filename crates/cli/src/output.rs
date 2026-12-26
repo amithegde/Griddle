@@ -36,6 +36,9 @@ pub enum Table {
     Orders,
     Positions,
     Groups,
+    Logs,
+    Traces,
+    Series,
 }
 
 impl Table {
@@ -105,6 +108,45 @@ impl Table {
                     "/profitLossCents",
                 ],
             ),
+            Self::Logs => (
+                "logs",
+                &[
+                    "/loggedAt",
+                    "/level",
+                    "/event",
+                    "/body",
+                    "/traceId",
+                    "/attributes",
+                ],
+            ),
+            Self::Traces => (
+                "traces",
+                &[
+                    "/startedAt",
+                    "/name",
+                    "/status",
+                    "/durationUs",
+                    "/traceId",
+                    "/attributes",
+                ],
+            ),
+            Self::Series => (
+                "series",
+                &[
+                    "/name",
+                    "/unit",
+                    "/count",
+                    "/sum",
+                    "/min",
+                    "/max",
+                    "/attributes",
+                ],
+            ),
+        };
+        // Events a moment apart are told apart.
+        let time = match self {
+            Self::Logs | Self::Traces => "%Y-%m-%d %H:%M:%S%.3f ET",
+            _ => "%Y-%m-%d %H:%M ET",
         };
         let entries = value[list]
             .as_array()
@@ -122,7 +164,7 @@ impl Table {
                     None | Some(Value::Null) => String::new(),
                     // Columns named `…At` hold UTC milliseconds; a table is read
                     // by a person, so it shows ET.
-                    Some(value) if path.ends_with("At") => eastern(value),
+                    Some(value) if path.ends_with("At") => eastern(value, time),
                     Some(Value::String(text)) => text
                         .replace('\\', "\\\\")
                         .replace('\t', "\\t")
@@ -139,17 +181,13 @@ impl Table {
 }
 
 /// Anything that is not an instant is shown as it came.
-fn eastern(value: &Value) -> String {
+fn eastern(value: &Value, format: &str) -> String {
     value
         .as_i64()
         .and_then(DateTime::from_timestamp_millis)
         .map_or_else(
             || value.to_string(),
-            |time| {
-                time.with_timezone(&New_York)
-                    .format("%Y-%m-%d %H:%M ET")
-                    .to_string()
-            },
+            |time| time.with_timezone(&New_York).format(format).to_string(),
         )
 }
 

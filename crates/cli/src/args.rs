@@ -3,7 +3,7 @@ use std::{io, path::PathBuf};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use griddle_api::{
     DEFAULT_HOST_ADDR, Instruction, OrderLeg, OrderLimit, OrderTicket, Price, PriceEffect,
-    Settlement, TimeInForce, UnixMillis,
+    Settlement, TelemetryLevel, TimeInForce, UnixMillis,
 };
 
 use crate::Failure;
@@ -17,6 +17,10 @@ pub struct Cli {
     /// Use compact TSV for list commands.
     #[arg(long, global = true, value_enum, default_value_t = Format::Json)]
     pub format: Format,
+    /// Trace ID this command's requests carry, to group several commands;
+    /// 32 hex digits, a new one otherwise. `telemetry logs` also filters by it.
+    #[arg(long, global = true, value_parser = parse_trace_id)]
+    pub trace_id: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -83,6 +87,140 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<GroupCommand>,
     },
+    /// Read what the host recorded about itself: logs, traces and metrics.
+    Telemetry {
+        #[command(subcommand)]
+        command: TelemetryCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TelemetryCommand {
+    /// The level, the size, what was lost and the latest host runs.
+    Status,
+    /// Events, newest first; the last hour unless a window or --trace-id is given.
+    Logs {
+        #[command(flatten)]
+        window: Window,
+        /// This level and what is more severe.
+        #[arg(long, value_parser = parse_level)]
+        level: Option<TelemetryLevel>,
+        #[arg(long)]
+        event: Option<String>,
+        /// KEY=VALUE, for a recorded attribute such as griddle.order.id.
+        #[arg(long)]
+        attribute: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Only rows before this ID, to read further back.
+        #[arg(long)]
+        before: Option<i64>,
+    },
+    /// The first span of each stored trace, newest first.
+    Traces {
+        #[command(flatten)]
+        window: Window,
+        /// Part of the span name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Only traces that hold an error.
+        #[arg(long)]
+        errors: bool,
+        #[arg(long)]
+        min_ms: Option<u64>,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        before: Option<i64>,
+    },
+    /// Every span and log of one trace.
+    Trace {
+        // Its own name: `trace_id` is the global option.
+        #[arg(value_name = "TRACE_ID", value_parser = parse_trace_id)]
+        read: String,
+    },
+    /// Totals per series.
+    Metrics {
+        name: Option<String>,
+        #[command(flatten)]
+        window: Window,
+        /// Include each export interval.
+        #[arg(long)]
+        points: bool,
+        /// The most points, the newest kept: 1 to 1000, 100 unless given.
+        #[arg(long, requires = "points")]
+        limit: Option<u32>,
+    },
+    /// Store another level for a while.
+    Level {
+        #[arg(value_parser = parse_level)]
+        level: TelemetryLevel,
+        /// 1 to 240; 15 unless given.
+        #[arg(long)]
+        minutes: Option<u32>,
+    },
+}
+
+/// The time read: the last hour unless given.
+#[derive(Args)]
+pub struct Window {
+    /// How far back, such as 30m, 4h or 2d.
+    #[arg(long, value_parser = parse_since, conflicts_with_all = ["from", "to"])]
+    since: Option<i64>,
+    /// Lower bound in Unix milliseconds.
+    #[arg(long, allow_negative_numbers = true)]
+    from: Option<UnixMillis>,
+    /// Upper bound in Unix milliseconds.
+    #[arg(long, allow_negative_numbers = true)]
+    to: Option<UnixMillis>,
+}
+
+impl Window {
+    /// The lower and upper bound asked for.
+    pub fn bounds(self) -> (Option<UnixMillis>, Option<UnixMillis>) {
+        let since = self
+            .since
+            .map(|since| chrono::Utc::now().timestamp_millis() - since);
+        (since.or(self.from), self.to)
+    }
+}
+
+/// A duration in milliseconds.
+fn parse_since(value: &str) -> Result<i64, String> {
+    [
+        ("s", 1_000),
+        ("m", 60_000),
+        ("h", 3_600_000),
+        ("d", 86_400_000),
+    ]
+    .iter()
+    .find_map(|(unit, millis)| {
+        let count: u32 = value.strip_suffix(unit)?.parse().ok()?;
+        Some(i64::from(count) * millis)
+    })
+    .ok_or_else(|| "expected a whole number followed by s, m, h or d".into())
+}
+
+fn parse_level(value: &str) -> Result<TelemetryLevel, String> {
+    match value {
+        "verbose" => Ok(TelemetryLevel::Verbose),
+        "status" => Ok(TelemetryLevel::Status),
+        "warning" => Ok(TelemetryLevel::Warning),
+        "error" => Ok(TelemetryLevel::Error),
+        _ => Err("level must be verbose, status, warning or error".into()),
+    }
+}
+
+/// A W3C trace ID, which is not all zeros.
+fn parse_trace_id(value: &str) -> Result<String, String> {
+    let valid = value.len() == 32
+        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && value.bytes().any(|byte| byte != b'0');
+    if valid {
+        Ok(value.to_ascii_lowercase())
+    } else {
+        Err("a trace ID is 32 hex digits, not all zeros".into())
+    }
 }
 
 #[derive(Subcommand)]

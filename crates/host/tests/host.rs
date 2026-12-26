@@ -18,7 +18,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use griddle_api as api;
-use griddle_host::{Access, Assets, Host, load_token, local_listener};
+use griddle_host::{Access, Assets, Host, Telemetry, load_token, local_listener};
 use griddle_pricing as pricing;
 use griddle_schwab::{ClientConfig, TokenGrant};
 use serde_json::{Value, json};
@@ -52,6 +52,7 @@ mod jobs;
 mod security;
 #[cfg(windows)]
 mod sign_in;
+mod telemetry;
 
 #[derive(Default)]
 enum QuoteMode {
@@ -84,6 +85,7 @@ struct Mock {
     /// Lists a whole SPXW chain, slowly, priced at [`CARRY`] and [`skew`].
     chain_priced: AtomicBool,
     hours_unavailable: AtomicBool,
+    expirations_unavailable: AtomicBool,
     reject_send: AtomicBool,
     cancel_failure: AtomicUsize,
     hold_next_order_read: AtomicBool,
@@ -172,7 +174,8 @@ impl Fixture {
 
     /// A host with no token, as it starts.
     fn open(&self, live: bool, config: ClientConfig) -> Host {
-        Host::open(self.directory.path(), config, None, live, None).unwrap()
+        let off = Telemetry::off();
+        Host::open(self.directory.path(), config, None, live, None, off).unwrap()
     }
 
     /// A host holding a fresh token that cannot be refreshed.
@@ -377,7 +380,10 @@ async fn quotes(State(mock): State<Arc<Mock>>) -> Response {
     Json(data).into_response()
 }
 
-async fn expirations() -> Json<Value> {
+async fn expirations(State(mock): State<Arc<Mock>>) -> Response {
+    if mock.expirations_unavailable.load(Ordering::SeqCst) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     // Schwab may still list an expiry that passed at midnight in New York.
     let yesterday = Utc::now()
         .with_timezone(&chrono_tz::America::New_York)
@@ -391,6 +397,7 @@ async fn expirations() -> Json<Value> {
         {"expirationDate":"2030-01-18","daysToExpiration":30,"expirationType":"S","standard":true,"optionRoots":"SPX","settlementType":"A"},
         {"expirationDate":"2030-01-18","daysToExpiration":30,"expirationType":"S","standard":true,"optionRoots":["SPX","SPXW"],"settlementType":"P"}
     ]}))
+    .into_response()
 }
 
 const CARRY: pricing::Rates = pricing::Rates {

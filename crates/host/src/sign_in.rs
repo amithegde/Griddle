@@ -24,6 +24,7 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::{net::TcpStream, task::JoinHandle, time::timeout};
 use tokio_rustls::TlsAcceptor;
+use tracing::{Instrument, Span};
 use url::Url;
 
 use crate::{Body, Failure, Host, Result, local_listener, now, session, session::Session};
@@ -196,6 +197,11 @@ impl Host {
         if state.generation == attempt.generation {
             state.supersede();
             state.error = Some(reason);
+            tracing::warn!(
+                name: "sign_in.failed",
+                { "griddle.reason" = reason },
+                "The sign-in did not connect"
+            );
         }
     }
 
@@ -249,6 +255,7 @@ impl Host {
             MemoryStore::new(Some(grant), attempt.app.clone(), self.0.saved.clone()),
             self.0.account.clone(),
         )?;
+        let id = next.id.clone();
         let previous = {
             let mut state = self.sign_ins();
             if state.generation != attempt.generation {
@@ -263,6 +270,11 @@ impl Host {
             }
             self.swap_session(next)
         };
+        tracing::info!(
+            name: "token.connected",
+            { "griddle.connection.id" = id.as_str() },
+            "A Schwab token was connected"
+        );
         previous.retire().await;
         Ok(())
     }
@@ -379,6 +391,7 @@ pub(crate) async fn start(
         expires_at,
         listener,
     });
+    tracing::info!(name: "sign_in.started", "A sign-in was started");
     Ok(Json(response))
 }
 
@@ -442,7 +455,8 @@ async fn complete(host: &Host, attempt: Arc<Attempt>, callback: String) -> Resul
     };
     // A dropped connection must not abandon a code already being exchanged.
     let host = host.clone();
-    tokio::spawn(async move { host.exchange(attempt, authorization, callback).await })
+    let exchange = async move { host.exchange(attempt, authorization, callback).await };
+    tokio::spawn(exchange.instrument(Span::current()))
         .await
         .map_err(|_| Failure::internal())?
 }
@@ -523,7 +537,11 @@ async fn answer(
         // the user may vouch for the address, by pasting it.
         if !carries_state(&callback) {
             (StatusCode::BAD_REQUEST, PASTE_PAGE)
-        } else if complete(&host, attempt.clone(), callback).await.is_ok() {
+        } else if complete(&host, attempt.clone(), callback)
+            .instrument(tracing::info_span!("sign_in.callback"))
+            .await
+            .is_ok()
+        {
             (StatusCode::OK, CONNECTED_PAGE)
         } else {
             (StatusCode::BAD_REQUEST, FAILED_PAGE)

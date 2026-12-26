@@ -5,9 +5,9 @@ mod output;
 
 use std::{io::Write, process::ExitCode};
 
-use args::{Cli, Command, GroupCommand, OrderCommand, OrdersCommand};
+use args::{Cli, Command, GroupCommand, OrderCommand, OrdersCommand, TelemetryCommand};
 use clap::{Parser, error::ErrorKind};
-use griddle_api::{routes::*, *};
+use griddle_api::{routes::*, telemetry_routes, *};
 use http::Host;
 use output::{Report, Table};
 use reqwest::StatusCode;
@@ -21,6 +21,8 @@ struct Failure {
     message: String,
     status: Option<u16>,
     idempotency_key: Option<String>,
+    /// Names the requests in the host's telemetry.
+    trace_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -38,6 +40,7 @@ impl Failure {
             message: message.into(),
             status: None,
             idempotency_key: None,
+            trace_id: None,
         }
     }
 
@@ -49,7 +52,7 @@ impl Failure {
         Self::new(3, "configuration", message)
     }
 
-    fn transport(message: &str) -> Self {
+    fn transport(message: impl Into<String>) -> Self {
         Self::new(4, "transport", message)
     }
 
@@ -60,6 +63,7 @@ impl Failure {
             message: error.message,
             status: None,
             idempotency_key: None,
+            trace_id: None,
         }
     }
 
@@ -88,6 +92,14 @@ impl Failure {
         self
     }
 
+    /// Adds the trace to read about this failure, unless nothing was sent.
+    fn in_trace(mut self, trace_id: &str) -> Self {
+        if !matches!(self.code, FailureCode::Local("invalidInput")) {
+            self.trace_id = Some(trace_id.to_owned());
+        }
+        self
+    }
+
     fn report(self) -> ExitCode {
         let mut body = json!({ "code": self.code, "message": self.message });
         if let Some(status) = self.status {
@@ -95,6 +107,9 @@ impl Failure {
         }
         if let Some(key) = self.idempotency_key {
             body["idempotencyKey"] = json!(key);
+        }
+        if let Some(trace_id) = self.trace_id {
+            body["traceId"] = json!(trace_id);
         }
         let _ = writeln!(std::io::stderr().lock(), "{body}");
         self.exit.into()
@@ -117,9 +132,11 @@ async fn main() -> ExitCode {
         Err(error) => return Failure::input(error.to_string()).report(),
     };
     let result = async {
-        let host = Host::from_config(&cli.host)?;
-        let report = execute(&host, cli.command).await?;
-        report.write(cli.format)
+        let host = Host::from_config(&cli.host)?.traced(cli.trace_id.clone());
+        execute(&host, cli.command, cli.trace_id)
+            .await
+            .and_then(|report| report.write(cli.format))
+            .map_err(|error| error.in_trace(host.trace_id()))
     }
     .await;
     match result {
@@ -128,7 +145,11 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn execute(host: &Host, command: Command) -> Result<Report, Failure> {
+async fn execute(
+    host: &Host,
+    command: Command,
+    trace_id: Option<String>,
+) -> Result<Report, Failure> {
     const EMPTY: [(&str, &str); 0] = [];
     let (value, table) = match command {
         Command::Health => (host.get(HEALTH, &EMPTY).await?, None),
@@ -256,6 +277,7 @@ async fn execute(host: &Host, command: Command) -> Result<Report, Failure> {
                 Some(Table::Orders),
             ),
         },
+        Command::Telemetry { command } => telemetry(host, command, trace_id).await?,
         Command::Positions => (host.get(POSITIONS, &EMPTY).await?, Some(Table::Positions)),
         Command::StrategyGroups { command } => match command.unwrap_or(GroupCommand::List) {
             GroupCommand::List => (
@@ -286,6 +308,91 @@ async fn execute(host: &Host, command: Command) -> Result<Report, Failure> {
         },
     };
     Ok(Report { value, table })
+}
+
+async fn telemetry(
+    host: &Host,
+    command: TelemetryCommand,
+    trace_id: Option<String>,
+) -> Result<(serde_json::Value, Option<Table>), Failure> {
+    const EMPTY: [(&str, &str); 0] = [];
+    Ok(match command {
+        TelemetryCommand::Status => (host.get(telemetry_routes::STATUS, &EMPTY).await?, None),
+        TelemetryCommand::Logs {
+            window,
+            level,
+            event,
+            attribute,
+            limit,
+            before,
+        } => {
+            let (from, to) = window.bounds();
+            let request = TelemetryLogsRequest {
+                from,
+                to,
+                level,
+                trace_id,
+                event,
+                attribute,
+                before,
+                limit,
+            };
+            (
+                host.get(telemetry_routes::LOGS, &request).await?,
+                Some(Table::Logs),
+            )
+        }
+        TelemetryCommand::Traces {
+            window,
+            name,
+            errors,
+            min_ms,
+            limit,
+            before,
+        } => {
+            let (from, to) = window.bounds();
+            let request = TelemetryTracesRequest {
+                from,
+                to,
+                name,
+                errors_only: errors.then_some(true),
+                min_duration_ms: min_ms,
+                before,
+                limit,
+            };
+            (
+                host.get(telemetry_routes::TRACES, &request).await?,
+                Some(Table::Traces),
+            )
+        }
+        TelemetryCommand::Trace { read } => {
+            let request = TelemetryTraceRequest { trace_id: read };
+            (host.get(telemetry_routes::TRACE, &request).await?, None)
+        }
+        TelemetryCommand::Metrics {
+            name,
+            window,
+            points,
+            limit,
+        } => {
+            let (from, to) = window.bounds();
+            let request = TelemetryMetricsRequest {
+                name,
+                from,
+                to,
+                points: points.then_some(true),
+                limit,
+            };
+            (
+                host.get(telemetry_routes::METRICS, &request).await?,
+                Some(Table::Series),
+            )
+        }
+        TelemetryCommand::Level { level, minutes } => {
+            let request = TelemetryLevelRequest { level, minutes };
+            (host.post(telemetry_routes::LEVEL, &request).await?, None)
+        }
+    })
 }
 
 async fn open(host: &Host, print_url: bool) -> Result<serde_json::Value, Failure> {

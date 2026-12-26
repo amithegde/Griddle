@@ -35,6 +35,26 @@ pub enum Error {
     StreamClosed,
 }
 
+impl Error {
+    /// Names the kind of failure without any of its text, for telemetry.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::AuthorizationRequired => "authorization_required",
+            Self::Store(_) => "store",
+            Self::InvalidInput(_) => "invalid_input",
+            Self::Malformed(_) => "malformed",
+            Self::Transport => "transport",
+            Self::Timeout => "timeout",
+            Self::RateLimited => "rate_limited",
+            Self::RefreshRejected => "refresh_rejected",
+            Self::Http { .. } => "http",
+            Self::StreamCode(_) => "stream_code",
+            Self::StreamCapacity => "stream_capacity",
+            Self::StreamClosed => "stream_closed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountNumber {

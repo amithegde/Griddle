@@ -10,6 +10,8 @@ use crate::UnixMillis;
 pub enum JobId {
     OrderTracking,
     TokenRefresh,
+    /// Deletes telemetry older than it is kept.
+    TelemetryCleanup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

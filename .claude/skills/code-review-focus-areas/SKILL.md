@@ -17,7 +17,7 @@ description: Supplies boundary-specific questions for Griddle reviews. Use to in
 | Local HTTP | CONTRACT | Are Host, Origin, and bearer enforced on every route? Are requests bounded and previews bound to an immutable intent? |
 | Browser to host | AUTH | Can a login code be replayed, outlive its window, or reach a log? Can a browser obtain the API token? Does a static or fallback response skip a header or check? |
 | Schwab sign-in | AUTH | Can a callback reach the listener with another Host, path, or state, or outside a pending attempt? Can a cancelled or older exchange install a grant? Does the code, token, or app secret reach a log or response? |
-| Schwab token | SECRET | Can the token or app credentials reach disk, logs, errors, browser storage, or a response other than the export? Can a late refresh or earlier preview survive removal or replacement? |
+| Schwab token | SECRET | Can the token or app credentials reach disk, logs, telemetry, errors, browser storage, or a response other than the export? Does a new span or event pass only listed attributes and fixed text? Can a late refresh or earlier preview survive removal or replacement? |
 | Web app | WEB | Can an edit, stale feed, late response, double click, or reload send an unreviewed or second order? Does the page decide anything the host should? Is an unknown value shown as a number? |
 | Storage | CONTRACT | Can concurrent requests, a partial write, or a persisted-shape change break replay or reconciliation? |
 | UI and adapters | GAP | Does the normal API path enforce each invariant and expose pending or unknown execution state? |

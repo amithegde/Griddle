@@ -117,6 +117,7 @@ async fn a_version_1_database_gains_the_setting_and_keeps_its_rows() {
         None,
         false,
         None,
+        Telemetry::off(),
     );
     assert!(later.is_err());
 }

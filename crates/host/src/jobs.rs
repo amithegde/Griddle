@@ -17,6 +17,7 @@ use tokio::{
     sync::{Notify, OwnedMutexGuard},
     time::{Instant, sleep_until},
 };
+use tracing::{Instrument, Span, field::Empty};
 
 use crate::now;
 
@@ -178,7 +179,7 @@ pub(crate) fn start(claim: Claim, run: impl Future<Output = ()> + Send + 'static
 
 async fn execute(claim: Claim, run: impl Future<Output = ()> + Send + 'static) {
     if tokio::spawn(run).await.is_err_and(|error| error.is_panic()) {
-        eprintln!("A job panicked. It will run again.");
+        tracing::error!(name: "job.panicked", "A job panicked. It will run again");
     }
     drop(claim);
 }
@@ -200,6 +201,12 @@ impl Log {
     }
 
     fn push(&self, error: bool, message: String) {
+        // A step follows the job history's rule, so it may be recorded whole.
+        if error {
+            tracing::warn!(name: "job.step", "{message}");
+        } else {
+            tracing::debug!(name: "job.step", "{message}");
+        }
         self.steps().push(api::JobStep {
             at: now(),
             error,
@@ -312,21 +319,60 @@ pub(crate) async fn perform<F>(
 where
     F: Future<Output = Report> + Send + 'static,
 {
-    let attempt = Attempt::start();
-    let report = match tokio::spawn(body(attempt.log.clone())).await {
-        Ok(report) => report,
-        Err(_) => {
-            const STOPPED: &str = "The run stopped on an internal error";
-            eprintln!("The {job} job panicked. It will run again.");
-            attempt.log.error(STOPPED);
-            Report::failed(STOPPED)
+    let span = tracing::info_span!(
+        "job.run",
+        "griddle.job.name" = job,
+        "griddle.job.trigger" = match trigger {
+            api::JobTrigger::Scheduled => "scheduled",
+            api::JobTrigger::Manual => "manual",
+            api::JobTrigger::OnDemand => "onDemand",
+        },
+        "griddle.job.outcome" = Empty,
+        "otel.status_code" = Empty,
+        // Order reads come every few seconds; one that goes well is not kept.
+        "griddle.routine" = job == "orderTracking" && trigger == api::JobTrigger::Scheduled,
+    );
+    async {
+        let attempt = Attempt::start();
+        let run = body(attempt.log.clone()).instrument(Span::current());
+        let report = match tokio::spawn(run).await {
+            Ok(report) => report,
+            Err(_) => {
+                const STOPPED: &str = "The run stopped on an internal error";
+                tracing::error!(
+                    name: "job.panicked",
+                    { "griddle.job.name" = job },
+                    "A job panicked. It will run again"
+                );
+                attempt.log.error(STOPPED);
+                Report::failed(STOPPED)
+            }
+        };
+        let span = Span::current();
+        span.record(
+            "griddle.job.outcome",
+            match report.outcome {
+                api::JobOutcome::Succeeded => "succeeded",
+                api::JobOutcome::Failed => "failed",
+                api::JobOutcome::Skipped => "skipped",
+            },
+        );
+        if report.outcome == api::JobOutcome::Failed {
+            span.record("otel.status_code", "ERROR");
+            tracing::warn!(
+                name: "job.failed",
+                { "griddle.job.name" = job, "griddle.job.summary" = report.summary.as_str() },
+                "A job failed"
+            );
         }
-    };
-    slot.note(trigger, &report);
-    if report.done_elsewhere && trigger == api::JobTrigger::Scheduled {
-        return None;
+        slot.note(trigger, &report);
+        if report.done_elsewhere && trigger == api::JobTrigger::Scheduled {
+            return None;
+        }
+        Some(attempt.entry(trigger, report))
     }
-    Some(attempt.entry(trigger, report))
+    .instrument(span)
+    .await
 }
 
 /// Why a Schwab call failed, from the kind of error alone and never its text.
@@ -685,6 +731,41 @@ mod tests {
             ]
         );
         assert_eq!(run.summary, "The run stopped on an internal error");
+    }
+
+    #[tokio::test]
+    async fn a_panicked_run_leaves_its_mark_in_its_trace_without_the_panic_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let telemetry =
+            crate::Telemetry::open(directory.path(), api::TelemetryLevel::Status, false);
+        let _default = tracing::dispatcher::set_default(&telemetry.dispatch());
+        perform(
+            "test",
+            &Slot::default(),
+            api::JobTrigger::Manual,
+            |_| async {
+                if true {
+                    panic!("private panic text");
+                }
+                Report::succeeded("never")
+            },
+        )
+        .await;
+        assert!(telemetry.flush(Duration::from_secs(20)));
+
+        let read = |query: &str| crate::read_offline(directory.path(), query).unwrap();
+        let logs: serde_json::Value = serde_json::from_str(&read("logs")).unwrap();
+        let panicked = logs["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|log| log["event"] == "job.panicked")
+            .unwrap();
+        let trace = panicked["traceId"].as_str().unwrap();
+        let trace = read(&format!("trace?traceId={trace}"));
+        assert!(trace.contains("\"name\":\"job.run\""), "{trace}");
+        assert!(!trace.contains("private panic text"), "{trace}");
+        assert!(!read("logs").contains("private panic text"));
     }
 
     #[tokio::test]

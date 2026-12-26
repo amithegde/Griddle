@@ -164,7 +164,7 @@ export type JobHistoryRequest = { job: JobId, };
 
 export type JobHistoryResponse = { runs: Array<JobRun>, };
 
-export type JobId = "orderTracking" | "tokenRefresh";
+export type JobId = "orderTracking" | "tokenRefresh" | "telemetryCleanup";
 
 export type JobOutcome = "succeeded" | "failed" | "skipped";
 

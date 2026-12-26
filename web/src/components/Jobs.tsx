@@ -20,12 +20,17 @@ const names: Record<JobId, [name: string, does: string]> = {
     "Token refresh",
     "Renews the Schwab access token, which lasts 30 minutes, before it expires. Pause and Resume are the automatic refresh setting.",
   ],
+  telemetryCleanup: [
+    "Telemetry cleanup",
+    "Deletes the host's logs and traces after 4 working days, and its metrics after a month.",
+  ],
 };
 
 /** What each interval is shown and typed in. */
 const units: Record<JobId, [seconds: number, short: string, name: string]> = {
   orderTracking: [1, "s", "seconds"],
   tokenRefresh: [60, "min", "minutes"],
+  telemetryCleanup: [3600, "h", "hours"],
 };
 
 const needs: Record<JobNeed, string> = {

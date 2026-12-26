@@ -23,16 +23,15 @@ app credentials yourself.
   --settlement am|pm --near 5`. Omit `--near` for the full chain. The filter
   keeps both rights at the nearest distinct strikes, using mark then last.
 - `griddle quotes SYMBOL [SYMBOL ...]` polls underlying and option quotes.
-- `griddle analyze --ticket FILE` runs payoff analysis. Use `--ticket -`
-  for stdin or pass the leg flags below. Optional flags include
-  `--valuation-at`, `--iv-multiplier`, and paired `--spot-low`/`--spot-high`.
+- `griddle analyze --ticket FILE` (`-` for stdin, or the leg flags below) runs
+  payoff analysis. Options: `--valuation-at`, `--iv-multiplier`, and paired
+  `--spot-low`/`--spot-high`.
 - `griddle orders open` and `griddle orders history --limit 20` track orders.
   History also accepts `--from-entered-at` and `--to-entered-at` in Unix ms.
   Cancel by local ID with `griddle order cancel --order-id ID`.
-- `griddle positions` and `griddle strategy-groups` list positions and
-  groups. Use `strategy-groups create --name NAME --position-id ID`
-  (repeat for each position), `strategy-groups rename --group-id ID --name NAME`,
-  or `strategy-groups ungroup --group-id ID` to manage groups.
+- `griddle positions` and `griddle strategy-groups` list positions and groups.
+  Manage them with `strategy-groups create --name NAME --position-id ID` (one
+  flag each), `rename --group-id ID --name NAME`, or `ungroup --group-id ID`.
 
 1. Preview with `griddle order preview --ticket FILE` or `--ticket -`.
    Supply an API `OrderTicket` with `symbol`, `legs`, `quantity`,
@@ -52,12 +51,10 @@ app credentials yourself.
    check open orders and history before retrying with the same preview ID
    and key.
 
-JSON times are UTC Unix milliseconds; table output shows them in ET.
-
-Success produces one JSON line. `--format table` produces compact TSV
-with a header and blank cells for missing values on list commands. Use
-JSON for full response metadata, including unavailable quote symbols.
-Errors produce one JSON line on stderr with `code` and `message`.
+Success prints one JSON line with times in UTC Unix ms; `--format table` prints
+list commands as TSV in ET, blank where a value is missing. Use JSON for full
+metadata, including unavailable quote symbols. An error is one JSON line on
+stderr with `code`, `message`, and usually `traceId`.
 
 | Exit | Meaning |
 | --- | --- |
@@ -70,3 +67,13 @@ Errors produce one JSON line on stderr with `code` and `message`.
 | 7 | Unknown submission or cancellation outcome |
 | 8 | Could not write stdout |
 | 9 | Order submission or cancellation rejected |
+
+## Debug the host
+
+1. Run `griddle telemetry trace ID` with a failed command's `traceId`.
+   `--trace-id HEX32` groups several commands under one.
+2. Otherwise run `griddle telemetry logs --level warning --since 4h`, or
+   `traces --errors`, `metrics`, or `logs --attribute griddle.order.id=ID`;
+   see [telemetry](../../../docs/telemetry.md).
+3. For more, run `griddle telemetry level verbose` and repeat the action. When
+   the host is down, the error names the `griddle-host --telemetry` command.

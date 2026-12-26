@@ -17,6 +17,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
+use tracing::{Instrument, Span, field::Empty};
 use url::Url;
 
 use crate::{Error, SchwabClient, Secret, rest::is_loopback, types::option_wire_parts};
@@ -414,11 +415,46 @@ struct Shared {
 
 impl Shared {
     fn emit(&self, event: StreamEvent) {
+        record(&event);
         let _ = self.events.send(event);
     }
 
     fn clear(&self) {
         self.cache.write().expect("stream cache lock").clear();
+    }
+}
+
+/// Records the stream's state changes and faults. Quotes, heartbeats and
+/// account activity are too many to keep and carry what is not recorded.
+fn record(event: &StreamEvent) {
+    match event {
+        StreamEvent::Connected => {
+            tracing::info!(name: "stream.connected", "The stream connected");
+        }
+        StreamEvent::Disconnected => {
+            tracing::info!(name: "stream.disconnected", "The stream disconnected");
+        }
+        StreamEvent::Error { kind } => {
+            tracing::warn!(name: "stream.fault", { "griddle.reason" = *kind }, "The stream failed")
+        }
+        StreamEvent::CommandRejected { service, code } => {
+            tracing::warn!(name: "stream.command_rejected", { "griddle.stream.service" = match service {
+                Some(StreamService::Equities) => "equities",
+                Some(StreamService::Options) => "options",
+                Some(StreamService::AccountActivity) => "accountActivity",
+                None => "admin",
+            }, "griddle.stream.code" = *code }, "Schwab rejected a stream command")
+        }
+        StreamEvent::FeedStale { feed } => {
+            tracing::warn!(name: "stream.feed_stale", { "griddle.stream.feed" = match feed {
+                Feed::Equity => "equity",
+                Feed::EquityOption => "equityOption",
+                Feed::IndexOption => "indexOption",
+            } }, "A quote feed is stale")
+        }
+        StreamEvent::Heartbeat { .. }
+        | StreamEvent::QuoteUpdated { .. }
+        | StreamEvent::AccountActivity { .. } => {}
     }
 }
 
@@ -560,7 +596,7 @@ async fn run_owner(
         }
         let opened = tokio::select! {
             _ = idle_or_closed(&mut interrupt) => continue,
-            opened = open(&client, &mut preferences, rejected_token.take()) => opened,
+            opened = connecting(&client, &mut preferences, rejected_token.take()) => opened,
         };
         let mut delivery = None;
         let mut was_connected = false;
@@ -632,6 +668,30 @@ fn backoff(failures: u32, fault: &Fault, preference_retry: Option<Instant>) -> D
     let seconds = (2u64 << failures.saturating_sub(1).min(6)).min(120);
     let jitter = rand::random_range(0.75..=1.25);
     Duration::from_secs_f64((seconds as f64 * jitter).clamp(2.0, 120.0))
+}
+
+/// `open`, in its span.
+async fn connecting(
+    client: &SchwabClient,
+    cache: &mut PrefCache,
+    rejected: Option<Secret>,
+) -> Result<(Session, Secret), Fault> {
+    let span = tracing::info_span!(
+        "stream.connect",
+        "otel.status_code" = Empty,
+        "error.type" = Empty,
+    );
+    async {
+        let opened = open(client, cache, rejected).await;
+        if let Err(fault) = &opened {
+            let span = Span::current();
+            span.record("otel.status_code", "ERROR");
+            span.record("error.type", fault.label());
+        }
+        opened
+    }
+    .instrument(span)
+    .await
 }
 
 async fn open(

@@ -2,9 +2,9 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use griddle_api::{
     API_TOKEN_FILE, ApiError, CancelOrderRequest, CancelOrderResponse, CancellationState,
-    SubmissionState, SubmitOrderRequest, SubmitOrderResponse,
+    SubmissionState, SubmitOrderRequest, SubmitOrderResponse, telemetry_routes,
 };
-use reqwest::{Client, RequestBuilder, StatusCode, header::HeaderValue};
+use reqwest::{Client, RequestBuilder, StatusCode, Url, header::HeaderValue};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -14,6 +14,8 @@ pub struct Host {
     client: Client,
     base: String,
     authorization: HeaderValue,
+    /// Every request of one command carries it.
+    trace_id: String,
 }
 
 impl Host {
@@ -53,7 +55,20 @@ impl Host {
             client,
             base: format!("http://{addr}"),
             authorization,
+            trace_id: uuid::Uuid::new_v4().simple().to_string(),
         })
+    }
+
+    /// Joins the trace `id`, if one was chosen.
+    pub fn traced(mut self, id: Option<String>) -> Self {
+        if let Some(id) = id {
+            self.trace_id = id;
+        }
+        self
+    }
+
+    pub fn trace_id(&self) -> &str {
+        &self.trace_id
     }
 
     /// The web app address with a login code in the fragment, which is never sent.
@@ -156,17 +171,21 @@ impl Host {
         allow_empty: bool,
         unknown_outcome: Option<fn() -> Failure>,
     ) -> Result<Value, Failure> {
+        // The caller's span: any ID will do, the host starts its own.
+        let span = &uuid::Uuid::new_v4().simple().to_string()[..16];
         let request = request
             .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+            .header("traceparent", format!("00-{}-{span}-01", self.trace_id))
             .build()
             .map_err(|_| Failure::input("could not encode the HTTP request"))?;
+        let url = request.url().clone();
         let response = self.client.execute(request).await.map_err(|err| {
             if let Some(unknown) = unknown_outcome
                 && (err.is_timeout() || !err.is_connect())
             {
                 unknown()
             } else {
-                Failure::transport("could not reach the Griddle host")
+                Failure::transport(unreachable(&url))
             }
         })?;
         let status = response.status();
@@ -201,6 +220,28 @@ impl Host {
             .with_status(status)
         })
     }
+}
+
+/// Says that the host cannot be reached and, for its telemetry, how to read
+/// that without it.
+fn unreachable(url: &Url) -> String {
+    const UNREACHABLE: &str = "could not reach the Griddle host";
+    let Some(route) = url.path().strip_prefix(telemetry_routes::STATUS) else {
+        return UNREACHABLE.into();
+    };
+    if url.path() == telemetry_routes::LEVEL {
+        return format!("{UNREACHABLE}; start it with griddle-host --telemetry-level LEVEL");
+    }
+    let route = match route.trim_start_matches('/') {
+        "" => "status",
+        route => route,
+    };
+    let query = url
+        .query()
+        .map_or_else(String::new, |query| format!("?{query}"));
+    format!(
+        "{UNREACHABLE}; read what it recorded with: griddle-host --telemetry \"{route}{query}\""
+    )
 }
 
 #[cfg(test)]

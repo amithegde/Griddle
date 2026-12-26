@@ -1,8 +1,12 @@
-use std::{net::SocketAddrV4, path::PathBuf};
+use std::{
+    io::Write,
+    net::SocketAddrV4,
+    path::{Path, PathBuf},
+};
 
-use clap::Parser;
-use griddle_api::DEFAULT_HOST_ADDR;
-use griddle_host::{Access, Assets, Host, load_token, local_listener};
+use clap::{Parser, ValueEnum};
+use griddle_api::{DEFAULT_HOST_ADDR, TelemetryLevel};
+use griddle_host::{Access, Assets, Host, Telemetry, load_token, local_listener, read_offline};
 use griddle_schwab::{ClientConfig, DpapiStore};
 
 #[derive(Parser)]
@@ -20,34 +24,89 @@ struct Args {
     /// Open the web app in the default browser once listening.
     #[arg(long, requires = "web_dir")]
     open: bool,
+    /// The least severe telemetry to store.
+    #[arg(long, value_enum, default_value_t = Level::Status)]
+    telemetry_level: Level,
+    /// Print recorded telemetry and exit, without starting the host: status,
+    /// logs, traces, trace or metrics, with the query of the matching route
+    /// below /v1/telemetry, such as "logs?level=warning".
+    #[arg(long, value_name = "QUERY")]
+    telemetry: Option<String>,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Level {
+    Verbose,
+    Status,
+    Warning,
+    Error,
+}
+
+impl From<Level> for TelemetryLevel {
+    fn from(level: Level) -> Self {
+        match level {
+            Level::Verbose => Self::Verbose,
+            Level::Status => Self::Status,
+            Level::Warning => Self::Warning,
+            Level::Error => Self::Error,
+        }
+    }
+}
+
+type Outcome = Result<(), Box<dyn std::error::Error>>;
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Outcome {
     let args = Args::parse();
-    let assets = match &args.web_dir {
-        Some(directory) => Assets::load(directory)?,
-        None => Assets::default(),
-    };
-    let listener = local_listener(args.host).await?;
     let directory = std::env::var_os("LOCALAPPDATA")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .ok_or("LOCALAPPDATA is not set")?
         .join("Griddle");
-    std::fs::create_dir_all(&directory)?;
+    if let Some(query) = &args.telemetry {
+        let read = read_offline(&directory, query)?;
+        writeln!(std::io::stdout().lock(), "{read}")?;
+        return Ok(());
+    }
+    // A directory that cannot be made fails below, where it is reported.
+    let _ = std::fs::create_dir_all(&directory);
+    let telemetry = Telemetry::open(&directory, args.telemetry_level.into(), args.live_orders);
+    telemetry.install();
+    let outcome = serve(args, &directory, telemetry.clone()).await;
+    telemetry.shutdown();
+    outcome
+}
+
+/// Records which part of starting failed, and passes the error on.
+fn failed<E>(stage: &'static str) -> impl FnOnce(E) -> E {
+    move |error| {
+        tracing::error!(name: "host.start_failed", { "griddle.startup.stage" = stage }, "The host could not start");
+        error
+    }
+}
+
+async fn serve(args: Args, directory: &Path, telemetry: Telemetry) -> Outcome {
+    let assets = match &args.web_dir {
+        Some(directory) => Assets::load(directory).map_err(failed("assets"))?,
+        None => Assets::default(),
+    };
+    let listener = local_listener(args.host).await.map_err(failed("listen"))?;
+    std::fs::create_dir_all(directory).map_err(failed("store"))?;
     let saved = DpapiStore::at(directory.join("secrets"));
     let host = Host::open(
-        &directory,
+        directory,
         ClientConfig::default(),
         Some(saved),
         args.live_orders,
         args.account,
-    )?;
-    let token = load_token(&directory)?;
-    let address = listener.local_addr()?;
+        telemetry,
+    )
+    .map_err(failed("store"))?;
+    let token = load_token(directory).map_err(failed("credentials"))?;
+    let address = listener.local_addr().map_err(failed("listen"))?;
     let access = Access::new(address, &token);
     host.start_jobs();
+    tracing::info!(name: "host.started", { "griddle.live_orders" = args.live_orders }, "The host started");
     println!("Griddle listening on {address}");
     println!(
         "{}",
@@ -69,12 +128,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if args.web_dir.is_some() {
         println!("Run `griddle open` to open the web app.");
     }
-    axum::serve(listener, host.router(access, assets))
+    let served = axum::serve(listener, host.router(access, assets))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
-        .await?;
-    Ok(())
+        .await;
+    tracing::info!(name: "host.stopping", "The host is stopping");
+    Ok(served?)
 }
 
 // The CLI has its own copy: the crates the two binaries share are the wire

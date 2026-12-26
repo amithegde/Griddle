@@ -10,6 +10,7 @@ use griddle_core as core;
 use griddle_schwab as broker;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use tracing::{Instrument, Span, field::Empty};
 use uuid::Uuid;
 
 use crate::{
@@ -281,6 +282,14 @@ pub(crate) async fn preview(
         )?;
         Ok(())
     })?;
+    tracing::info!(
+        name: "order.previewed",
+        {
+            "griddle.preview.id" = preview.response.preview_id.as_str(),
+            "griddle.live_orders" = preview.response.live_orders
+        },
+        "An order was previewed"
+    );
     Ok(Json(preview.response))
 }
 
@@ -385,7 +394,7 @@ pub(crate) async fn submit(
         return Err(Failure::invalid("Invalid idempotency key"));
     }
     let session = host.session();
-    let (summary, send) = host.0.db.write(|tx| {
+    let (summary, send, replayed) = host.0.db.write(|tx| {
         let existing: Option<(String, String, String)> = tx.query_row(
             "SELECT id, preview_id, state FROM order_intents WHERE idempotency_key = ?1",
             [&input.idempotency_key],
@@ -395,7 +404,7 @@ pub(crate) async fn submit(
             let state: Persisted = decode(&state)?;
             core::claim_preview(Some((preview_id == input.preview_id, state.into())), true, 0, 0, core::ExecutionMode::DryRun)
                 .map_err(lifecycle_error)?;
-            return Ok((read_summary(tx, &id)?, None));
+            return Ok((read_summary(tx, &id)?, None, Some(state.phase())));
         }
         let body: String = tx.query_row("SELECT body FROM previews WHERE id = ?1", [&input.preview_id], |row| row.get(0))
             .optional()?.ok_or_else(|| Failure::missing("Preview not found"))?;
@@ -434,11 +443,43 @@ pub(crate) async fn submit(
         tx.execute("INSERT INTO order_intents(id, preview_id, idempotency_key, phase, state, account) VALUES(?1,?2,?3,?4,?5,?6)",
             params![id, input.preview_id, input.idempotency_key, state.phase(), json(&state)?, preview.account])?;
         save_summary(tx, &summary)?;
-        Ok((summary, send))
+        Ok((summary, send, None))
     })?;
+    if let Some(phase) = replayed {
+        tracing::info!(
+            name: "order.replayed",
+            {
+                "griddle.order.id" = summary.order_id.as_str(),
+                "griddle.order.phase" = phase
+            },
+            "A submission was repeated; nothing was sent again"
+        );
+    } else {
+        tracing::info!(
+            name: "order.submitted",
+            {
+                "griddle.order.id" = summary.order_id.as_str(),
+                "griddle.preview.id" = input.preview_id.as_str()
+            },
+            "An order was submitted"
+        );
+    }
     let order = if let Some((account, wire)) = send {
         let id = summary.order_id.clone();
-        let task = tokio::spawn(async move { host.send(&session, &id, &account, &wire).await });
+        let span = tracing::info_span!(
+            "order.send",
+            "griddle.order.id" = id.as_str(),
+            "otel.status_code" = Empty,
+        );
+        let task = async move {
+            tracing::info!(
+                name: "order.send_started",
+                { "griddle.order.id" = id.as_str() },
+                "Sending an order to Schwab"
+            );
+            host.send(&session, &id, &account, &wire).await
+        };
+        let task = tokio::spawn(task.instrument(span));
         task.await.map_err(|_| Failure::internal())??
     } else {
         summary
@@ -540,7 +581,7 @@ impl Host {
             ) => (core::SendOutcome::Rejected, Some(error.to_string())),
             _ => (core::SendOutcome::Unknown, None),
         };
-        self.0.db.write(|tx| {
+        let (summary, phase) = self.0.db.write(|tx| {
             let state = intent_state(tx, id)?;
             let mut summary = read_summary(tx, id)?;
             summary.status_message = message;
@@ -550,15 +591,31 @@ impl Host {
                 }
                 _ => outcome,
             };
-            save_state(
-                tx,
-                &mut summary,
-                core::record_outcome(state.into(), outcome)
-                    .map_err(lifecycle_error)?
-                    .into(),
-            )?;
-            Ok(summary)
-        })
+            let next: Persisted = core::record_outcome(state.into(), outcome)
+                .map_err(lifecycle_error)?
+                .into();
+            save_state(tx, &mut summary, next)?;
+            Ok((summary, next.phase()))
+        })?;
+        macro_rules! finished {
+            ($level:ident) => {
+                tracing::$level!(
+                    name: "order.send_finished",
+                    { "griddle.order.id" = id, "griddle.order.phase" = phase },
+                    "An order send finished"
+                )
+            };
+        }
+        match phase {
+            "rejected" => finished!(warn),
+            "unknown" => {
+                // So that a search for traces with errors finds it.
+                Span::current().record("otel.status_code", "ERROR");
+                finished!(error);
+            }
+            _ => finished!(info),
+        }
+        Ok(summary)
     }
 
     /// One run of the order tracking job.
@@ -637,7 +694,8 @@ impl Host {
             tracking.last_link = Some(local.clone());
             match session.broker.get_order(account, *broker_id).await {
                 Ok(order) => {
-                    self.0.db.write(|tx| observe(tx, local, &order))?;
+                    let changed = self.0.db.write(|tx| observe(tx, local, &order))?;
+                    status_changed(local, changed);
                     read += 1;
                 }
                 Err(error @ broker::Error::AuthorizationRequired) => {
@@ -731,7 +789,7 @@ impl Host {
         if orders.is_some() && !complete {
             log.error("Schwab's order list was incomplete, so no send was ruled out");
         }
-        self.0.db.write(|tx| {
+        let (reconciled, resolved, changed) = self.0.db.write(|tx| {
             let active: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM order_intents WHERE account=?1 AND phase='sending')",
                 [account],
@@ -744,7 +802,7 @@ impl Host {
             )?;
             if active || current_count != intents.len() {
                 log.note("Reconciliation waits while orders are being sent");
-                return Ok(0);
+                return Ok((0, Vec::new(), Vec::new()));
             }
             let mut linked = tx.prepare("SELECT broker_id FROM broker_links WHERE account=?1")?;
             let linked = linked
@@ -762,6 +820,7 @@ impl Host {
                 })
                 .collect();
             let mut reconciled = 0;
+            let (mut resolved, mut changed) = (Vec::new(), Vec::new());
             for (intent, matches) in intents.iter().zip(&candidates) {
                 let state = intent_state(tx, &intent.id)?;
                 let Persisted::Unknown {
@@ -809,38 +868,72 @@ impl Host {
                 let next = core::reconcile(state.into(), evidence).map_err(lifecycle_error)?;
                 if !matches!(next, core::Submission::Unknown { .. }) {
                     reconciled += 1;
+                    resolved.push((intent.id.clone(), Persisted::from(next).phase()));
                 }
                 save_state(tx, &mut summary, next.into())?;
                 if let Some(order) = matched {
-                    observe(tx, &intent.id, order)?;
+                    changed.push((intent.id.clone(), observe(tx, &intent.id, order)?));
                 }
             }
-            Ok(reconciled)
-        })
+            Ok((reconciled, resolved, changed))
+        })?;
+        for (id, phase) in resolved {
+            tracing::info!(
+                name: "order.reconciled",
+                { "griddle.order.id" = id.as_str(), "griddle.order.phase" = phase },
+                "An order's unknown outcome was settled"
+            );
+        }
+        for (id, status) in changed {
+            status_changed(&id, status);
+        }
+        Ok(reconciled)
     }
 }
 
 pub(crate) fn recover_sends(db: &crate::storage::Store) -> Result<()> {
-    db.write(|tx| {
+    let recovered = db.write(|tx| {
         let mut query = tx.prepare("SELECT id,state FROM order_intents WHERE phase='sending'")?;
         let interrupted = query
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut recovered = Vec::new();
         for (id, state) in interrupted {
             let state: Persisted = decode(&state)?;
             let next = core::record_outcome(state.into(), core::SendOutcome::Unknown)
                 .map_err(lifecycle_error)?;
             let mut summary = read_summary(tx, &id)?;
             save_state(tx, &mut summary, next.into())?;
+            recovered.push(id);
         }
+        let canceling = tx
+            .prepare("SELECT id FROM order_intents WHERE cancel_state='sending'")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.execute(
             "UPDATE order_intents SET cancel_state='unknown' WHERE cancel_state='sending'",
             [],
         )?;
-        Ok(())
-    })
+        Ok((recovered, canceling))
+    })?;
+    let (sends, cancellations) = recovered;
+    for id in cancellations {
+        tracing::warn!(
+            name: "order.cancel_recovered_unknown",
+            { "griddle.order.id" = id.as_str() },
+            "A cancellation was interrupted; its outcome is unknown"
+        );
+    }
+    for id in sends {
+        tracing::warn!(
+            name: "order.recovered_unknown",
+            { "griddle.order.id" = id.as_str() },
+            "A send was interrupted; its outcome is unknown"
+        );
+    }
+    Ok(())
 }
 
 struct Unknown {
@@ -1008,8 +1101,34 @@ fn status(order: &broker::Order) -> api::OrderStatus {
     }
 }
 
-fn observe(db: &Connection, local: &str, order: &broker::Order) -> Result<()> {
+/// Records an order's new status once its change is committed.
+fn status_changed(id: &str, status: Option<api::OrderStatus>) {
+    let Some(status) = status else {
+        return;
+    };
+    tracing::info!(
+        name: "order.status_changed",
+        { "griddle.order.id" = id, "griddle.order.status" = word(status) },
+        "An order's status changed"
+    );
+}
+
+/// The name a fixed value has on the wire.
+fn word(value: impl Serialize) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Returns the order's status if this changed it.
+fn observe(
+    db: &Connection,
+    local: &str,
+    order: &broker::Order,
+) -> Result<Option<api::OrderStatus>> {
     let mut summary = read_summary(db, local)?;
+    let previous_status = summary.status;
     let observed = status(order);
     if !terminal(summary.status) || summary.status == Some(observed) {
         if summary.status != Some(observed) || order.status_description.is_some() {
@@ -1107,7 +1226,10 @@ fn observe(db: &Connection, local: &str, order: &broker::Order) -> Result<()> {
             ],
         )?;
     }
-    save_summary(db, &summary)
+    save_summary(db, &summary)?;
+    Ok(summary
+        .status
+        .filter(|status| Some(*status) != previous_status))
 }
 
 fn filled_units(
@@ -1329,7 +1451,13 @@ pub(crate) async fn cancel(
         Ok((order, state, target))
     })?;
     let response = if let Some((account, id)) = target {
-        tokio::spawn(async move {
+        let span = tracing::info_span!(
+            "order.cancel",
+            "griddle.order.id" = local.as_str(),
+            "otel.status_code" = Empty,
+        );
+        let order_id = local.clone();
+        let task = async move {
             let (state, observed, message) = match session.broker.cancel_order(&account, id).await {
                 Ok(broker::CancelOutcome::Acknowledged { order }) => (C::Pending, order, None),
                 Ok(broker::CancelOutcome::Rejected { status, message }) => (
@@ -1341,9 +1469,10 @@ pub(crate) async fn cancel(
                 ),
                 _ => (C::Unknown, None, None),
             };
-            let response = host.0.db.write(|tx| {
+            let (response, changed) = host.0.db.write(|tx| {
+                let mut changed = None;
                 if let Some(observed) = observed.as_deref() {
-                    observe(tx, &local, observed)?;
+                    changed = observe(tx, &local, observed)?;
                 }
                 let mut order = read_summary(tx, &local)?;
                 let state = observed_cancellation(order.status, state);
@@ -1364,19 +1493,22 @@ pub(crate) async fn cancel(
                     "UPDATE order_intents SET cancel_state=?2 WHERE id=?1",
                     params![local, text],
                 )?;
-                Ok(api::CancelOrderResponse {
+                let response = api::CancelOrderResponse {
                     cancellation_state: state,
                     order,
-                })
+                };
+                Ok((response, changed))
             })?;
+            status_changed(&local, changed);
             if state != C::Rejected || terminal(response.order.status) {
                 return Ok(response);
             }
 
             // The rejected attempt is durable. A retry can send while this read is in flight.
             let observed = session.broker.get_order(&account, id).await.ok();
-            host.0.db.write(|tx| {
+            let (response, changed) = host.0.db.write(|tx| {
                 let mut order = read_summary(tx, &local)?;
+                let mut changed = None;
                 if let Some(observed) = &observed {
                     let reported = Some(status(observed));
                     // A delayed read can predate a retry that has since reached PendingCancel.
@@ -1384,18 +1516,47 @@ pub(crate) async fn cancel(
                         || reported == order.status
                         || terminal(reported)
                     {
-                        observe(tx, &local, observed)?;
+                        changed = observe(tx, &local, observed)?;
                         order = read_summary(tx, &local)?;
                     }
                 }
-                Ok(api::CancelOrderResponse {
+                let response = api::CancelOrderResponse {
                     cancellation_state: observed_cancellation(order.status, C::Rejected),
                     order,
-                })
-            })
-        })
-        .await
-        .map_err(|_| Failure::internal())??
+                };
+                Ok((response, changed))
+            })?;
+            status_changed(&local, changed);
+            Ok::<_, Failure>(response)
+        };
+        let task = async move {
+            let response = task.await?;
+            let state = response.cancellation_state;
+            macro_rules! finished {
+                ($level:ident) => {
+                    tracing::$level!(
+                        name: "order.cancel_finished",
+                        {
+                            "griddle.order.id" = order_id.as_str(),
+                            "griddle.cancel.state" = word(state)
+                        },
+                        "A cancellation finished"
+                    )
+                };
+            }
+            match state {
+                C::Rejected => finished!(warn),
+                C::Unknown => {
+                    Span::current().record("otel.status_code", "ERROR");
+                    finished!(error);
+                }
+                _ => finished!(info),
+            }
+            Ok::<_, Failure>(response)
+        };
+        tokio::spawn(task.instrument(span))
+            .await
+            .map_err(|_| Failure::internal())??
     } else {
         api::CancelOrderResponse {
             cancellation_state: stored,

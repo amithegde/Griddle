@@ -617,6 +617,7 @@ async fn saved_credentials_that_cannot_be_read_do_not_break_the_token_routes() {
         Some(griddle_schwab::DpapiStore::at(secrets)),
         false,
         None,
+        Telemetry::off(),
     )
     .unwrap();
     let app = fixture.router(&host);
@@ -631,4 +632,215 @@ async fn saved_credentials_that_cannot_be_read_do_not_break_the_token_routes() {
         assert_eq!(body["appCredentials"], "unreadable");
         assert_eq!(body["refreshAvailable"], false);
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn nothing_secret_is_ever_recorded() {
+    use super::sign_in::{free_port, parameters};
+
+    const CODE: &str = "secret-authorization-code";
+    const KEYS: [&str; 3] = [
+        "secrecy-key-sent",
+        "secrecy-key-refused",
+        "secrecy-key-lost",
+    ];
+    let fixture = Fixture::new().await;
+    let directory = fixture.directory.path();
+    let telemetry = Telemetry::open(directory, api::TelemetryLevel::Verbose, true);
+    let _default = super::telemetry::recording(&telemetry);
+    let host = Host::open(
+        directory,
+        fixture.config.clone(),
+        Some(griddle_schwab::DpapiStore::at(directory.join("secrets"))),
+        true,
+        None,
+        telemetry.clone(),
+    )
+    .unwrap();
+    let access = fixture.access();
+    let app = host.router(access.clone(), Assets::default());
+    let session = session_token(&app, &access).await;
+    let send = async |req: Request<Body>| text(&app, req).await.0;
+    let get = |path: &str| fixture.request(path, None);
+    let post = |path: &str, body: Value| fixture.request(path, Some(body));
+
+    // Refused pastes, then a token that must be refreshed before it is used.
+    let issued = Utc::now();
+    let token = pasted(ACCESS, Some(REFRESH), issued);
+    for body in [
+        json!(token),
+        json!({"token": token, "appKey": APP_KEY, "appSecret": [APP_SECRET]}),
+    ] {
+        assert!(send(paste(&fixture, body)).await.is_client_error());
+    }
+    let expired = refreshable(ACCESS, issued - chrono::Duration::hours(1));
+    assert_eq!(send(paste(&fixture, expired)).await, StatusCode::OK);
+    for path in [
+        "/v1/token",
+        "/v1/health",
+        "/v1/expirations?symbol=SPX",
+        "/v1/quotes?symbols=SPX",
+        "/v1/positions",
+    ] {
+        assert_eq!(send(get(path)).await, StatusCode::OK, "{path}");
+    }
+    let export = post(api::routes::TOKEN_EXPORT, json!({}));
+    assert_eq!(send(export).await, StatusCode::OK);
+
+    // An order that is taken, one refused, one whose outcome is lost.
+    let mut orders = Vec::new();
+    for (key, flag) in [
+        (KEYS[0], None),
+        (KEYS[1], Some(&fixture.mock.reject_send)),
+        (KEYS[2], Some(&fixture.mock.missing_location)),
+    ] {
+        let preview = preview(&app, &fixture).await;
+        flag.inspect(|flag| flag.store(true, Ordering::SeqCst));
+        let (status, body) = request(&app, submit(&fixture, &preview, key)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        orders.push(body["order"]["orderId"].clone());
+        flag.inspect(|flag| flag.store(false, Ordering::SeqCst));
+    }
+    let cancel = post(api::routes::CANCEL_ORDER, json!({"orderId": orders[0]}));
+    assert_eq!(send(cancel).await, StatusCode::OK);
+
+    // Failures whose bodies repeat what no one may.
+    fixture.mock.fail_order_reads.store(true, Ordering::SeqCst);
+    super::jobs::run(&app, &fixture, "orderTracking").await;
+    *fixture.mock.token_failure.lock().unwrap() = Some((500, "server_error"));
+    super::jobs::run(&app, &fixture, "tokenRefresh").await;
+    assert_eq!(
+        send(delete(api::routes::TOKEN, &fixture)).await,
+        StatusCode::OK
+    );
+
+    // A sign-in that the exchange refuses, and one that works.
+    let callback = format!("https://127.0.0.1:{}", free_port());
+    let mut states = Vec::new();
+    for refused in [true, false] {
+        *fixture.mock.token_failure.lock().unwrap() = refused.then_some((400, "invalid_grant"));
+        let start = json!({
+            "appKey": APP_KEY, "appSecret": APP_SECRET, "remember": true,
+            "callbackUrl": callback,
+        });
+        let (status, started) = request(&app, post(api::routes::SIGN_IN, start)).await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let state = parameters(&started)["state"].clone();
+        let redirect = format!("{callback}/?code={CODE}&state={state}");
+        let finish = post(
+            api::routes::SIGN_IN_REDIRECT,
+            json!({ "redirectUrl": redirect }),
+        );
+        assert_eq!(send(finish).await == StatusCode::OK, !refused);
+        states.push(state);
+    }
+
+    // Secrets where no one should put them.
+    let mut stray = make_request(
+        &format!("/v1/{ACCESS}?grant={REFRESH}"),
+        Some(HOST),
+        Some(APP_SECRET),
+        None,
+    );
+    stray
+        .headers_mut()
+        .insert("traceparent", APP_KEY.parse().unwrap());
+    assert_eq!(send(stray).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        send(get(&format!("/{REFRESH}"))).await,
+        StatusCode::NOT_FOUND
+    );
+    // A call site that breaks the rule of naming only listed attributes.
+    let careless = tracing::info_span!(
+        target: "griddle_host::careless",
+        "careless",
+        "access_token" = ACCESS,
+        "account" = "MockAccount",
+    );
+    careless.in_scope(|| {
+        tracing::warn!(name: "careless", target: "griddle_host::careless", { "refresh_token" = REFRESH, "exception.message" = BROKER_TEXT, "griddle.order.id" = APP_SECRET }, "A careless call site")
+    });
+    drop(careless);
+
+    assert!(telemetry.flush(Duration::from_secs(20)));
+    let broker = fixture.config.rest_base.authority().to_owned();
+    let mut forbidden = SECRETS.to_vec();
+    forbidden.extend([
+        "MockAccount",
+        "PRIVATE-BROKER-TEXT",
+        CODE,
+        &broker,
+        &fixture.token,
+        &session,
+    ]);
+    forbidden.extend(KEYS);
+    forbidden.extend(states.iter().map(String::as_str));
+    let assert_clean = |text: &str, context: &str| {
+        for secret in &forbidden {
+            assert!(!text.contains(secret), "{context} holds {secret}: {text}");
+        }
+    };
+    let assert_files_clean = || {
+        let mut checked = 0;
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with("telemetry") {
+                let bytes = fs::read(&path).unwrap();
+                assert_clean(&String::from_utf8_lossy(&bytes), &name);
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+    };
+
+    // Everything that can be read back.
+    let read = async |path: String| {
+        let (status, _, body) = text(&app, get(&path)).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_clean(&body, &path);
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    read("/v1/telemetry/metrics?points=true".into()).await;
+    let logs = read("/v1/telemetry/logs?limit=1000".into()).await;
+    let traces = read("/v1/telemetry/traces?limit=1000".into()).await;
+    let status = read(api::telemetry_routes::STATUS.into()).await;
+    let logs = super::telemetry::rows(&logs, "logs");
+    let traces = super::telemetry::rows(&traces, "traces");
+    assert!(logs.len() < 1000 && traces.len() < 1000);
+    for root in &traces {
+        let id = root["traceId"].as_str().unwrap();
+        read(format!("/v1/telemetry/trace?traceId={id}")).await;
+    }
+    assert_files_clean();
+    telemetry.shutdown();
+    assert_files_clean();
+
+    // The record is not empty: what happened is in it.
+    for event in [
+        "token.connected",
+        "token.refreshed",
+        "token.refresh_failed",
+        "token.removed",
+        "sign_in.started",
+        "sign_in.failed",
+        "order.previewed",
+        "order.submitted",
+        "order.send_started",
+        "order.send_finished",
+        "order.cancel_finished",
+        "broker.request.failed",
+        "http.request.failed",
+        "job.step",
+        "job.failed",
+        "careless",
+    ] {
+        assert!(logs.iter().any(|log| log["event"] == event), "no {event}");
+    }
+    assert!(traces.iter().any(|span| span["name"] == "careless"));
+    assert!(
+        status["dropped"]["attribute"].as_u64().unwrap() >= 5,
+        "{status}"
+    );
 }

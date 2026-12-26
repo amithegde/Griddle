@@ -6,6 +6,7 @@ use super::{security::*, *};
 
 const TRACKING: &str = "orderTracking";
 const TOKEN: &str = "tokenRefresh";
+const CLEANUP: &str = "telemetryCleanup";
 
 async fn ok(app: &Router, req: Request<Body>) -> Value {
     let (status, body) = request(app, req).await;
@@ -53,7 +54,7 @@ async fn idle(app: &Router, fixture: &Fixture, id: &str) {
 }
 
 /// Runs a job by hand and returns the entry it left.
-async fn run(app: &Router, fixture: &Fixture, id: &str) -> Value {
+pub(super) async fn run(app: &Router, fixture: &Fixture, id: &str) -> Value {
     ok(app, run_now(fixture, id)).await;
     idle(app, fixture, id).await;
     history(app, fixture, id).await.remove(0)
@@ -155,6 +156,13 @@ async fn schedules_start_at_their_defaults_and_stay_within_bounds() {
         json!({"value": 1500, "min": 300, "max": 1500})
     );
     assert_eq!(token["waitingFor"], "connection");
+    let cleanup = job(&listed, CLEANUP);
+    assert_eq!(cleanup["enabled"], true);
+    assert_eq!(
+        cleanup["intervalSeconds"],
+        json!({"value": 21600, "min": 3600, "max": 86400})
+    );
+    assert_eq!(cleanup["waitingFor"], Value::Null);
 
     for (refused, message) in [
         (
@@ -178,6 +186,18 @@ async fn schedules_start_at_their_defaults_and_stay_within_bounds() {
             json!({"job": TOKEN, "enabled": true, "intervalSeconds": 330}),
             "Token refresh runs every 5 to 25 whole minutes",
         ),
+        (
+            json!({"job": CLEANUP, "intervalSeconds": 1800}),
+            "Telemetry cleanup runs every 1 to 24 whole hours",
+        ),
+        (
+            json!({"job": CLEANUP, "intervalSeconds": 90000}),
+            "Telemetry cleanup runs every 1 to 24 whole hours",
+        ),
+        (
+            json!({"job": CLEANUP, "intervalSeconds": 5400}),
+            "Telemetry cleanup runs every 1 to 24 whole hours",
+        ),
     ] {
         let (status, body) = request(&app, change(&fixture, refused.clone())).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
@@ -185,7 +205,14 @@ async fn schedules_start_at_their_defaults_and_stay_within_bounds() {
     }
     assert_eq!(jobs_of(&app, &fixture).await, listed);
 
-    for (id, interval) in [(TRACKING, 900), (TRACKING, 15), (TOKEN, 300), (TOKEN, 1500)] {
+    for (id, interval) in [
+        (TRACKING, 900),
+        (TRACKING, 15),
+        (TOKEN, 300),
+        (TOKEN, 1500),
+        (CLEANUP, 3600),
+        (CLEANUP, 86400),
+    ] {
         let changed = ok(
             &app,
             change(&fixture, json!({"job": id, "intervalSeconds": interval})),
@@ -620,7 +647,8 @@ async fn restart(fixture: &Fixture, old: Router) -> Host {
     drop(old);
     let open = || {
         let config = fixture.config.clone();
-        Host::open(fixture.directory.path(), config, None, true, None)
+        let off = Telemetry::off();
+        Host::open(fixture.directory.path(), config, None, true, None, off)
     };
     timeout(Duration::from_secs(10), async {
         loop {

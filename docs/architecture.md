@@ -63,6 +63,14 @@ is stale.
 - Record verified and unverified dependencies in the
   [trusted base](trusted-base.md).
 
+## Telemetry
+
+The host records its own [logs, traces and metrics](telemetry.md) in a second
+SQLite database under `%LOCALAPPDATA%\Griddle\`. Code records through
+`tracing`, naming only listed attributes, so that no secret, account identifier
+or broker text is stored. One writer thread owns the database: a caller never
+waits for it, and its failure changes nothing else.
+
 ## Schwab token
 
 - The host starts disconnected. A session or API token holder signs in on
@@ -129,6 +137,7 @@ end the schedule, and jobs stop when the host does.
 | --- | --- | --- |
 | Order tracking | 15 s (15 to 900) | Reconcile unknown sends and read open orders. |
 | Token refresh | 25 min (5 to 25, whole) | [Refresh ahead](#schwab-token), unless the token outlasts the next run by a minute. |
+| Telemetry cleanup | 6 h (1 to 24, whole) | Delete [telemetry](telemetry.md#retention) older than it is kept. |
 
 - `/v1/jobs` lists the jobs, reads a job's history, changes its schedule and
   runs it now. Changes apply at once and are stored.
