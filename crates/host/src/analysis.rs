@@ -345,6 +345,9 @@ pub(crate) enum Cost {
     Marks,
     /// The ticket's limit, or the executable side for a market order.
     Ticket,
+    /// The ticket's terms, allowing an indicative estimate from stale option quotes.
+    /// A market review with a stale package must be read-only.
+    Review,
     /// Cash already paid (positive) or received. No profit is known without it.
     /// The legs are then holdings rather than an order, so the response has no
     /// package market or limit pricing.
@@ -543,18 +546,20 @@ pub(crate) async fn evaluate(
                 .is_some_and(|quote| quote.feed == api::FeedStatus::Live)
         })
     });
-    let priced = cost == Cost::Ticket;
+    let priced = matches!(cost, Cost::Ticket | Cost::Review);
     let entry_price = if priced && ticket.api.is_market() {
         if cash_multiplier.is_none() {
             return Err(Failure::invalid(
                 "A market spread requires the same contract multiplier on every leg",
             ));
         }
-        let market = live_market.ok_or_else(|| {
-            Failure::invalid(
-                "Reviewing a market order requires live bid and ask quotes for every leg",
-            )
-        })?;
+        let market = live_market
+            .or_else(|| market.as_ref().filter(|market| cost == Cost::Review && market.stale))
+            .ok_or_else(|| {
+                Failure::invalid(
+                    "Reviewing a market order requires live or stale bid and ask quotes for every leg",
+                )
+            })?;
         Some(&market.natural)
     } else {
         ticket.api.limit.as_ref().filter(|_| priced)

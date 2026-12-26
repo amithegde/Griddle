@@ -8,10 +8,12 @@ import {
   routes,
   type AnalyzeRequest,
   type AnalyzeResponse,
+  type BatchPreviewRequest,
   type CurveKind,
   type Job,
   type JobId,
   type JobRun,
+  type OrderPreviewRequest,
   type PayoffCurve,
 } from "../api.gen";
 import {
@@ -682,6 +684,35 @@ describe("builder", () => {
     expect(light()).toBe("warn");
   });
 
+  it("opens a market review on stale quotes, with a warning and a disabled submit button", async () => {
+    const { api, desk, host, state } = await open();
+    const warning = "The estimate uses stale option quotes. Review again with live quotes to submit.";
+    api.on<OrderPreviewRequest>("POST", routes.ORDER_PREVIEW, ({ trade, ticket }) => ({
+      previewId: "preview-stale", createdAt: NOW, reviewExpiresAt: NOW + 30_000, trade, ticket,
+      marketEstimate: { effect: "debit", price: 115_000 }, netDebitCents: 115_000,
+      ...(state.feed === "stale" && { submitBlockedReason: warning }), warnings: [],
+    }));
+    await click(host, "Market");
+    state.feed = "stale";
+    await act(async () => { await desk.poll(); await flush(); });
+    expect(button(host, "Review order").disabled).toBe(false);
+    await click(host, "Review order");
+    const ticket = host.querySelector('[aria-label="Order"]')!;
+    expect(ticket.querySelector('[role="alert"]')?.textContent).toBe(warning);
+    expect(ticket.textContent).toContain("11.50 points Debit");
+    expect(button(host, "Submit order").disabled).toBe(true);
+
+    state.feed = "live";
+    await act(async () => { await desk.poll(); await flush(); await desk.submit(); });
+    expect(button(host, "Submit order").disabled).toBe(true);
+    expect(api.sent("POST", routes.ORDER_SUBMIT)).toEqual([]);
+    await click(host, "Back");
+    await click(host, "Review order");
+    expect(button(host, "Submit order").disabled).toBe(false);
+    await click(host, "Submit order");
+    expect(api.sent("POST", routes.ORDER_SUBMIT)).toHaveLength(1);
+  });
+
   /** What a chip covers from left to right, with the date that sticks out of it. */
   const covers = (element: HTMLElement): [number, number] => {
     const left = Number.parseFloat(element.style.left);
@@ -1111,6 +1142,33 @@ describe("the sent order", () => {
 describe("several orders", () => {
   const section = (host: HTMLElement, name: string) =>
     host.querySelector<HTMLElement>(`section[aria-label="${name}"]`)!;
+
+  it("names the order blocking submission of a batch reviewed on stale quotes", async () => {
+    const setup = await ready();
+    const { api, desk, state } = setup;
+    desk.setLimit("1050");
+    const host = render(<App desk={desk} />);
+    await click(host, "Order");
+    act(() => {
+      desk.addLeg(contract(6005, "put"), "buyToOpen");
+      desk.setOrderExecution("market");
+    });
+    state.feed = "stale";
+    await act(async () => { await desk.poll(); await flush(); await analyze(setup); });
+    const warning = "The estimate uses stale option quotes. Review again with live quotes to submit.";
+    api.on<BatchPreviewRequest>("POST", routes.BATCH_PREVIEW, ({ tickets, ...trade }) => ({
+      batchId: "batch-stale", createdAt: NOW, reviewExpiresAt: NOW + 30_000, warnings: [],
+      orders: tickets.map((ticket, index) => ({
+        previewId: `preview-${index}`, ticket, trade, warnings: [],
+        ...(ticket.execution === "market" && { submitBlockedReason: warning }),
+      })),
+    }));
+    await click(host, "Review 2 orders");
+    expect(section(host, "Order").querySelector('[role="alert"]')?.textContent).toBe(`Order 2: ${warning}`);
+    expect(button(host, "Submit 2 orders").disabled).toBe(true);
+    await act(() => desk.submit());
+    expect(api.sent("POST", routes.BATCH_SUBMIT)).toEqual([]);
+  });
 
   it("are edited one at a time, then reviewed and sent together", async () => {
     const setup = await ready();

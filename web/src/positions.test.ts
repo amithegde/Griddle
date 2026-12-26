@@ -331,11 +331,15 @@ describe("with the market closed", () => {
     expect(api.sent("POST", routes.ORDER_SUBMIT)).toHaveLength(1);
   });
 
-  it("refuses a market order", async () => {
-    const { desk } = await closed();
-    desk.setLimit("955");
+  it("requires bid and ask prices to review a market order on old quotes", async () => {
+    const setup = await closed();
+    const { api, desk } = setup;
+    api.on("POST", routes.ANALYZE, () => ({ ...analysis, market: null }));
     desk.setOrderExecution("market");
-    expect(desk.reviewReason).toContain("needs current quotes");
+    await analyze(setup);
+    expect(desk.reviewReason).toContain("bid and ask prices on every leg");
+    await desk.review();
+    expect(api.sent("POST", routes.ORDER_PREVIEW)).toEqual([]);
   });
 });
 

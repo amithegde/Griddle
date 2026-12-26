@@ -996,7 +996,7 @@ async fn a_market_calendar_requires_live_quotes_and_sends_a_day_order_without_a_
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         refused["message"],
-        "Reviewing a market order requires live bid and ask quotes for every leg"
+        "Reviewing a market order requires live or stale bid and ask quotes for every leg"
     );
     assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
 
@@ -2311,7 +2311,7 @@ async fn preview_warns_when_a_quote_cannot_supply_the_market_check() {
 }
 
 #[tokio::test]
-async fn old_quotes_price_a_package_for_a_limit_but_not_for_a_market_order() {
+async fn old_quotes_give_a_market_estimate_without_allowing_a_paper_fill() {
     let fixture = Fixture::new().await;
     *fixture.mock.quote_mode.lock().unwrap() = QuoteMode::Stale;
     let app = fixture.router(&fixture.host().await);
@@ -2343,7 +2343,7 @@ async fn old_quotes_price_a_package_for_a_limit_but_not_for_a_market_order() {
     market["execution"] = json!("market");
     market["limit"] = Value::Null;
     market["timeInForce"] = json!("day");
-    let (status, refused) = request(
+    let reviewed = ok(
         &app,
         fixture.request(
             api::routes::ORDER_PREVIEW,
@@ -2351,14 +2351,22 @@ async fn old_quotes_price_a_package_for_a_limit_but_not_for_a_market_order() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
-    assert!(
-        refused["message"]
-            .as_str()
-            .unwrap()
-            .contains("live bid and ask"),
-        "{refused}"
+    assert_eq!(
+        reviewed["marketEstimate"],
+        json!({"effect":"debit","price":210_000})
     );
+    assert_eq!(reviewed["netDebitCents"], 630_000);
+    let warning = reviewed["submitBlockedReason"].as_str().unwrap();
+    assert!(warning.contains("stale option quotes"), "{reviewed}");
+    let id = reviewed["previewId"].as_str().unwrap();
+    let (status, refused) = request(&app, submit(&fixture, id, "stale-market")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["message"], warning);
+    assert_eq!(
+        ok(&app, fixture.request(api::routes::TRACKED_POSITIONS, None)).await,
+        json!([])
+    );
+    assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

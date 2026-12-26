@@ -23,6 +23,8 @@ use crate::{
 
 const PREVIEW_MS: i64 = 60_000;
 const REVIEW_MS: i64 = 30_000;
+const STALE_MARKET_REVIEW: &str =
+    "The estimate uses stale option quotes. Review again with live quotes to submit.";
 const HISTORY_CAP: u32 = 1_000;
 const SCAN_CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1_000;
 const ADOPTION_LOOKBACK_MS: i64 = 2 * 60 * 1_000;
@@ -272,7 +274,7 @@ pub(crate) async fn preview(
         &session,
         &ticket,
         analysis::Options {
-            cost: analysis::Cost::Ticket,
+            cost: analysis::Cost::Review,
             date: None,
             iv_multiplier: 1.0,
             span: None,
@@ -297,6 +299,9 @@ pub(crate) async fn preview(
         .as_ref()
         .filter(|_| ticket.api.is_market())
         .map(|market| market.natural.clone());
+    let submit_blocked_reason = (ticket.api.is_market()
+        && result.market.as_ref().is_some_and(|market| market.stale))
+    .then(|| STALE_MARKET_REVIEW.to_owned());
     let mut warnings = match &ticket.api.limit {
         Some(limit) => preview_warnings(limit, result.market.as_ref()),
         None if trade.mode == api::TradeMode::Live => vec![
@@ -331,6 +336,7 @@ pub(crate) async fn preview(
             schwab_strategy_type: Some(word(wire.complex_order_strategy_type)),
             ticket: ticket.api,
             market_estimate,
+            submit_blocked_reason,
             strategy_type: ticket.strategy,
             net_debit_cents: result.net_debit_cents,
             fees_cents: None,
@@ -654,6 +660,7 @@ pub(crate) struct Accepted<'a> {
 }
 
 /// Books a previewed order, once for its key and once for its preview.
+/// A read-only review never books or sends an order, including within a batch.
 pub(crate) fn claim(
     tx: &Connection,
     session: &Session,
@@ -699,6 +706,9 @@ pub(crate) fn claim(
         return Err(Failure::stale(
             "The Schwab token changed. Create a new preview.",
         ));
+    }
+    if preview.response.submit_blocked_reason.is_some() {
+        return Err(Failure::stale(STALE_MARKET_REVIEW));
     }
     if let Some(routing) = &preview.routing {
         routing.verify(tx, preview.response.trade.strategy_id.as_deref())?;

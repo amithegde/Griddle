@@ -202,7 +202,7 @@ Rules:
 - The limit defaults to dollars per reduced spread when all legs have a common multiplier. `Points` switches to the broker premium without changing the price. For a 100 multiplier, $955 is 9.55 points. Quantity scales the total cost separately.
 - The host prices the actual buy and sell legs. An untouched limit follows the midpoint. Typing a price keeps its amount while `Auto` follows the host's direction. Selecting a direction or a Bid/Mid/Ask preset sets an explicit direction. A mixed-side spread with an unknown midpoint needs an explicit direction before review.
 - With old quotes, as while the market is closed, Bid/Mid/Ask are of those quotes and the limit starts empty: choose or type one to review. The review warns that the quotes are old.
-- Market orders use `Day` and require live bid and ask prices on every leg for review. The host shows a natural-price estimate. Paper fills use the reviewed estimate. Schwab determines the live fill price.
+- Market orders use `Day`. Review shows a natural-price estimate from bid and ask quotes on every leg. When an option quote is stale, the review shows a warning and disables submission for the order or batch. Review again with live quotes to submit. Paper fills use the live estimate from review. Schwab determines the live fill price.
 - `New order` and removing all legs return the ticket to `Limit`.
 - Leaving Review: any leg/qty/price change, symbol switch, the host's review deadline, an order-mode or token change, or quotes that go old while the limit follows them. Say why.
 - One idempotency key per reviewed preview. A submission is marked in `localStorage` before it is sent; after a reload an unresolved one opens in Unknown.

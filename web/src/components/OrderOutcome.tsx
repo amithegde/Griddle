@@ -69,22 +69,25 @@ function Warnings({ name, warnings }: { name: string; warnings: string[] }) {
 }
 
 /** Submit sits away from where Review was, so a double click cannot send. */
-function Actions({ desk, submit }: { desk: Desk; submit: string }) {
+function Actions({ desk, submit, reason }: { desk: Desk; submit: string; reason: string | null }) {
   return (
-    <div className="flex gap-2">
-      <Button size="lg" onClick={() => desk.invalidateReview("Review closed.")}>
-        Back
-      </Button>
-      <Button
-        variant="primary"
-        size="lg"
-        className="flex-1"
-        disabled={!desk.quotesSuffice}
-        onClick={() => desk.submit()}
-      >
-        {submit}
-      </Button>
-    </div>
+    <>
+      {reason && <Callout tone="warn" role="alert">{reason}</Callout>}
+      <div className="flex gap-2">
+        <Button size="lg" onClick={() => desk.invalidateReview("Review closed.")}>
+          Back
+        </Button>
+        <Button
+          variant="primary"
+          size="lg"
+          className="flex-1"
+          disabled={reason !== null}
+          onClick={() => desk.submit()}
+        >
+          {submit}
+        </Button>
+      </div>
+    </>
   );
 }
 
@@ -124,9 +127,10 @@ function orderFacts(preview: OrderPreviewResponse): Fact[] {
 export function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewResponse }) {
   const atMarket = preview.ticket.execution === "market";
   const live = preview.trade.mode === "live";
+  const blocked = desk.submitBlockedReason;
   return (
     <div className={BODY}>
-      <Callout tone={live ? "warn" : "info"}>
+      {!blocked && <Callout tone={live ? "warn" : "info"}>
         {live
           ? preview.accountLastFour
             ? `Submitting this order sends it to the Schwab account ending in ${preview.accountLastFour}.`
@@ -134,13 +138,14 @@ export function Review({ desk, preview }: { desk: Desk; preview: OrderPreviewRes
           : atMarket
             ? "Submitting books a simulated fill at the reviewed market estimate."
             : "Submitting books a simulated fill at the reviewed limit."}
-      </Callout>
+      </Callout>}
       <Warnings name="Order warnings" warnings={preview.warnings} />
-      <Actions desk={desk} submit={live ? "Submit live order" : "Submit order"} />
+      <Actions desk={desk} reason={blocked} submit={live ? "Submit live order" : "Submit order"} />
       <Legs desk={desk} preview={preview} />
       <Facts
         facts={[
           ["Trade mode", title(preview.trade.mode)],
+          ...(blocked && preview.accountLastFour ? [["Schwab account", `Ending in ${preview.accountLastFour}`] satisfies Fact] : []),
           ["Order role", preview.trade.role ? title(preview.trade.role) : "Assign later"],
           ...placement(desk, preview, false),
           ["Symbol", symbolName(preview.ticket.symbol)],
@@ -161,19 +166,21 @@ export function BatchReview({ desk, preview }: { desk: Desk; preview: BatchPrevi
   if (!first) return null;
   const live = first.trade.mode === "live";
   const count = orders.length;
+  const blocked = desk.submitBlockedReason;
   return (
     <div className={BODY}>
-      <Callout tone={live ? "warn" : "info"}>
+      {!blocked && <Callout tone={live ? "warn" : "info"}>
         {live
           ? `Submitting sends ${count} orders to ${first.accountLastFour ? `the Schwab account ending in ${first.accountLastFour}` : "Schwab"}, one after another. Each fills on its own, and the rest are held back if one is not accepted.`
           : `Submitting books ${count} simulated fills together, at the reviewed prices.`}
-      </Callout>
+      </Callout>}
       <Warnings name="Trade warnings" warnings={preview.warnings} />
-      <Actions desk={desk} submit={live ? `Submit ${count} live orders` : `Submit ${count} orders`} />
+      <Actions desk={desk} reason={blocked} submit={live ? `Submit ${count} live orders` : `Submit ${count} orders`} />
       <Facts
         label="All orders"
         facts={[
           ["Trade mode", title(first.trade.mode)],
+          ...(blocked && first.accountLastFour ? [["Schwab account", `Ending in ${first.accountLastFour}`] satisfies Fact] : []),
           ...placement(desk, first, true),
           ["Symbol", symbolName(first.ticket.symbol)],
           [

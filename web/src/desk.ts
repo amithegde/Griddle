@@ -777,17 +777,10 @@ export class Desk {
     return this.feed === "stale" || order.packageMarket?.stale === true;
   }
 
-  /**
-   * Old quotes cannot price an order. They do not stand in the way of a limit
-   * the user has set.
-   */
-  private canPrice(order: OrderEntry): boolean {
-    if (this.quotesOld(order)) return order.orderExecution === "limit" && order.limitEdited;
+  /** Old quotes can support an indicative market review or a limit the user has set. */
+  private canReview(order: OrderEntry): boolean {
+    if (this.quotesOld(order)) return order.orderExecution === "market" || order.limitEdited;
     return this.tradingFeed;
-  }
-
-  get quotesSuffice(): boolean {
-    return this.placed.every((order) => this.canPrice(order));
   }
 
   /** The active expiry's strike rows. */
@@ -1802,13 +1795,11 @@ export class Desk {
   /** Why an order cannot be reviewed, or null. */
   private orderReason(order: OrderEntry): string | null {
     const atMarket = order.orderExecution === "market";
-    if (!this.canPrice(order)) {
+    if (!this.canReview(order)) {
       if (!this.quotesOld(order)) return "Wait for current quotes.";
-      return atMarket
-        ? "A market order needs current quotes. Use a limit while the market is closed."
-        : this.feed === "stale"
-          ? `Quotes are from ${time(this.underlying?.quoteAt)}. Set a limit, such as Mid, to review the order.`
-          : "A leg's quote is old. Set a limit, such as Mid, to review the order.";
+      return this.feed === "stale"
+        ? `Quotes are from ${time(this.underlying?.quoteAt)}. Set a limit, such as Mid, to review the order.`
+        : "A leg's quote is old. Set a limit, such as Mid, to review the order.";
     }
     if (this.moving) return "Wait for the leg expiration to load.";
     if (order.quantity === null) return "Enter a positive quantity.";
@@ -2088,6 +2079,22 @@ export class Desk {
     }
   }
 
+  /** A stale market preview remains read-only even after quotes return. */
+  get submitBlockedReason(): string | null {
+    const { ticket } = this;
+    const orders = ticket.kind === "review" ? [ticket.preview]
+      : ticket.kind === "batchReview" ? ticket.preview.orders : [];
+    for (const [index, { ticket: order, submitBlockedReason }] of orders.entries()) {
+      const needsQuotes = order.execution === "market" && order.legs.some((leg) => {
+        const quote = this.quote(leg.symbol);
+        return quote?.feed !== "live" || quote.bid === null || quote.ask === null;
+      });
+      const reason = submitBlockedReason ?? (needsQuotes ? "Live bid and ask quotes are required to submit a market order." : null);
+      if (reason) return ticket.kind === "batchReview" ? `Order ${index + 1}: ${reason}` : reason;
+    }
+    return null;
+  }
+
   private checkReview(): void {
     if (this.ticket.kind !== "review" && this.ticket.kind !== "batchReview") return;
     const { preview, requested, received } = this.ticket;
@@ -2095,7 +2102,7 @@ export class Desk {
     let reason: string;
     if (this.moving) {
       reason = "The leg expiration changed.";
-    } else if (!this.quotesSuffice) {
+    } else if (!this.health || !this.placed.every((order) => this.canReview(order))) {
       reason = "Quotes are unavailable. Review the order again when they return.";
     } else if (
       this.clock.monotonic() - received >= window ||
@@ -2153,7 +2160,7 @@ export class Desk {
   async submit(): Promise<void> {
     this.checkReview();
     const { ticket } = this;
-    if (ticket.kind !== "review" && ticket.kind !== "batchReview") return;
+    if ((ticket.kind !== "review" && ticket.kind !== "batchReview") || this.submitBlockedReason) return;
     const { idempotencyKey } = ticket;
     this.storage.setItem(
       SENDING_PREFIX + idempotencyKey,

@@ -111,6 +111,32 @@ async fn a_paper_batch_that_cannot_be_booked_whole_leaves_nothing() {
 }
 
 #[tokio::test]
+async fn a_batch_with_a_stale_market_review_sends_no_orders() {
+    let fixture = Fixture::new().await;
+    *fixture.mock.quote_mode.lock().unwrap() = QuoteMode::Stale;
+    let app = fixture.router(&fixture.host().await);
+    let mut market = order(SYMBOL, "buyToOpen", 0);
+    market["execution"] = json!("market");
+    market["limit"] = Value::Null;
+    let tickets = json!([order(CALENDAR_BACK, "buyToOpen", 120_000), market]);
+    for trade in [
+        json!({"mode":"live"}),
+        json!({"mode":"paper","strategyId":strategy(&app, &fixture).await}),
+    ] {
+        let reviewed = ok(&app, review(&fixture, tickets.clone(), &trade)).await;
+        assert!(reviewed["orders"][0].get("submitBlockedReason").is_none());
+        let warning = reviewed["orders"][1]["submitBlockedReason"]
+            .as_str()
+            .unwrap();
+        let (status, refused) = request(&app, send_batch(&fixture, &reviewed, "stale-batch")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["message"], warning);
+        assert_eq!(fixture.mock.sends.load(Ordering::SeqCst), 0);
+        assert_eq!(tracked(&app, &fixture).await, json!([]));
+    }
+}
+
+#[tokio::test]
 async fn a_live_batch_is_sent_in_order_and_stops_at_the_first_refusal() {
     let fixture = Fixture::new().await;
     fixture.mock.many_orders.store(true, Ordering::SeqCst);

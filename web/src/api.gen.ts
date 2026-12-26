@@ -349,9 +349,14 @@ export type OrderPreviewResponse = { previewId: string, createdAt: number, expir
  */
 reviewExpiresAt: number, trade: TradeIntent, schwabStrategyType: string | null, accountLastFour?: string | null, ticket: OrderTicket,
 /**
- * The executable-side quote used to estimate a market order and price a Paper fill.
+ * The natural-side estimate of a market order. It prices a Paper fill only
+ * when the preview allows submission.
  */
-marketEstimate?: OrderLimit | null, strategyType: StrategyType,
+marketEstimate?: OrderLimit | null,
+/**
+ * A read-only preview cannot be submitted, even after market data refreshes.
+ */
+submitBlockedReason?: string | null, strategyType: StrategyType,
 /**
  * Positive is a debit, negative is a credit.
  */

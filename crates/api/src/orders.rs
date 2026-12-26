@@ -111,10 +111,15 @@ pub struct OrderPreviewResponse {
     #[cfg_attr(test, ts(optional = nullable))]
     pub account_last_four: Option<String>,
     pub ticket: OrderTicket,
-    /// The executable-side quote used to estimate a market order and price a Paper fill.
+    /// The natural-side estimate of a market order. It prices a Paper fill only
+    /// when the preview allows submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub market_estimate: Option<OrderLimit>,
+    /// A read-only preview cannot be submitted, even after market data refreshes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub submit_blocked_reason: Option<String>,
     pub strategy_type: StrategyType,
     /// Positive is a debit, negative is a credit.
     pub net_debit_cents: Option<MoneyCents>,
