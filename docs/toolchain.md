@@ -25,6 +25,17 @@ $env:VERUS_Z3_PATH = "$env:LOCALAPPDATA\Programs\verus\z3.exe"
 $env:Path += ";$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\Programs\verus"
 ```
 
+## Codex worktree hook
+
+Codex runs [.codex/config.toml](../.codex/config.toml) only after both the
+project and the hook are trusted, and skips it without a warning until then.
+Once per machine, run `codex` in the primary checkout, trust the folder, then
+run `/hooks` and trust the `PreToolUse` hook. Do this again after that hook
+entry changes.
+
+To check, ask Codex to add a 12-line `.rs` file there with `apply_patch`: the
+hook must block it.
+
 ## Pins
 
 Root `rust-toolchain.toml`, under `[toolchain]` (Verus requires exactly this Rust version):

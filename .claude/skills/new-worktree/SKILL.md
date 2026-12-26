@@ -17,7 +17,15 @@ powershell -ExecutionPolicy Bypass -File scripts/new-worktree.ps1 -TaskName <keb
 It branches from local `main` into `.claude/worktrees/<name>/`, inside the
 repository. Create worktrees here, not in a temporary or user-profile
 directory. If the session already runs in a linked worktree another tool made,
-keep working there; landing takes its branch name.
+keep working there; landing takes its branch name, so give a detached worktree
+a branch first.
+
+## Codex
+
+- The `workspace-write` sandbox keeps `.git` read-only. Request access outside
+  it for `new-worktree.ps1`, git commits and `land-branch.ps1`.
+- The hook needs [one-time trust](../../../docs/toolchain.md#codex-worktree-hook).
+  Without it Codex skips the hook silently.
 
 ## Then
 

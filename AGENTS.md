@@ -18,6 +18,8 @@
 - Change code only in a task worktree under `.claude/worktrees/`. The primary
   checkout takes Markdown changes and trivial ones: at most 10 uncommitted
   lines of code in total.
+- Write files with the editing tool (`apply_patch` in Codex), not shell
+  commands: the worktree hook sees only the former.
 - Leave uncommitted work in the primary checkout as it is: it may be another
   agent's.
 - Land on local `main` with `scripts/land-branch.ps1`, never with a merge
