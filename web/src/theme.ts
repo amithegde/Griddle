@@ -4,12 +4,9 @@ import { useSyncExternalStore } from "react";
 /** In the order the switcher lists them. */
 export const THEMES = {
   midnight: "Midnight",
-  dusk: "Dusk",
-  ember: "Ember",
+  nebula: "Nebula",
   lavender: "Lavender",
-  blossom: "Blossom",
   seafoam: "Seafoam",
-  butter: "Butter",
 } as const;
 export type Theme = keyof typeof THEMES;
 

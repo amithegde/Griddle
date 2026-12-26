@@ -206,16 +206,13 @@ Rules:
 | Theme | Look |
 |---|---|
 | Midnight | Dark navy, mint accents |
-| Dusk | Dark violet, lilac accents |
-| Ember | Dark roasted brown, gold accents |
+| Nebula | Dark slate, violet accents |
 | Lavender | Pastel lilac, violet accents |
-| Blossom | Pastel pink, plum accents |
 | Seafoam | Pastel mint, teal accents |
-| Butter | Pastel cream yellow, indigo accents |
 
-Panels, lines and text carry the theme's hue; none is a plain gray. The pastels keep panels near white so that figures stay readable, and put the color in the canvas and navigation. Gain and loss, and calls and puts, stay green and red in every theme.
+The pastels keep panels near white so that figures stay readable, and put the color in the canvas and navigation. Gain and loss, and calls and puts, stay green and red in every theme. Nebula uses the palette from [Nebulator](https://github.com/amithegde/Nebula/blob/2624a49e5a8d5e1590001761ac03bbdf71d1455c/themes/nebula.json).
 
-The browser remembers the choice. Until then the system's light or dark setting picks Seafoam or Midnight.
+The browser remembers the choice. With no available saved theme, the system's light or dark setting picks Seafoam or Midnight.
 
 ### Color
 Values are in `web/src/themes.css`, which sets every token for every theme. A test holds text to a contrast of 4.5 and chart marks to 3.

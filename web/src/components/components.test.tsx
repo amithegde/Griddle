@@ -1412,19 +1412,20 @@ describe("the navigation", () => {
     window.localStorage.setItem("griddle.nav", "wide");
     const { desk } = await ready();
     const host = render(<App desk={desk} />);
-    act(() => named(host, "Ember").click());
-    expect(document.documentElement.dataset.theme).toBe("ember");
-    expect(window.localStorage.getItem("griddle.theme")).toBe("ember");
-    expect(named(host, "Ember").getAttribute("aria-pressed")).toBe("true");
+    act(() => named(host, "Nebula").click());
+    expect(document.documentElement.dataset.theme).toBe("nebula");
+    expect(window.localStorage.getItem("griddle.theme")).toBe("nebula");
+    expect(named(host, "Nebula").getAttribute("aria-pressed")).toBe("true");
     act(() => named(host, "Collapse navigation").click());
     act(() => named(host, "Theme").click());
     act(() => named(host, "Lavender").click());
     expect(document.documentElement.dataset.theme).toBe("lavender");
     expect(document.querySelector('[role="menu"]')).toBeNull();
-    // A stored name that is no longer a theme falls back.
-    window.localStorage.setItem("griddle.theme", "toString");
-    restoreTheme(window.localStorage);
-    expect(document.documentElement.dataset.theme).toBe("seafoam");
+    for (const removed of ["dusk", "ember", "blossom", "butter", "toString"]) {
+      window.localStorage.setItem("griddle.theme", removed);
+      restoreTheme(window.localStorage);
+      expect(document.documentElement.dataset.theme).toBe("seafoam");
+    }
   });
 
   it("opens the Schwab Settings tab from the connection shortcut", async () => {
