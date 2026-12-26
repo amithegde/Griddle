@@ -10,18 +10,18 @@ A collapsible navigation at the left, and beside it a page: a fixed header over 
 ┌───────────────┬──────────────────────────────────────────────────────────────────────────────┐
 │ Griddle   [◧] │ Builder [SPX] [Load] 6,012.30 +8.10 (Live) [+ Add] [Builder|Chain]            │ 44
 │               │┌───────────────────────────────────────────────────┐┌──────────────────────┐ ▲
-│ ▤ Positions   ││ Payoff   [P/L $|P/L %|Value|Risk] [Graph|Table]   ││ Legs 4       [Clear] │ █
-│ ⨯ Builder     ││ graph or table                                    ││ + 1 5950P     12.40  │ █
-│ ▥ Analytics   ││                                                   ││     4/21   Δ · IV    │ █
-│ ◷ Jobs        ││                                                   │└──────────────────────┘ │
-│ ⚙ Settings    ││ Date ━━━●     Range ●━━━     Average IV ━●━━      │┌──────────────────────┐ │
+│ ▤ Positions   ││ Expirations 7d, 14d                               ││ Legs 4       [Clear] │ █
+│ ⨯ Builder     ││ ███ Mar ███ ████████ Apr ████████                 ││ + 1 5950P     12.40  │ █
+│ ▥ Analytics   ││ 10 11 12 13 [14] 17 18 19 20 [21] 24 25 26ᴬ       ││     4/21   Δ · IV    │ █
+│ ◷ Jobs        ││ Strikes      (5950P)     SPX      (6075C)         │└──────────────────────┘ │
+│ ⚙ Settings    ││ ·5925···5950···5975···6000···6025···6050···6075·  │┌──────────────────────┐ │
 │               │└───────────────────────────────────────────────────┘│ Order        [Paper] │ │
 │               │┌───────────────────────────────────────────────────┐│ Quantity        [ 1 ]│ │
-│               ││ Expirations 7d, 14d                               ││ Limit  [Debit][5.90] │ │
-│               ││ ███ Mar ███ ████████ Apr ████████                 ││ Bid / Mid / Ask      │ │
-│               ││ 10 11 12 13 [14] 17 18 19 20 [21] 24 25 26ᴬ       ││ Time in force  [Day] │ │
-│               ││ Strikes      (5950P)     SPX      (6075C)         ││ Cost           $590  │ │
-│               ││ ·5925···5950···5975···6000···6025···6050···6075·  ││                      │ │
+│               ││           [P/L $|P/L %|Value|Risk] [Graph|Table]   ││ Limit  [Debit][5.90] │ │
+│               ││ graph or table                                    ││ Bid / Mid / Ask      │ │
+│               ││                                                   ││ Time in force  [Day] │ │
+│               ││                                                   ││ Cost           $590  │ │
+│               ││ Date ━━━●     Range ●━━━     Average IV ━●━━      ││                      │ │
 │               │└───────────────────────────────────────────────────┘│                      │ │
 │ ●○○○○○○       │┌ Net debit  Max loss  Max profit  Chance  Breakev. ┐│                      │ │
 │ ● Schwab      │└ Delta  Theta  Gamma  Vega  Rho ───────────────────┘│ [   Review order   ] │ │
@@ -29,7 +29,7 @@ A collapsible navigation at the left, and beside it a page: a fixed header over 
 └───────────────┴──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-On the Builder page the legs and ticket column is 320 wide and stays in view while the rest scrolls. The first screen holds, from the top, the payoff, the expirations and strikes, and the figures. The payoff takes the height the others leave, at least 620 in all. The [chain charts](#chain-charts) follow below with their titles in view, or stand beside the payoff when the page is at least 1504 wide. Below 896 the columns stack, the ticket before the charts.
+On the Builder page the legs and ticket column is 320 wide and stays in view while the rest scrolls. The first screen holds, from the top, the expirations and strikes, the payoff, and the figures. The payoff takes the height the others leave, at least 620 in all. The [chain charts](#chain-charts) follow below with their titles in view, or stand beside the payoff when the page is at least 1504 wide. Below 896 the columns stack, the ticket before the charts.
 
 ## 2. Components
 
@@ -141,7 +141,7 @@ Both menus open below their anchor, or above it, inside the window. Arrows, `Hom
 - Three curves: solid at the selected date, dashed three quarters of the way from there to expiry, dotted at expiration. The fill and the breakeven lines belong to the solid one, so they move with the date and can differ from `Breakevens at expiry`. A legend in the plot's emptier top corner dates each curve. At the right end of the date slider only the expiration shows.
 - Strong zero line, faint grid, dashed spot line, breakeven lines with value labels above the plot.
 - Hover, or arrow keys when focused: vertical line, dot on the solid curve, and each curve's value, the price and % from spot beside it. No pan/zoom; the range slider controls X.
-- Empty state: "Add a strategy, or a leg from the strikes below or the chain."
+- Empty state: "Add a strategy, or a leg from the strike line or the chain."
 
 ### Payoff table
 - Heat map: month and day headers over ET times, rows of price and % from spot, dashed line under the current-spot row. Cells `pos`/`neg`, stronger the larger the P/L.

@@ -20,19 +20,19 @@ export function Card({
   );
 }
 
-/** A panel's title row, with its controls at the right. */
+/** A panel's header, with an optional title and its controls at the right. */
 export function CardHeader({
   title,
   note,
   children,
 }: {
-  title: ReactNode;
+  title?: ReactNode;
   note?: ReactNode;
   children?: ReactNode;
 }) {
   return (
     <div className="flex h-9 shrink-0 items-center gap-2 pr-1.5 pl-3">
-      <h2 className="shrink-0 font-semibold whitespace-nowrap">{title}</h2>
+      {title != null && <h2 className="shrink-0 font-semibold whitespace-nowrap">{title}</h2>}
       {note !== undefined && <span className="truncate text-sm text-muted">{note}</span>}
       <span className="flex-1" />
       {children}

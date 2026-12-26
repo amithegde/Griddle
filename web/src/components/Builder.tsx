@@ -10,7 +10,7 @@ import { Strikes } from "./Strikes";
 
 /**
  * The first screen holds everything needed to build and price a position: the
- * payoff or the chain, over the dates and strikes that change it. The chain's
+ * dates and strikes above the payoff, or the chain with its dates below. The chain's
  * charts stand beside it when there is room; otherwise their titles show below
  * it, so that the scroll is noticed.
  */
@@ -18,11 +18,12 @@ export function Builder({ desk, places }: { desk: Desk; places: Map<string, numb
   return (
     <div className="grid gap-gutter @4xl:grid-cols-[minmax(0,1fr)_320px] @[94rem]:grid-cols-[minmax(0,1fr)_440px_320px]">
       <div className="flex h-[max(620px,calc(100cqh-44px))] min-w-0 flex-col gap-gutter @[94rem]:h-[max(620px,calc(100cqh-var(--spacing-gutter)))]">
-        {desk.view === "chain" ? <Chain desk={desk} /> : <Payoff desk={desk} />}
+        {desk.view === "chain" && <Chain desk={desk} />}
         <Card className="shrink-0 overflow-hidden">
           <Expirations desk={desk} />
           {desk.view === "builder" && <Strikes desk={desk} places={places} />}
         </Card>
+        {desk.view === "builder" && <Payoff desk={desk} />}
         <Stats desk={desk} />
       </div>
       <SidePanel

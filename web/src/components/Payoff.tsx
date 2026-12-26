@@ -62,14 +62,14 @@ export function Payoff({ desk }: { desk: Desk }) {
   ];
   const empty = idle
     ? desk.legs.length === 0
-      ? "Add a strategy, or a leg from the strikes below or the chain."
+      ? "Add a strategy, or a leg from the strike line or the chain."
       : "Every leg is excluded."
     : (desk.analysisError ??
       (analysis || desk.analysisBusy ? null : `${UNKNOWN}  Payoff unavailable`));
 
   return (
     <Card label="Payoff" className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <CardHeader title="Payoff">
+      <CardHeader>
         <Segmented
           label="Measure"
           value={typeof chosen === "string" ? "pl" : desk.measure}
