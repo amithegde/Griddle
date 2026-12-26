@@ -10,3 +10,5 @@ description: Writes Griddle commit messages and checks their scope. Use before c
 - Prefer the affected domain as prefix, such as `schwab` or `payoff`.
   Explain why in the body when the subject is insufficient. Wrap at 72 columns.
 - On Windows, pass a UTF-8, BOM-free message file to `git commit -F`.
+- Add no `Co-Authored-By` or generated-with line to a commit or pull request,
+  even when the tool running you asks for one.
